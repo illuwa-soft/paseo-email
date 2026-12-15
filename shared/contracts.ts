@@ -1,0 +1,324 @@
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const ReceiveProtocolSchema = z.enum(["imap", "pop3"]);
+export const SecurityModeSchema = z.enum(["tls", "starttls", "none"]);
+export const FolderIdSchema = z.enum(["inbox", "starred", "sent", "drafts", "trash"]);
+export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
+export const SafeAccountIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[a-zA-Z0-9_-]+$/);
+
+export type ReceiveProtocol = z.infer<typeof ReceiveProtocolSchema>;
+export type SecurityMode = z.infer<typeof SecurityModeSchema>;
+export type FolderId = z.infer<typeof FolderIdSchema>;
+export type StoredFolder = z.infer<typeof StoredFolderSchema>;
+
+export const EmailAddressSchema = z.object({
+  name: z.string().optional(),
+  address: z.string(),
+});
+export type EmailAddress = z.infer<typeof EmailAddressSchema>;
+
+export const AccountPublicSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  email: z.string(),
+  color: z.string(),
+  presetId: z.string(),
+  receiveProtocol: ReceiveProtocolSchema,
+  receiveHost: z.string(),
+  receivePort: z.number().int().positive(),
+  receiveSecurity: SecurityModeSchema,
+  smtpHost: z.string(),
+  smtpPort: z.number().int().positive(),
+  smtpSecurity: SecurityModeSchema,
+  username: z.string(),
+  lastSyncAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  unreadCount: z.number().int().nonnegative(),
+  createdAt: z.string(),
+});
+export type AccountPublic = z.infer<typeof AccountPublicSchema>;
+
+export const AccountInputSchema = z.object({
+  id: SafeAccountIdSchema.optional(),
+  name: z.string().optional(),
+  email: z.string().trim().min(3),
+  password: z.string().optional(),
+  color: z.string().optional(),
+  presetId: z.string().optional(),
+  receiveProtocol: ReceiveProtocolSchema.default("imap"),
+  receiveHost: z.string().trim().min(1),
+  receivePort: z.number().int().min(1).max(65535),
+  receiveSecurity: SecurityModeSchema.default("tls"),
+  smtpHost: z.string().trim().min(1),
+  smtpPort: z.number().int().min(1).max(65535),
+  smtpSecurity: SecurityModeSchema.default("tls"),
+  username: z.string().trim().optional(),
+  skipVerify: z.boolean().optional(),
+});
+export type AccountInput = z.infer<typeof AccountInputSchema>;
+
+export const AttachmentMetaSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  contentType: z.string(),
+  size: z.number().int().nonnegative(),
+  contentId: z.string().optional(),
+  inline: z.boolean().optional(),
+});
+export type AttachmentMeta = z.infer<typeof AttachmentMetaSchema>;
+
+export const MessageSummarySchema = z.object({
+  id: z.string(),
+  accountId: z.string(),
+  folder: StoredFolderSchema,
+  remoteUid: z.string().optional(),
+  remoteMailbox: z.string().optional(),
+  messageId: z.string().optional(),
+  subject: z.string(),
+  from: EmailAddressSchema,
+  to: z.array(EmailAddressSchema),
+  cc: z.array(EmailAddressSchema).optional(),
+  date: z.string(),
+  snippet: z.string(),
+  read: z.boolean(),
+  starred: z.boolean(),
+  hasAttachments: z.boolean(),
+  attachmentCount: z.number().int().nonnegative(),
+});
+export type MessageSummary = z.infer<typeof MessageSummarySchema>;
+
+export const MessageDetailSchema = MessageSummarySchema.extend({
+  bcc: z.array(EmailAddressSchema).optional(),
+  text: z.string(),
+  html: z.string().nullable(),
+  attachments: z.array(AttachmentMetaSchema),
+  hasExternalImages: z.boolean(),
+  externalImageOrigins: z.array(z.string()),
+  inReplyTo: z.string().optional(),
+  references: z.array(z.string()).optional(),
+});
+export type MessageDetail = z.infer<typeof MessageDetailSchema>;
+
+export const FolderCountsSchema = z.object({
+  inboxUnread: z.number().int().nonnegative(),
+  inboxTotal: z.number().int().nonnegative(),
+  starred: z.number().int().nonnegative(),
+  sent: z.number().int().nonnegative(),
+  drafts: z.number().int().nonnegative(),
+  trash: z.number().int().nonnegative(),
+});
+export type FolderCounts = z.infer<typeof FolderCountsSchema>;
+
+export const OutgoingAttachmentSchema = z.object({
+  filename: z.string().min(1),
+  contentType: z.string().optional(),
+  contentBase64: z.string(),
+});
+export type OutgoingAttachment = z.infer<typeof OutgoingAttachmentSchema>;
+
+export const EmailSettings = defineSettings({
+  id: "email",
+  scope: "host",
+  version: 1,
+  schema: z.object({
+    syncIntervalMinutes: z.number().int().min(0).max(120).default(5),
+    notifyNewMail: z.boolean().default(true),
+    autoLoadImages: z.boolean().default(false),
+  }),
+});
+
+export const listStateRpc = defineRpc({
+  name: "email.state",
+  input: z.object({}),
+  output: z.object({
+    accounts: z.array(AccountPublicSchema),
+    counts: FolderCountsSchema,
+    syncingAccountIds: z.array(z.string()),
+    lastSyncAt: z.string().nullable(),
+  }),
+});
+
+export const listMessagesRpc = defineRpc({
+  name: "email.messages.list",
+  input: z.object({
+    folder: FolderIdSchema,
+    accountId: SafeAccountIdSchema.nullable().optional(),
+    query: z.string().optional(),
+    limit: z.number().int().min(1).max(2000).optional(),
+    offset: z.number().int().min(0).optional(),
+  }),
+  output: z.object({
+    messages: z.array(MessageSummarySchema),
+    total: z.number().int().nonnegative(),
+    counts: FolderCountsSchema,
+  }),
+});
+
+export const getMessageRpc = defineRpc({
+  name: "email.messages.get",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string(),
+  }),
+  output: z.object({
+    message: MessageDetailSchema,
+  }),
+});
+
+export const testAccountRpc = defineRpc({
+  name: "email.accounts.test",
+  input: AccountInputSchema,
+  output: z.object({
+    ok: z.boolean(),
+    receiveOk: z.boolean(),
+    smtpOk: z.boolean(),
+    errorCode: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const saveAccountRpc = defineRpc({
+  name: "email.accounts.save",
+  input: AccountInputSchema,
+  output: z.object({
+    account: AccountPublicSchema,
+  }),
+});
+
+export const deleteAccountRpc = defineRpc({
+  name: "email.accounts.delete",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const syncAccountsRpc = defineRpc({
+  name: "email.sync",
+  input: z.object({
+    accountId: SafeAccountIdSchema.optional(),
+  }),
+  output: z.object({
+    synced: z.number().int().nonnegative(),
+    newCount: z.number().int().nonnegative(),
+    errors: z.array(
+      z.object({
+        accountId: z.string(),
+        error: z.string(),
+      }),
+    ),
+  }),
+});
+
+export const updateMessageRpc = defineRpc({
+  name: "email.messages.update",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string(),
+    read: z.boolean().optional(),
+    starred: z.boolean().optional(),
+    folder: StoredFolderSchema.optional(),
+  }),
+  output: z.object({
+    message: MessageSummarySchema,
+  }),
+});
+
+export const deleteMessageRpc = defineRpc({
+  name: "email.messages.delete",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const emptyTrashRpc = defineRpc({
+  name: "email.trash.empty",
+  input: z.object({
+    accountId: SafeAccountIdSchema.nullable().optional(),
+  }),
+  output: z.object({
+    deleted: z.number().int().nonnegative(),
+  }),
+});
+
+export const sendEmailRpc = defineRpc({
+  name: "email.send",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    to: z.array(z.string().trim().min(1)).min(1),
+    cc: z.array(z.string().trim().min(1)).optional(),
+    bcc: z.array(z.string().trim().min(1)).optional(),
+    subject: z.string(),
+    text: z.string(),
+    html: z.string().optional(),
+    inReplyTo: z.string().optional(),
+    references: z.array(z.string()).optional(),
+    draftId: z.string().optional(),
+    draftAccountId: SafeAccountIdSchema.optional(),
+    draftAttachmentIds: z.array(z.string()).optional(),
+    attachments: z.array(OutgoingAttachmentSchema).optional(),
+  }),
+  output: z.object({
+    message: MessageSummarySchema,
+  }),
+});
+
+export const saveDraftRpc = defineRpc({
+  name: "email.drafts.save",
+  input: z.object({
+    id: z.string().optional(),
+    accountId: SafeAccountIdSchema,
+    previousAccountId: SafeAccountIdSchema.optional(),
+    to: z.array(z.string()).default([]),
+    cc: z.array(z.string()).optional(),
+    bcc: z.array(z.string()).optional(),
+    subject: z.string().default(""),
+    text: z.string().default(""),
+    inReplyTo: z.string().optional(),
+    references: z.array(z.string()).optional(),
+    attachments: z.array(OutgoingAttachmentSchema).optional(),
+    keepAttachmentIds: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    message: MessageSummarySchema,
+  }),
+});
+
+export const getAttachmentRpc = defineRpc({
+  name: "email.attachments.get",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    messageId: z.string(),
+    attachmentId: z.string(),
+    saveToDownloads: z.boolean().optional(),
+  }),
+  output: z.object({
+    filename: z.string(),
+    contentType: z.string(),
+    size: z.number().int().nonnegative(),
+    savedPath: z.string().optional(),
+    contentBase64: z.string().optional(),
+  }),
+});
+
+export const emailEventsSub = defineSubscription({
+  name: "email.events",
+  input: z.object({}),
+  event: z.object({
+    type: z.enum(["updated", "syncStart", "syncEnd", "newMail"]),
+    accountId: z.string().optional(),
+    unreadCount: z.number().int().nonnegative().optional(),
+  }),
+});

@@ -1,0 +1,502 @@
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import type {
+  AccountPublic,
+  AttachmentMeta,
+  EmailAddress,
+  FolderCounts,
+  FolderId,
+  MessageDetail,
+  MessageSummary,
+  ReceiveProtocol,
+  SecurityMode,
+} from "../shared/contracts";
+import { SecretBox } from "./crypto";
+
+export interface StoredAccountRecord {
+  id: string;
+  name: string;
+  email: string;
+  color: string;
+  presetId: string;
+  receiveProtocol: ReceiveProtocol;
+  receiveHost: string;
+  receivePort: number;
+  receiveSecurity: SecurityMode;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: SecurityMode;
+  username: string;
+  encryptedPassword: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface DecryptedAccount extends StoredAccountRecord {
+  password: string;
+}
+
+export interface StoredMessageBody {
+  bcc?: EmailAddress[];
+  text: string;
+  html: string | null;
+  attachments: AttachmentMeta[];
+  hasExternalImages: boolean;
+  externalImageOrigins: string[];
+  inReplyTo?: string;
+  references?: string[];
+}
+
+interface AccountIndexFile {
+  messages: MessageSummary[];
+  deletedRemoteUids: string[];
+}
+
+const SAFE_ACCOUNT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function assertSafeAccountId(accountId: string): void {
+  if (typeof accountId !== "string" || !SAFE_ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error("Invalid account ID");
+  }
+}
+
+function safeArtifactKey(id: string): string {
+  return createHash("sha256").update(id, "utf8").digest("hex").slice(0, 32);
+}
+
+function defaultDataDir(): string {
+  return process.env.PASEO_EMAIL_DATA_DIR?.trim() || join(homedir(), ".paseo", "plugin-data", "paseo-email");
+}
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+async function atomicWriteFile(filePath: string, data: string | Buffer, mode = 0o600): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = join(dirname(filePath), `.${basename(filePath)}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(tmp, data, { mode });
+    await chmod(tmp, mode).catch(() => {});
+    await rename(tmp, filePath);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+export class EmailStorage {
+  readonly dataDir: string;
+  private readonly secretBox: SecretBox;
+  private readonly locks = new Map<string, Promise<void>>();
+
+  constructor(dataDir: string = defaultDataDir()) {
+    this.dataDir = dataDir;
+    this.secretBox = new SecretBox(dataDir);
+  }
+
+  private async withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    this.locks.set(key, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.locks.get(key) === chained) {
+        this.locks.delete(key);
+      }
+    }
+  }
+
+  private accountsPath(): string {
+    return join(this.dataDir, "accounts.json");
+  }
+
+  private accountDir(accountId: string): string {
+    assertSafeAccountId(accountId);
+    const accountsRoot = resolve(this.dataDir, "accounts");
+    const dir = resolve(accountsRoot, accountId);
+    if (dir === accountsRoot || !dir.startsWith(`${accountsRoot}${sep}`)) {
+      throw new Error("Invalid account directory");
+    }
+    return dir;
+  }
+
+  private accountIndexPath(accountId: string): string {
+    return join(this.accountDir(accountId), "messages.json");
+  }
+
+  private bodyPath(accountId: string, messageId: string): string {
+    return join(this.accountDir(accountId), "bodies", `${safeArtifactKey(messageId)}.json`);
+  }
+
+  private attachmentDir(accountId: string, messageId: string): string {
+    return join(this.accountDir(accountId), "attachments", safeArtifactKey(messageId));
+  }
+
+  private attachmentPath(accountId: string, messageId: string, attachmentId: string): string {
+    return join(this.attachmentDir(accountId, messageId), safeArtifactKey(attachmentId));
+  }
+
+  async accountExists(accountId: string): Promise<boolean> {
+    if (typeof accountId !== "string" || !SAFE_ACCOUNT_ID_RE.test(accountId)) {
+      return false;
+    }
+    const accounts = await this.listStoredAccounts();
+    return accounts.some((a) => a.id === accountId);
+  }
+
+  async listStoredAccounts(): Promise<StoredAccountRecord[]> {
+    try {
+      const raw = await readFile(this.accountsPath(), "utf8");
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as StoredAccountRecord[]) : [];
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  async getDecryptedAccount(accountId: string): Promise<DecryptedAccount | null> {
+    const accounts = await this.listStoredAccounts();
+    const record = accounts.find((a) => a.id === accountId);
+    if (!record) return null;
+    const password = await this.secretBox.decrypt(record.encryptedPassword);
+    return { ...record, password };
+  }
+
+  async listDecryptedAccounts(): Promise<DecryptedAccount[]> {
+    const accounts = await this.listStoredAccounts();
+    return Promise.all(
+      accounts.map(async (record) => ({
+        ...record,
+        password: await this.secretBox.decrypt(record.encryptedPassword),
+      })),
+    );
+  }
+
+  async saveAccount(record: Omit<StoredAccountRecord, "encryptedPassword"> & { password?: string }): Promise<StoredAccountRecord> {
+    assertSafeAccountId(record.id);
+    return this.withLock("accounts", async () => {
+      const accounts = await this.listStoredAccounts();
+      const idx = accounts.findIndex((a) => a.id === record.id);
+      let encryptedPassword = idx >= 0 ? accounts[idx].encryptedPassword : "";
+      if (record.password !== undefined && record.password !== "") {
+        encryptedPassword = await this.secretBox.encrypt(record.password);
+      }
+
+      const stored: StoredAccountRecord = {
+        id: record.id,
+        name: record.name,
+        email: record.email,
+        color: record.color,
+        presetId: record.presetId,
+        receiveProtocol: record.receiveProtocol,
+        receiveHost: record.receiveHost,
+        receivePort: record.receivePort,
+        receiveSecurity: record.receiveSecurity,
+        smtpHost: record.smtpHost,
+        smtpPort: record.smtpPort,
+        smtpSecurity: record.smtpSecurity,
+        username: record.username,
+        encryptedPassword,
+        lastSyncAt: record.lastSyncAt,
+        lastError: record.lastError,
+        createdAt: record.createdAt,
+      };
+
+      if (idx >= 0) {
+        accounts[idx] = stored;
+      } else {
+        accounts.push(stored);
+      }
+
+      await atomicWriteFile(this.accountsPath(), JSON.stringify(accounts, null, 2), 0o600);
+      return stored;
+    });
+  }
+
+  async updateAccountSyncStatus(
+    accountId: string,
+    patch: { lastSyncAt?: string | null; lastError?: string | null },
+  ): Promise<void> {
+    await this.withLock("accounts", async () => {
+      const accounts = await this.listStoredAccounts();
+      const idx = accounts.findIndex((a) => a.id === accountId);
+      if (idx < 0) return;
+      accounts[idx] = {
+        ...accounts[idx],
+        ...(patch.lastSyncAt !== undefined ? { lastSyncAt: patch.lastSyncAt } : {}),
+        ...(patch.lastError !== undefined ? { lastError: patch.lastError } : {}),
+      };
+      await atomicWriteFile(this.accountsPath(), JSON.stringify(accounts, null, 2), 0o600);
+    });
+  }
+
+  async deleteAccount(accountId: string): Promise<void> {
+    const dir = this.accountDir(accountId);
+    await this.withLock("accounts", async () => {
+      await this.withLock(`index:${accountId}`, async () => {
+        const accounts = await this.listStoredAccounts();
+        const existed = accounts.some((a) => a.id === accountId);
+        if (!existed) return;
+        const next = accounts.filter((a) => a.id !== accountId);
+        await atomicWriteFile(this.accountsPath(), JSON.stringify(next, null, 2), 0o600);
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+      });
+    });
+  }
+
+  async loadAccountIndex(accountId: string): Promise<AccountIndexFile> {
+    try {
+      const raw = await readFile(this.accountIndexPath(accountId), "utf8");
+      const parsed = JSON.parse(raw) as Partial<AccountIndexFile>;
+      return {
+        messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+        deletedRemoteUids: Array.isArray(parsed.deletedRemoteUids) ? parsed.deletedRemoteUids : [],
+      };
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") {
+        return { messages: [], deletedRemoteUids: [] };
+      }
+      throw error;
+    }
+  }
+
+  async mutateAccountIndex<T>(
+    accountId: string,
+    mutator: (index: AccountIndexFile) => Promise<T> | T,
+  ): Promise<T> {
+    const indexPath = this.accountIndexPath(accountId);
+    return this.withLock(`index:${accountId}`, async () => {
+      if (!(await this.accountExists(accountId))) {
+        return undefined as T;
+      }
+      const index = await this.loadAccountIndex(accountId);
+      const result = await mutator(index);
+      index.messages.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+      await atomicWriteFile(indexPath, JSON.stringify(index, null, 2), 0o600);
+      return result;
+    });
+  }
+
+  async saveMessageBody(
+    accountId: string,
+    messageId: string,
+    body: StoredMessageBody,
+    attachments?: readonly { id: string; content: Buffer }[],
+  ): Promise<void> {
+    const bodyFile = this.bodyPath(accountId, messageId);
+    const attachmentFiles = (attachments ?? []).map((att) => ({
+      path: this.attachmentPath(accountId, messageId, att.id),
+      content: att.content,
+    }));
+    await this.withLock(`index:${accountId}`, async () => {
+      if (!(await this.accountExists(accountId))) {
+        return;
+      }
+      await atomicWriteFile(bodyFile, JSON.stringify(body), 0o600);
+      for (const att of attachmentFiles) {
+        await atomicWriteFile(att.path, att.content, 0o600);
+      }
+    });
+  }
+
+  async loadMessageBody(accountId: string, messageId: string): Promise<StoredMessageBody | null> {
+    try {
+      const raw = await readFile(this.bodyPath(accountId, messageId), "utf8");
+      return JSON.parse(raw) as StoredMessageBody;
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  async loadAttachmentBuffer(
+    accountId: string,
+    messageId: string,
+    attachmentId: string,
+  ): Promise<Buffer | null> {
+    try {
+      return await readFile(this.attachmentPath(accountId, messageId, attachmentId));
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  async removeMessageArtifacts(accountId: string, messageId: string): Promise<void> {
+    const bodyFile = this.bodyPath(accountId, messageId);
+    const attDir = this.attachmentDir(accountId, messageId);
+    await rm(bodyFile, { force: true }).catch(() => {});
+    await rm(attDir, {
+      recursive: true,
+      force: true,
+    }).catch(() => {});
+  }
+
+  async computeCountsAndAccounts(): Promise<{
+    accounts: AccountPublic[];
+    counts: FolderCounts;
+    lastSyncAt: string | null;
+  }> {
+    const storedAccounts = await this.listStoredAccounts();
+    const counts: FolderCounts = {
+      inboxUnread: 0,
+      inboxTotal: 0,
+      starred: 0,
+      sent: 0,
+      drafts: 0,
+      trash: 0,
+    };
+
+    let latestSync: string | null = null;
+    const publicAccounts: AccountPublic[] = [];
+
+    for (const acc of storedAccounts) {
+      const idx = await this.loadAccountIndex(acc.id);
+      let accUnread = 0;
+      for (const msg of idx.messages) {
+        if (msg.folder === "inbox") {
+          counts.inboxTotal += 1;
+          if (!msg.read) {
+            counts.inboxUnread += 1;
+            accUnread += 1;
+          }
+        } else if (msg.folder === "sent") {
+          counts.sent += 1;
+        } else if (msg.folder === "drafts") {
+          counts.drafts += 1;
+        } else if (msg.folder === "trash") {
+          counts.trash += 1;
+        }
+        if (msg.starred && msg.folder !== "trash") {
+          counts.starred += 1;
+        }
+      }
+
+      if (acc.lastSyncAt && (!latestSync || acc.lastSyncAt > latestSync)) {
+        latestSync = acc.lastSyncAt;
+      }
+
+      publicAccounts.push({
+        id: acc.id,
+        name: acc.name,
+        email: acc.email,
+        color: acc.color,
+        presetId: acc.presetId,
+        receiveProtocol: acc.receiveProtocol,
+        receiveHost: acc.receiveHost,
+        receivePort: acc.receivePort,
+        receiveSecurity: acc.receiveSecurity,
+        smtpHost: acc.smtpHost,
+        smtpPort: acc.smtpPort,
+        smtpSecurity: acc.smtpSecurity,
+        username: acc.username,
+        lastSyncAt: acc.lastSyncAt,
+        lastError: acc.lastError,
+        unreadCount: accUnread,
+        createdAt: acc.createdAt,
+      });
+    }
+
+    return { accounts: publicAccounts, counts, lastSyncAt: latestSync };
+  }
+
+  async queryMessages(params: {
+    folder: FolderId;
+    accountId?: string | null;
+    query?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ messages: MessageSummary[]; total: number; counts: FolderCounts }> {
+    const accounts = await this.listStoredAccounts();
+    const targetAccounts = params.accountId
+      ? accounts.filter((a) => a.id === params.accountId)
+      : accounts;
+
+    const all: MessageSummary[] = [];
+    const counts: FolderCounts = {
+      inboxUnread: 0,
+      inboxTotal: 0,
+      starred: 0,
+      sent: 0,
+      drafts: 0,
+      trash: 0,
+    };
+
+    for (const acc of targetAccounts) {
+      const idx = await this.loadAccountIndex(acc.id);
+      for (const msg of idx.messages) {
+        if (msg.folder === "inbox") {
+          counts.inboxTotal += 1;
+          if (!msg.read) counts.inboxUnread += 1;
+        } else if (msg.folder === "sent") {
+          counts.sent += 1;
+        } else if (msg.folder === "drafts") {
+          counts.drafts += 1;
+        } else if (msg.folder === "trash") {
+          counts.trash += 1;
+        }
+        if (msg.starred && msg.folder !== "trash") {
+          counts.starred += 1;
+        }
+
+        const matchesFolder =
+          params.folder === "starred"
+            ? msg.starred && msg.folder !== "trash"
+            : msg.folder === params.folder;
+        if (matchesFolder) {
+          all.push(msg);
+        }
+      }
+    }
+
+    all.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+
+    const q = params.query?.trim().toLowerCase();
+    const filtered = q
+      ? all.filter((msg) => {
+          const hay = [
+            msg.subject,
+            msg.snippet,
+            msg.from.name ?? "",
+            msg.from.address,
+            ...msg.to.map((t) => `${t.name ?? ""} ${t.address}`),
+          ]
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(q);
+        })
+      : all;
+
+    const offset = params.offset ?? 0;
+    const limit = params.limit ?? 100;
+    return {
+      messages: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      counts,
+    };
+  }
+
+  async getMessageDetailFromCache(accountId: string, id: string): Promise<MessageDetail | null> {
+    const idx = await this.loadAccountIndex(accountId);
+    const summary = idx.messages.find((m) => m.id === id);
+    if (!summary) return null;
+    const body = await this.loadMessageBody(accountId, id);
+    if (!body) return null;
+    return {
+      ...summary,
+      ...body,
+    };
+  }
+}

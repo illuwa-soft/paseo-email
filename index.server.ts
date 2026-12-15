@@ -1,0 +1,97 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { EmailService } from "./server/service";
+import {
+  deleteAccountRpc,
+  deleteMessageRpc,
+  emailEventsSub,
+  EmailSettings,
+  emptyTrashRpc,
+  getAttachmentRpc,
+  getMessageRpc,
+  listMessagesRpc,
+  listStateRpc,
+  saveAccountRpc,
+  saveDraftRpc,
+  sendEmailRpc,
+  syncAccountsRpc,
+  testAccountRpc,
+  updateMessageRpc,
+} from "./shared/contracts";
+
+export default function contribute(server: PluginServerContext) {
+  const service = new EmailService({ notifications: server.notifications });
+  service.configure({ syncIntervalMinutes: 5, notifyNewMail: true });
+  const settings = server.registerSettings(EmailSettings);
+
+  const applySettings = (state: Awaited<ReturnType<typeof settings.read>>) => {
+    if (state.status === "ready") {
+      service.configure({
+        syncIntervalMinutes: state.values.syncIntervalMinutes,
+        notifyNewMail: state.values.notifyNewMail,
+      });
+    }
+  };
+
+  void settings.read().then(applySettings).catch(() => {});
+  const stopSettings = settings.subscribe((state) => {
+    applySettings(state);
+  });
+
+  server.handle(listStateRpc, async () => service.getState());
+
+  server.handle(listMessagesRpc, async (input) => service.listMessages(input));
+
+  server.handle(getMessageRpc, async (input) => ({
+    message: await service.getMessage(input.accountId, input.id),
+  }));
+
+  server.handle(testAccountRpc, async (input) => service.testAccount(input));
+
+  server.handle(saveAccountRpc, async (input) => ({
+    account: await service.saveAccount(input),
+  }));
+
+  server.handle(deleteAccountRpc, async (input) => {
+    await service.deleteAccount(input.accountId);
+    return { ok: true };
+  });
+
+  server.handle(syncAccountsRpc, async (input) =>
+    service.syncAccounts({ accountId: input.accountId, notify: false }),
+  );
+
+  server.handle(updateMessageRpc, async (input) => ({
+    message: await service.updateMessage(input),
+  }));
+
+  server.handle(deleteMessageRpc, async (input) => {
+    await service.deleteMessagePermanently(input.accountId, input.id);
+    return { ok: true };
+  });
+
+  server.handle(emptyTrashRpc, async (input) => ({
+    deleted: await service.emptyTrash(input.accountId),
+  }));
+
+  server.handle(sendEmailRpc, async (input) => ({
+    message: await service.sendEmail(input),
+  }));
+
+  server.handle(saveDraftRpc, async (input) => ({
+    message: await service.saveDraft(input),
+  }));
+
+  server.handle(getAttachmentRpc, async (input) => service.getAttachment(input));
+
+  server.handle(emailEventsSub, (_input, context) => {
+    const unsubscribe = service.subscribe((event) => {
+      void context.push(event).catch(() => {});
+    });
+    return unsubscribe;
+  });
+
+  return () => {
+    stopSettings();
+    service.dispose();
+  };
+}

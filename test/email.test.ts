@@ -1,0 +1,1394 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type {
+  PluginNotifications,
+  PluginNotificationSendInput,
+} from "@getpaseo/plugin/server";
+import { SecretBox } from "../server/crypto";
+import { parseRawEmail, sanitizeEmailHtml } from "../server/mime";
+import { Pop3Client } from "../server/pop3";
+import { EmailService, type EmailEvent } from "../server/service";
+import { sendSmtpMail } from "../server/smtp";
+import { EmailStorage, type StoredMessageBody } from "../server/storage";
+import { makeSnippet, parseRecipientInput } from "../shared/format";
+import { buildEmailHtmlDocument } from "../shared/html-doc";
+import {
+  classifyMailError,
+  detectConfigForEmail,
+  guessCustomConfigForEmail,
+} from "../shared/presets";
+
+function startMockPop3Server(messages: Array<{ uid: string; raw: string }>) {
+  return new Promise<{ server: net.Server; port: number }>((resolve) => {
+    const server = net.createServer((socket) => {
+      socket.write("+OK Mock POP3 ready\r\n");
+      let buf = "";
+      let authed = false;
+
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        let idx: number;
+        while ((idx = buf.indexOf("\r\n")) !== -1) {
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const [cmdRaw, ...rest] = line.split(" ");
+          const cmd = (cmdRaw ?? "").toUpperCase();
+          const arg = rest.join(" ");
+
+          if (cmd === "USER") {
+            socket.write("+OK user accepted\r\n");
+          } else if (cmd === "PASS") {
+            if (arg === "secret123") {
+              authed = true;
+              socket.write("+OK logged in\r\n");
+            } else {
+              socket.write("-ERR invalid password\r\n");
+            }
+          } else if (cmd === "STAT" && authed) {
+            const totalSize = messages.reduce((sum, m) => sum + Buffer.byteLength(m.raw), 0);
+            socket.write(`+OK ${messages.length} ${totalSize}\r\n`);
+          } else if (cmd === "UIDL" && authed) {
+            const lines = messages.map((m, i) => `${i + 1} ${m.uid}`).join("\r\n");
+            socket.write(`+OK\r\n${lines}${lines ? "\r\n" : ""}.\r\n`);
+          } else if (cmd === "RETR" && authed) {
+            const num = Number.parseInt(arg, 10) - 1;
+            const msg = messages[num];
+            if (!msg) {
+              socket.write("-ERR no such message\r\n");
+            } else {
+              // Dot-stuff lines starting with "."
+              const stuffed = msg.raw.replace(/(^|\r\n)\./g, "$1..");
+              socket.write(`+OK ${Buffer.byteLength(msg.raw)} octets\r\n${stuffed}\r\n.\r\n`);
+            }
+          } else if (cmd === "DELE" && authed) {
+            socket.write("+OK deleted\r\n");
+          } else if (cmd === "QUIT") {
+            socket.write("+OK bye\r\n");
+            socket.end();
+          } else {
+            socket.write("-ERR unknown command\r\n");
+          }
+        }
+      });
+    });
+
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as net.AddressInfo;
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+function startMockSmtpServer() {
+  const received: string[] = [];
+  return new Promise<{ server: net.Server; port: number; received: string[] }>((resolve) => {
+    const server = net.createServer((socket) => {
+      socket.write("220 mock.smtp ESMTP ready\r\n");
+      let buf = "";
+      let inData = false;
+      let dataAcc = "";
+
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (inData) {
+          const endMarker = "\r\n.\r\n";
+          const endIdx = buf.indexOf(endMarker);
+          if (endIdx !== -1) {
+            dataAcc += buf.slice(0, endIdx);
+            buf = buf.slice(endIdx + endMarker.length);
+            received.push(dataAcc);
+            dataAcc = "";
+            inData = false;
+            socket.write("250 2.0.0 OK queued\r\n");
+          } else {
+            return;
+          }
+        }
+
+        let idx: number;
+        while (!inData && (idx = buf.indexOf("\r\n")) !== -1) {
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const upper = line.toUpperCase();
+
+          if (upper.startsWith("EHLO") || upper.startsWith("HELO")) {
+            socket.write("250-mock.smtp\r\n250 AUTH PLAIN LOGIN\r\n");
+          } else if (upper.startsWith("AUTH PLAIN")) {
+            socket.write("235 2.7.0 Authentication successful\r\n");
+          } else if (upper.startsWith("AUTH LOGIN")) {
+            socket.write("334 VXNlcm5hbWU6\r\n");
+          } else if (upper.startsWith("MAIL FROM:") || upper.startsWith("RCPT TO:")) {
+            socket.write("250 2.1.0 OK\r\n");
+          } else if (upper === "DATA") {
+            inData = true;
+            socket.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+          } else if (upper === "QUIT") {
+            socket.write("221 2.0.0 Bye\r\n");
+            socket.end();
+          } else {
+            socket.write("250 OK\r\n");
+          }
+        }
+      });
+    });
+
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as net.AddressInfo;
+      resolve({ server, port: addr.port, received });
+    });
+  });
+}
+
+test("provider presets auto-detect mainstream Chinese & international domains", () => {
+  const qq = detectConfigForEmail("alice@qq.com");
+  assert.equal(qq?.presetId, "qq");
+  assert.equal(qq?.receiveHost, "imap.qq.com");
+  assert.equal(qq?.smtpHost, "smtp.qq.com");
+
+  const qqPop = detectConfigForEmail("alice@foxmail.com", "pop3");
+  assert.equal(qqPop?.receiveProtocol, "pop3");
+  assert.equal(qqPop?.receiveHost, "pop.qq.com");
+  assert.equal(qqPop?.receivePort, 995);
+
+  const yeah = detectConfigForEmail("bob@yeah.net");
+  assert.equal(yeah?.receiveHost, "imap.yeah.net");
+  assert.equal(yeah?.smtpHost, "smtp.yeah.net");
+
+  const gmail = detectConfigForEmail("carol@gmail.com");
+  assert.equal(gmail?.receiveHost, "imap.gmail.com");
+  assert.equal(gmail?.needsAppPassword, true);
+
+  const custom = guessCustomConfigForEmail("dev@acme.io", "imap");
+  assert.equal(custom.receiveHost, "imap.acme.io");
+  assert.equal(custom.smtpHost, "smtp.acme.io");
+
+  assert.equal(classifyMailError("AUTHENTICATIONFAILED", "qq"), "app_password_required");
+  assert.equal(classifyMailError("Unsafe Login", "163"), "unsafe_login");
+  assert.equal(classifyMailError("connect ECONNREFUSED"), "connection_refused");
+});
+
+test("SecretBox encrypts and decrypts credentials at rest", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-secret-"));
+  try {
+    const box1 = new SecretBox(dir);
+    const cipher = await box1.encrypt("my-auth-code-密码!");
+    assert.ok(cipher.startsWith("enc:v1:"));
+    assert.ok(!cipher.includes("my-auth-code"));
+
+    const box2 = new SecretBox(dir);
+    const plain = await box2.decrypt(cipher);
+    assert.equal(plain, "my-auth-code-密码!");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseRawEmail sanitizes scripts, embeds cid images, and extracts external origins", async () => {
+  const raw = [
+    "From: Alice <alice@example.com>",
+    "To: Bob <bob@example.com>",
+    "Subject: Hello Multipart",
+    "Date: Tue, 15 Dec 2026 09:00:00 +0800",
+    "MIME-Version: 1.0",
+    'Content-Type: multipart/related; boundary="b1"',
+    "",
+    "--b1",
+    'Content-Type: text/html; charset="utf-8"',
+    "",
+    '<p>Hi!</p><script>alert(1)</script><img src="cid:logo1"><img src="https://cdn.example.org/pic.png" onload="evil()">',
+    "--b1",
+    'Content-Type: image/png; name="logo.png"',
+    "Content-ID: <logo1>",
+    "Content-Disposition: inline",
+    "Content-Transfer-Encoding: base64",
+    "",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "--b1--",
+  ].join("\r\n");
+
+  const parsed = await parseRawEmail(raw);
+  assert.equal(parsed.subject, "Hello Multipart");
+  assert.equal(parsed.from.address, "alice@example.com");
+  assert.ok(parsed.html);
+  assert.ok(!parsed.html.includes("<script>"));
+  assert.ok(!parsed.html.includes("onload="));
+  assert.ok(parsed.html.includes("data:image/png;base64,"));
+  assert.equal(parsed.hasExternalImages, true);
+  assert.deepEqual(parsed.externalImageOrigins, ["https://cdn.example.org/"]);
+
+  const doc = buildEmailHtmlDocument(parsed.html, {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#eeeeee",
+    accent: "#2563eb",
+  });
+  assert.ok(doc.includes("<!doctype html>"));
+});
+
+test("Pop3Client handles UIDL, dot-unstuffed RETR, and auth failures", async () => {
+  const rawMsg = [
+    "From: Sender <sender@example.com>",
+    "To: Receiver <me@example.com>",
+    "Subject: Dot Test",
+    "Date: Tue, 15 Dec 2026 09:10:00 +0800",
+    "",
+    "Line 1",
+    ".Leading dot line",
+    "Line 3",
+  ].join("\r\n");
+
+  const { server, port } = await startMockPop3Server([{ uid: "uid-001", raw: rawMsg }]);
+  try {
+    const client = new Pop3Client({
+      host: "127.0.0.1",
+      port,
+      security: "none",
+      username: "me@example.com",
+      password: "secret123",
+    });
+    await client.connect();
+    const stat = await client.stat();
+    assert.equal(stat.count, 1);
+
+    const uids = await client.uidl();
+    assert.deepEqual(uids, [{ msgNum: 1, uid: "uid-001" }]);
+
+    const retr = (await client.retr(1)).toString("utf8");
+    assert.ok(retr.includes("\r\n.Leading dot line\r\n"));
+    await client.quit();
+
+    // Bad password should fail cleanly
+    const badClient = new Pop3Client({
+      host: "127.0.0.1",
+      port,
+      security: "none",
+      username: "me@example.com",
+      password: "wrong",
+    });
+    await assert.rejects(() => badClient.connect(), /invalid password/i);
+    badClient.close();
+  } finally {
+    server.close();
+  }
+});
+
+test("EmailService end-to-end: POP3 sync, SMTP send, drafts, flags, and encrypted storage", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-"));
+  const pop3 = await startMockPop3Server([
+    {
+      uid: "pop-uid-42",
+      raw: [
+        "From: Things Team <hello@culturedcode.com>",
+        "To: User <user@example.com>",
+        "Subject: Welcome to Email",
+        "Date: Tue, 15 Dec 2026 09:20:00 +0800",
+        "",
+        "Simple and clean inbox.",
+      ].join("\r\n"),
+    },
+  ]);
+  const smtp = await startMockSmtpServer();
+
+  const service = new EmailService({ dataDir });
+  try {
+    const account = await service.saveAccount({
+      email: "user@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+    });
+
+    // Verify password is encrypted on disk
+    const rawAccountsFile = await readFile(join(dataDir, "accounts.json"), "utf8");
+    assert.ok(!rawAccountsFile.includes("secret123"));
+    assert.ok(rawAccountsFile.includes("enc:v1:"));
+
+    // Sync POP3
+    await service.syncAccounts({ accountId: account.id });
+    const inbox = await service.listMessages({ folder: "inbox", accountId: account.id });
+    assert.equal(inbox.messages.length, 1);
+    assert.equal(inbox.messages[0].subject, "Welcome to Email");
+    assert.equal(inbox.counts.inboxUnread, 1);
+
+    // Mark read & starred
+    const msgId = inbox.messages[0].id;
+    await service.updateMessage({ accountId: account.id, id: msgId, read: true, starred: true });
+    const starred = await service.listMessages({ folder: "starred" });
+    assert.equal(starred.messages.length, 1);
+    assert.equal(starred.counts.inboxUnread, 0);
+
+    // Save draft then send via SMTP
+    const draft = await service.saveDraft({
+      accountId: account.id,
+      to: ["friend@example.com"],
+      subject: "Quick hello",
+      text: "Testing SMTP send!",
+    });
+    assert.equal(draft.folder, "drafts");
+
+    const sent = await service.sendEmail({
+      accountId: account.id,
+      to: ["friend@example.com"],
+      subject: "Quick hello",
+      text: "Testing SMTP send!",
+      draftId: draft.id,
+    });
+    assert.equal(sent.folder, "sent");
+    assert.equal(smtp.received.length, 1);
+    assert.ok(smtp.received[0].includes("Testing SMTP send!"));
+
+    const draftsAfter = await service.listMessages({ folder: "drafts" });
+    assert.equal(draftsAfter.messages.length, 0);
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 1. Storage security & collision isolation
+// ============================================================================
+
+function makeStoredAccountInput(id: string, overrides?: Partial<{ email: string; name: string }>) {
+  return {
+    id,
+    name: overrides?.name ?? `Account ${id}`,
+    email: overrides?.email ?? `${id}@example.com`,
+    color: "#2563EB",
+    presetId: "custom",
+    receiveProtocol: "pop3" as const,
+    receiveHost: "127.0.0.1",
+    receivePort: 110,
+    receiveSecurity: "none" as const,
+    smtpHost: "127.0.0.1",
+    smtpPort: 25,
+    smtpSecurity: "none" as const,
+    username: overrides?.email ?? `${id}@example.com`,
+    password: "secret123",
+    lastSyncAt: null,
+    lastError: null,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function makeEmptyStoredBody(text: string): StoredMessageBody {
+  return {
+    text,
+    html: null,
+    attachments: [],
+    hasExternalImages: false,
+    externalImageOrigins: [],
+  };
+}
+
+test("EmailStorage rejects path traversal account IDs across storage operations", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-storage-sec-"));
+  try {
+    const storage = new EmailStorage(dataDir);
+    const badIds = ["..", "../escape", "a/b"];
+    for (const badId of badIds) {
+      await assert.rejects(() => storage.deleteAccount(badId), /Invalid account ID/i);
+      await assert.rejects(() => storage.loadAccountIndex(badId), /Invalid account ID/i);
+      await assert.rejects(
+        () => storage.mutateAccountIndex(badId, () => {}),
+        /Invalid account ID/i,
+      );
+      await assert.rejects(
+        () => storage.saveMessageBody(badId, "msg-1", makeEmptyStoredBody("hello")),
+        /Invalid account ID/i,
+      );
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailStorage deleteAccount on non-existent account does not touch disk", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-storage-noop-"));
+  try {
+    const storage = new EmailStorage(dataDir);
+    await storage.deleteAccount("nonexistent-account");
+
+    const entries = await readdir(dataDir);
+    assert.deepEqual(entries, []);
+
+    // Also verify when another account exists: accounts.json remains unchanged and no dir is created
+    await storage.saveAccount(makeStoredAccountInput("acc-keep"));
+    const beforeRaw = await readFile(join(dataDir, "accounts.json"), "utf8");
+    await storage.deleteAccount("does-not-exist");
+    const afterRaw = await readFile(join(dataDir, "accounts.json"), "utf8");
+    assert.equal(afterRaw, beforeRaw);
+    assert.equal(existsSync(join(dataDir, "accounts", "does-not-exist")), false);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailStorage isolates Chinese mailbox message IDs and artifacts", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-storage-zh-"));
+  try {
+    const storage = new EmailStorage(dataDir);
+    const accountId = "acc-zh";
+    await storage.saveAccount(makeStoredAccountInput(accountId));
+
+    const sentId = "imap:已发送:12";
+    const deletedId = "imap:已删除:12";
+    const trashId = "imap:废纸篓:12";
+
+    await storage.saveMessageBody(
+      accountId,
+      sentId,
+      {
+        ...makeEmptyStoredBody("sent-body"),
+        attachments: [{ id: "att-1", filename: "sent.txt", contentType: "text/plain", size: 9 }],
+      },
+      [{ id: "att-1", content: Buffer.from("sent-data", "utf8") }],
+    );
+    await storage.saveMessageBody(
+      accountId,
+      deletedId,
+      {
+        ...makeEmptyStoredBody("deleted-body"),
+        attachments: [{ id: "att-1", filename: "del.txt", contentType: "text/plain", size: 12 }],
+      },
+      [{ id: "att-1", content: Buffer.from("deleted-data", "utf8") }],
+    );
+    await storage.saveMessageBody(
+      accountId,
+      trashId,
+      {
+        ...makeEmptyStoredBody("trash-body"),
+        attachments: [{ id: "att-1", filename: "trash.txt", contentType: "text/plain", size: 10 }],
+      },
+      [{ id: "att-1", content: Buffer.from("trash-data", "utf8") }],
+    );
+
+    const bodyFiles = await readdir(join(dataDir, "accounts", accountId, "bodies"));
+    assert.equal(bodyFiles.length, 3);
+
+    // Delete imap:已删除:12 and verify the other two are completely intact
+    await storage.removeMessageArtifacts(accountId, deletedId);
+
+    assert.equal(await storage.loadMessageBody(accountId, deletedId), null);
+    assert.equal(await storage.loadAttachmentBuffer(accountId, deletedId, "att-1"), null);
+
+    const sentBody = await storage.loadMessageBody(accountId, sentId);
+    const trashBody = await storage.loadMessageBody(accountId, trashId);
+    assert.equal(sentBody?.text, "sent-body");
+    assert.equal(trashBody?.text, "trash-body");
+
+    assert.equal(
+      (await storage.loadAttachmentBuffer(accountId, sentId, "att-1"))?.toString("utf8"),
+      "sent-data",
+    );
+    assert.equal(
+      (await storage.loadAttachmentBuffer(accountId, trashId, "att-1"))?.toString("utf8"),
+      "trash-data",
+    );
+
+    const remainingBodyFiles = await readdir(join(dataDir, "accounts", accountId, "bodies"));
+    assert.equal(remainingBodyFiles.length, 2);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailStorage concurrent deleteAccount with mutateAccountIndex and saveMessageBody does not recreate deleted directory", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-storage-race-"));
+  try {
+    const storage = new EmailStorage(dataDir);
+
+    // Case A: slow in-flight mutation + queued deleteAccount + queued mutate/save behind delete
+    const acc1 = "acc-race-1";
+    await storage.saveAccount(makeStoredAccountInput(acc1));
+    await storage.saveMessageBody(acc1, "msg-initial", makeEmptyStoredBody("initial"));
+
+    const slowMutate = storage.mutateAccountIndex(acc1, async (idx) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      idx.messages.push({
+        id: "msg-slow",
+        accountId: acc1,
+        folder: "inbox",
+        subject: "Slow",
+        from: { address: "a@example.com" },
+        to: [{ address: "b@example.com" }],
+        date: new Date().toISOString(),
+        snippet: "slow",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+
+    const delPromise = storage.deleteAccount(acc1);
+    const lateMutate = storage.mutateAccountIndex(acc1, (idx) => {
+      idx.messages.push({
+        id: "msg-late",
+        accountId: acc1,
+        folder: "inbox",
+        subject: "Late",
+        from: { address: "a@example.com" },
+        to: [{ address: "b@example.com" }],
+        date: new Date().toISOString(),
+        snippet: "late",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+    const lateSave = storage.saveMessageBody(acc1, "msg-late-body", makeEmptyStoredBody("late"));
+
+    await Promise.all([slowMutate, delPromise, lateMutate, lateSave]);
+
+    assert.equal(await storage.accountExists(acc1), false);
+    assert.equal(existsSync(join(dataDir, "accounts", acc1)), false);
+
+    // Case B: direct simultaneous deleteAccount + mutateAccountIndex + saveMessageBody
+    const acc2 = "acc-race-2";
+    await storage.saveAccount(makeStoredAccountInput(acc2));
+    await Promise.all([
+      storage.deleteAccount(acc2),
+      storage.mutateAccountIndex(acc2, (idx) => {
+        idx.deletedRemoteUids.push("uid-1");
+      }),
+      storage.saveMessageBody(acc2, "msg-2", makeEmptyStoredBody("concurrent")),
+    ]);
+
+    assert.equal(await storage.accountExists(acc2), false);
+    assert.equal(existsSync(join(dataDir, "accounts", acc2)), false);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 2. Crypto hardening
+// ============================================================================
+
+test("SecretBox throws on corrupted .secret.key and does not overwrite it on disk", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-secret-corrupt-"));
+  try {
+    const keyPath = join(dir, ".secret.key");
+    const corruptedContent = "not-a-valid-hex-secret-key!!";
+    await writeFile(keyPath, corruptedContent, { encoding: "utf8", mode: 0o600 });
+
+    const box = new SecretBox(dir);
+    await assert.rejects(() => box.encrypt("sensitive"), /Corrupted secret key file/i);
+    await assert.rejects(() => box.decrypt("enc:v1:aaaa:bbbb:cccc"), /Corrupted secret key file/i);
+
+    const diskAfter = await readFile(keyPath, "utf8");
+    assert.equal(diskAfter, corruptedContent);
+
+    // Also test truncated valid-hex key
+    const truncatedHex = "deadbeef01234567";
+    await writeFile(keyPath, truncatedHex, { encoding: "utf8", mode: 0o600 });
+    const box2 = new SecretBox(dir);
+    await assert.rejects(() => box2.encrypt("sensitive"), /Corrupted secret key file/i);
+    assert.equal(await readFile(keyPath, "utf8"), truncatedHex);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SecretBox concurrent initialization on a fresh directory converges on a single valid key", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-secret-race-"));
+  try {
+    const boxes = Array.from({ length: 8 }, () => new SecretBox(dir));
+    const ciphers = await Promise.all(
+      boxes.map((box, index) => box.encrypt(`credential-${index}-密码`)),
+    );
+
+    const keyHex = (await readFile(join(dir, ".secret.key"), "utf8")).trim();
+    assert.match(keyHex, /^[0-9a-f]{64}$/);
+
+    // Every box (and a brand new SecretBox) must decrypt every ciphertext using the same key
+    const verifier = new SecretBox(dir);
+    for (let i = 0; i < ciphers.length; i++) {
+      assert.equal(await verifier.decrypt(ciphers[i]), `credential-${i}-密码`);
+      assert.equal(await boxes[0].decrypt(ciphers[i]), `credential-${i}-密码`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 3. MIME HTML sanitization & HTML document wrapping
+// ============================================================================
+
+test("sanitizeEmailHtml defeats XSS vectors, CSS attacks, and tracks only safe external image origins", () => {
+  const maliciousHtml = [
+    "<p>Start</p>",
+    '<img/onload=alert(1) src="https://cdn.example.org/a.png">',
+    '<script>alert("script-space")</script >',
+    "<scr<script></script>ipt>",
+    '<svg onload=alert("svg1")><script>alert("svg2")</script></svg>',
+    '<svg onload="alert(\'svg3\')"/>',
+    '<iframe src="https://evil.example.org/frame">fallback</iframe>',
+    '<meta http-equiv="refresh" content="0;url=https://evil.example.org/">',
+    '<a href="&#106;avascript:alert(1)">Click</a>',
+    "<style>@import url(https://evil.example.org/a.css); .ok { width: expression(alert(1)); background: url(javascript:alert(1)); color: #222; }</style>",
+    '<div style="width: expression(alert(2)); background: url(javascript:alert(3)); color: green;">Body</div>',
+  ].join("");
+
+  const res = sanitizeEmailHtml(maliciousHtml, new Map());
+  const lower = res.html.toLowerCase();
+
+  assert.ok(!lower.includes("onload"));
+  assert.ok(!lower.includes("<script"));
+  assert.ok(!lower.includes("script-space"));
+  assert.ok(!lower.includes("<svg"));
+  assert.ok(!lower.includes("svg1"));
+  assert.ok(!lower.includes("svg2"));
+  assert.ok(!lower.includes("svg3"));
+  assert.ok(!lower.includes("<iframe"));
+  assert.ok(!lower.includes("evil.example.org"));
+  assert.ok(!lower.includes("<meta"));
+  assert.ok(!lower.includes("javascript:"));
+  assert.ok(!lower.includes("@import"));
+  assert.ok(!lower.includes("expression("));
+
+  // Safe markup and styles are preserved
+  assert.ok(res.html.includes('<img src="https://cdn.example.org/a.png">'));
+  assert.ok(res.html.includes("<a>Click</a>"));
+  assert.ok(res.html.includes("color: #222"));
+  assert.ok(res.html.includes("color: green"));
+  assert.ok(res.html.includes("Body"));
+
+  // External origins include only the sanitized <img> and exclude stripped <iframe> / @import
+  assert.equal(res.hasExternalImages, true);
+  assert.deepEqual(res.externalImageOrigins, ["https://cdn.example.org/"]);
+
+  // Also test unclosed <svg onload=alert(1)> and nested <scr<script></script>ipt> in isolation
+  const unclosedSvg = sanitizeEmailHtml("<p>Before</p><svg onload=alert(1)>", new Map());
+  assert.equal(unclosedSvg.html, "<p>Before</p>");
+
+  const nestedScript = sanitizeEmailHtml("<scr<script></script>ipt>alert(1)</script>", new Map());
+  assert.ok(!nestedScript.html.toLowerCase().includes("<script"));
+});
+
+test("parseRawEmail inlines image/png cid attachments but blocks image/svg+xml and text/html cid attachments", async () => {
+  const pngBase64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const svgBase64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>').toString("base64");
+  const htmlBase64 = Buffer.from("<script>alert(1)</script>").toString("base64");
+
+  const raw = [
+    "From: Sender <sender@example.com>",
+    "To: Receiver <receiver@example.com>",
+    "Subject: CID Type Check",
+    "Date: Tue, 15 Dec 2026 09:05:00 +0800",
+    "MIME-Version: 1.0",
+    'Content-Type: multipart/related; boundary="cidb1"',
+    "",
+    "--cidb1",
+    'Content-Type: text/html; charset="utf-8"',
+    "",
+    '<p><img src="cid:goodpng"><img src="cid:badsvg"><img src="cid:badhtml"></p>',
+    "--cidb1",
+    'Content-Type: image/png; name="ok.png"',
+    "Content-ID: <goodpng>",
+    "Content-Disposition: inline",
+    "Content-Transfer-Encoding: base64",
+    "",
+    pngBase64,
+    "--cidb1",
+    'Content-Type: image/svg+xml; name="bad.svg"',
+    "Content-ID: <badsvg>",
+    "Content-Disposition: inline",
+    "Content-Transfer-Encoding: base64",
+    "",
+    svgBase64,
+    "--cidb1",
+    'Content-Type: text/html; name="bad.html"',
+    "Content-ID: <badhtml>",
+    "Content-Disposition: inline",
+    "Content-Transfer-Encoding: base64",
+    "",
+    htmlBase64,
+    "--cidb1--",
+  ].join("\r\n");
+
+  const parsed = await parseRawEmail(raw);
+  assert.ok(parsed.html);
+  assert.ok(parsed.html.includes(`data:image/png;base64,${pngBase64}`));
+  assert.ok(!parsed.html.includes("data:image/svg+xml"));
+  assert.ok(!parsed.html.includes("data:text/html"));
+  assert.ok(!parsed.html.includes("cid:badsvg"));
+  assert.ok(!parsed.html.includes("cid:badhtml"));
+});
+
+test("buildEmailHtmlDocument unwraps full documents, sanitizes theme colors, and includes link interceptor", () => {
+  const fullHtml =
+    '<!doctype html><html><head><style>.hero { color: #334455; }</style></head><body><p>Hi</p></body></html>';
+  const doc = buildEmailHtmlDocument(fullHtml, {
+    surface0: "#ffffff; background: url(https://evil.example.org/x)",
+    foreground: "expression(alert(1))",
+    foregroundMuted: "red; } body { display: none",
+    border: "url(javascript:alert(1))",
+    accent: "#2563eb",
+  });
+
+  // Unwrapped cleanly: single outer doctype/html/body and hoisted head style
+  assert.equal((doc.match(/<!doctype html>/gi) ?? []).length, 1);
+  assert.equal((doc.match(/<html\b/gi) ?? []).length, 1);
+  assert.equal((doc.match(/<body\b/gi) ?? []).length, 1);
+
+  const rootMatch = doc.match(/<div class="paseo-mail-root">([\s\S]*?)<\/div>/);
+  assert.ok(rootMatch);
+  assert.equal(rootMatch[1], "<p>Hi</p>");
+  assert.ok(!/<(?:!doctype|html|head|body)\b/i.test(rootMatch[1]));
+
+  const headEnd = doc.indexOf("</head>");
+  const hoistedStyleIdx = doc.indexOf(".hero { color: #334455; }");
+  assert.ok(hoistedStyleIdx > 0 && hoistedStyleIdx < headEnd);
+
+  // Invalid theme colors rejected and link interceptor included
+  assert.ok(!doc.includes("evil.example.org"));
+  assert.ok(!doc.includes("expression("));
+  assert.ok(!doc.includes("display: none"));
+  assert.ok(!doc.includes("javascript:alert"));
+  assert.ok(doc.includes('type: "paseo-email:open-link"'));
+  assert.ok(doc.includes("window.parent.postMessage"));
+
+  // Plain HTML (without explicit styling) also falls back cleanly when all theme colors are invalid
+  const plainDoc = buildEmailHtmlDocument("<p>Plain</p>", {
+    surface0: "red; color: blue",
+    foreground: "url(https://evil.example.org/a)",
+    foregroundMuted: "expression(1)",
+    border: "invalid!color",
+    accent: "url(javascript:void(0))",
+  });
+  assert.ok(plainDoc.includes("background: #ffffff;"));
+  assert.ok(plainDoc.includes("color: #1f2937;"));
+  assert.ok(plainDoc.includes("border-left: 2px solid #e5e7eb;"));
+  assert.ok(plainDoc.includes("color: #6b7280;"));
+  assert.ok(plainDoc.includes("a { color: #2563eb; }"));
+});
+
+// ============================================================================
+// 4. POP3 protocol hardening
+// ============================================================================
+
+function startCustomPop3Server(
+  onCommand: (cmd: string, arg: string, socket: net.Socket) => void,
+) {
+  return new Promise<{ server: net.Server; port: number }>((resolve) => {
+    const server = net.createServer((socket) => {
+      socket.write("+OK Custom POP3 ready\r\n");
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        let idx: number;
+        while ((idx = buf.indexOf("\r\n")) !== -1) {
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const [cmdRaw, ...rest] = line.split(" ");
+          onCommand((cmdRaw ?? "").toUpperCase(), rest.join(" "), socket);
+        }
+      });
+    });
+
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as net.AddressInfo;
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+test("Pop3Client rejects CRLF in username and password", async () => {
+  const cases = [
+    { username: "user\r\nSTAT", password: "ok" },
+    { username: "user\nSTAT", password: "ok" },
+    { username: "user", password: "ok\r\nDELE 1" },
+    { username: "user", password: "ok\rDELE 1" },
+  ];
+
+  for (const creds of cases) {
+    const client = new Pop3Client({
+      host: "127.0.0.1",
+      port: 1,
+      security: "none",
+      username: creds.username,
+      password: creds.password,
+    });
+    await assert.rejects(() => client.connect(), /CR or LF/i);
+    client.close();
+  }
+});
+
+test("Pop3Client accepts +OK multiline RETR body starting with -ERR and rejects invalid msgNum", async () => {
+  const { server, port } = await startCustomPop3Server((cmd, _arg, socket) => {
+    if (cmd === "USER" || cmd === "PASS") {
+      socket.write("+OK\r\n");
+    } else if (cmd === "RETR") {
+      socket.write("+OK 36 octets\r\n-ERR this is actually body text\r\nLine 2\r\n.\r\n");
+    } else if (cmd === "QUIT") {
+      socket.write("+OK bye\r\n");
+      socket.end();
+    } else {
+      socket.write("-ERR unsupported\r\n");
+    }
+  });
+
+  const client = new Pop3Client({
+    host: "127.0.0.1",
+    port,
+    security: "none",
+    username: "me@example.com",
+    password: "secret",
+  });
+
+  try {
+    await client.connect();
+    const raw = (await client.retr(1)).toString("utf8");
+    assert.equal(raw, "-ERR this is actually body text\r\nLine 2");
+
+    for (const badNum of [0, -1, 1.5]) {
+      await assert.rejects(() => client.retr(badNum), /Invalid POP3 message number/i);
+      await assert.rejects(() => client.dele(badNum), /Invalid POP3 message number/i);
+    }
+
+    await client.quit();
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
+test("Pop3Client enforces maxMessageBytes on oversized multiline responses", async () => {
+  const { server, port } = await startCustomPop3Server((cmd, _arg, socket) => {
+    if (cmd === "USER" || cmd === "PASS") {
+      socket.write("+OK\r\n");
+    } else if (cmd === "RETR") {
+      const oversized = "X".repeat(600);
+      socket.write(`+OK ${oversized.length} octets\r\n${oversized}\r\n.\r\n`);
+    } else if (cmd === "QUIT") {
+      socket.write("+OK bye\r\n");
+      socket.end();
+    }
+  });
+
+  const client = new Pop3Client({
+    host: "127.0.0.1",
+    port,
+    security: "none",
+    username: "me@example.com",
+    password: "secret",
+    maxMessageBytes: 128,
+  });
+
+  try {
+    await client.connect();
+    await assert.rejects(() => client.retr(1), /exceeds maximum allowed size/i);
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
+test("Pop3Client uidl() falls back to LIST on -ERR but rejects on abrupt disconnect", async () => {
+  const fallbackSrv = await startCustomPop3Server((cmd, _arg, socket) => {
+    if (cmd === "USER" || cmd === "PASS") {
+      socket.write("+OK\r\n");
+    } else if (cmd === "UIDL") {
+      socket.write("-ERR UIDL not supported\r\n");
+    } else if (cmd === "LIST") {
+      socket.write("+OK 2 messages\r\n1 120\r\n2 340\r\n.\r\n");
+    } else if (cmd === "QUIT") {
+      socket.write("+OK bye\r\n");
+      socket.end();
+    }
+  });
+
+  const disconnectSrv = await startCustomPop3Server((cmd, _arg, socket) => {
+    if (cmd === "USER" || cmd === "PASS") {
+      socket.write("+OK\r\n");
+    } else if (cmd === "UIDL") {
+      socket.destroy();
+    }
+  });
+
+  const c1 = new Pop3Client({
+    host: "127.0.0.1",
+    port: fallbackSrv.port,
+    security: "none",
+    username: "me@example.com",
+    password: "secret",
+  });
+  const c2 = new Pop3Client({
+    host: "127.0.0.1",
+    port: disconnectSrv.port,
+    security: "none",
+    username: "me@example.com",
+    password: "secret",
+  });
+
+  try {
+    await c1.connect();
+    const listEntries = await c1.uidl();
+    assert.deepEqual(listEntries, [
+      { msgNum: 1, uid: "msg-1-120" },
+      { msgNum: 2, uid: "msg-2-340" },
+    ]);
+    await c1.quit();
+
+    await c2.connect();
+    await assert.rejects(() => c2.uidl(), /closed/i);
+  } finally {
+    c1.close();
+    c2.close();
+    fallbackSrv.server.close();
+    disconnectSrv.server.close();
+  }
+});
+
+// ============================================================================
+// 5. SMTP & Format helpers
+// ============================================================================
+
+function hasUnpairedSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+test("makeSnippet does not split UTF-16 surrogate pairs and parseRecipientInput preserves quoted commas", () => {
+  const withEmoji = `${"a".repeat(10)}😀${"b".repeat(10)}`;
+  // maxLen=12 cuts right between the high and low surrogate of 😀 (index 10 and 11)
+  const cutBeforeEmoji = makeSnippet(withEmoji, 12);
+  assert.equal(cutBeforeEmoji, `${"a".repeat(10)}…`);
+  assert.equal(hasUnpairedSurrogate(cutBeforeEmoji), false);
+
+  // maxLen=13 fits the entire emoji cleanly
+  const cutAfterEmoji = makeSnippet(withEmoji, 13);
+  assert.equal(cutAfterEmoji, `${"a".repeat(10)}😀…`);
+  assert.equal(hasUnpairedSurrogate(cutAfterEmoji), false);
+
+  assert.deepEqual(
+    parseRecipientInput('"Doe, John" <john@example.com>, jane@example.com'),
+    ['"Doe, John" <john@example.com>', "jane@example.com"],
+  );
+  assert.deepEqual(
+    parseRecipientInput('"O\\"Connor, Pat" <pat@example.com>; sam@example.com\nlee@example.com'),
+    ['"O\\"Connor, Pat" <pat@example.com>', "sam@example.com", "lee@example.com"],
+  );
+});
+
+test("sendSmtpMail handles quotes, backslashes, and CJK in fromName and strips CRLF from subject", async () => {
+  const smtp = await startMockSmtpServer();
+  try {
+    const fromName = '张"三" \\ Admin';
+    await sendSmtpMail(
+      {
+        host: "127.0.0.1",
+        port: smtp.port,
+        security: "none",
+        username: "sender@example.com",
+        password: "secret",
+      },
+      {
+        fromName,
+        fromEmail: "sender@example.com",
+        to: ["dest@example.com"],
+        subject: "Hello\r\nBcc: evil@example.com\nWorld",
+        text: "SMTP header hardening test",
+      },
+    );
+
+    assert.equal(smtp.received.length, 1);
+    const rawMsg = smtp.received[0];
+    const headerBlock = rawMsg.split(/\r?\n\r?\n/, 1)[0] ?? "";
+    assert.ok(!/^Bcc:/im.test(headerBlock));
+
+    const parsed = await parseRawEmail(rawMsg);
+    assert.equal(parsed.from.name, fromName);
+    assert.equal(parsed.from.address, "sender@example.com");
+    assert.equal(parsed.subject, "HelloBcc: evil@example.comWorld");
+  } finally {
+    smtp.server.close();
+  }
+});
+
+// ============================================================================
+// 6. EmailService flows
+// ============================================================================
+
+test("EmailService.saveAccount with skipVerify rejects empty password for new accounts", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-pass-"));
+  const pop3 = await startMockPop3Server([]);
+  const smtp = await startMockSmtpServer();
+  const service = new EmailService({ dataDir });
+
+  try {
+    const baseInput = {
+      email: "newuser@example.com",
+      receiveProtocol: "pop3" as const,
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none" as const,
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none" as const,
+      skipVerify: true,
+    };
+
+    await assert.rejects(
+      () => service.saveAccount({ ...baseInput, password: "" }),
+      /Password is required/i,
+    );
+    await assert.rejects(
+      () => service.saveAccount({ ...baseInput }),
+      /Password is required/i,
+    );
+
+    // Creating with a password succeeds, and updating existing account without re-entering password preserves it
+    const created = await service.saveAccount({ ...baseInput, password: "secret123" });
+    await service.syncAccounts({ accountId: created.id });
+
+    const updated = await service.saveAccount({
+      ...baseInput,
+      id: created.id,
+      name: "Renamed",
+      password: "",
+    });
+    await service.syncAccounts({ accountId: updated.id });
+    assert.equal(updated.name, "Renamed");
+    const decrypted = await service.storage.getDecryptedAccount(created.id);
+    assert.equal(decrypted?.password, "secret123");
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService draft attachments and cross-account draft move and send", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-drafts-"));
+  const pop3 = await startMockPop3Server([]);
+  const smtp = await startMockSmtpServer();
+  const service = new EmailService({ dataDir });
+
+  try {
+    const accountA = await service.saveAccount({
+      name: "Account A",
+      email: "alice@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    const accountB = await service.saveAccount({
+      name: "Account B",
+      email: "bob@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    await service.syncAccounts();
+
+    // 1. Save draft on Account A with 2 attachments
+    const draftA = await service.saveDraft({
+      accountId: accountA.id,
+      to: ["dest@example.com"],
+      subject: "Draft Move Test",
+      text: "Initial draft text",
+      attachments: [
+        {
+          filename: "keep.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("keep-payload", "utf8").toString("base64"),
+        },
+        {
+          filename: "drop.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("drop-payload", "utf8").toString("base64"),
+        },
+      ],
+    });
+    assert.equal(draftA.attachmentCount, 2);
+
+    const detailA = await service.getMessage(accountA.id, draftA.id);
+    const keepMetaA = detailA.attachments.find((a) => a.filename === "keep.txt");
+    assert.ok(keepMetaA);
+
+    // 2. Re-save keeping 1 + adding 1 and moving to Account B
+    const draftB = await service.saveDraft({
+      id: draftA.id,
+      accountId: accountB.id,
+      previousAccountId: accountA.id,
+      to: ["dest@example.com"],
+      subject: "Draft Move Test Updated",
+      text: "Moved draft text",
+      keepAttachmentIds: [keepMetaA.id],
+      attachments: [
+        {
+          filename: "added.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("added-payload", "utf8").toString("base64"),
+        },
+      ],
+    });
+    assert.equal(draftB.accountId, accountB.id);
+    assert.equal(draftB.attachmentCount, 2);
+
+    // Verify Account A draft and its artifacts are completely removed
+    const draftsA = await service.listMessages({ folder: "drafts", accountId: accountA.id });
+    assert.equal(draftsA.messages.length, 0);
+    assert.equal(await service.storage.loadMessageBody(accountA.id, draftA.id), null);
+
+    // Verify Account B has the draft with keep.txt + added.txt
+    const detailB = await service.getMessage(accountB.id, draftB.id);
+    assert.deepEqual(
+      detailB.attachments.map((a) => a.filename).sort(),
+      ["added.txt", "keep.txt"],
+    );
+    const keepMetaB = detailB.attachments.find((a) => a.filename === "keep.txt");
+    assert.ok(keepMetaB);
+
+    // 3. Send from Account B keeping keep.txt from draft + adding send-new.txt
+    await service.sendEmail({
+      accountId: accountB.id,
+      to: ["dest@example.com"],
+      subject: "Draft Move Test Updated",
+      text: "Final sent body",
+      draftId: draftB.id,
+      draftAccountId: accountB.id,
+      draftAttachmentIds: [keepMetaB.id],
+      attachments: [
+        {
+          filename: "send-new.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("send-new-payload", "utf8").toString("base64"),
+        },
+      ],
+    });
+
+    assert.equal(smtp.received.length, 1);
+    const parsedSent = await parseRawEmail(smtp.received[0]);
+    const sentAttMap = new Map(
+      parsedSent.attachments.map((a) => [a.meta.filename, a.content.toString("utf8")]),
+    );
+    assert.deepEqual(Array.from(sentAttMap.keys()).sort(), ["keep.txt", "send-new.txt"]);
+    assert.equal(sentAttMap.get("keep.txt"), "keep-payload");
+    assert.equal(sentAttMap.get("send-new.txt"), "send-new-payload");
+
+    // Draft removed from Account B after send
+    const draftsB = await service.listMessages({ folder: "drafts", accountId: accountB.id });
+    assert.equal(draftsB.messages.length, 0);
+    assert.equal(await service.storage.loadMessageBody(accountB.id, draftB.id), null);
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService.emptyTrash deletes all trash messages in batch and emits a single updated event", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-trash-"));
+  const pop3 = await startMockPop3Server([
+    {
+      uid: "u1",
+      raw: "From: a@example.com\r\nTo: me@example.com\r\nSubject: Trash 1\r\nDate: Tue, 15 Dec 2026 09:00:00 +0800\r\n\r\nBody 1",
+    },
+    {
+      uid: "u2",
+      raw: "From: a@example.com\r\nTo: me@example.com\r\nSubject: Trash 2\r\nDate: Tue, 15 Dec 2026 09:01:00 +0800\r\n\r\nBody 2",
+    },
+    {
+      uid: "u3",
+      raw: "From: a@example.com\r\nTo: me@example.com\r\nSubject: Trash 3\r\nDate: Tue, 15 Dec 2026 09:02:00 +0800\r\n\r\nBody 3",
+    },
+    {
+      uid: "u4",
+      raw: "From: a@example.com\r\nTo: me@example.com\r\nSubject: Keep Inbox\r\nDate: Tue, 15 Dec 2026 09:03:00 +0800\r\n\r\nBody 4",
+    },
+  ]);
+  const smtp = await startMockSmtpServer();
+  const service = new EmailService({ dataDir });
+
+  try {
+    const account = await service.saveAccount({
+      email: "me@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    await service.syncAccounts({ accountId: account.id });
+
+    await service.updateMessage({ accountId: account.id, id: "pop3:u1", folder: "trash" });
+    await service.updateMessage({ accountId: account.id, id: "pop3:u2", folder: "trash" });
+    await service.updateMessage({ accountId: account.id, id: "pop3:u3", folder: "trash" });
+
+    const events: EmailEvent[] = [];
+    const unsubscribe = service.subscribe((ev) => events.push(ev));
+
+    const deletedCount = await service.emptyTrash(account.id);
+    unsubscribe();
+
+    assert.equal(deletedCount, 3);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "updated");
+
+    const trashAfter = await service.listMessages({ folder: "trash", accountId: account.id });
+    assert.equal(trashAfter.messages.length, 0);
+
+    const inboxAfter = await service.listMessages({ folder: "inbox", accountId: account.id });
+    assert.equal(inboxAfter.messages.length, 1);
+    assert.equal(inboxAfter.messages[0].id, "pop3:u4");
+
+    // Artifacts of emptied trash messages are deleted
+    assert.equal(await service.storage.loadMessageBody(account.id, "pop3:u1"), null);
+    assert.equal(await service.storage.loadMessageBody(account.id, "pop3:u2"), null);
+    assert.equal(await service.storage.loadMessageBody(account.id, "pop3:u3"), null);
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService first sync suppresses notifications even with existing draft; subsequent sync notifies with newest email", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-notify-"));
+  const pop3Messages: Array<{ uid: string; raw: string }> = [
+    {
+      uid: "uid-initial",
+      raw: [
+        "From: Initial <init@example.com>",
+        "To: User <user@example.com>",
+        "Subject: Initial Mail",
+        "Date: Tue, 15 Dec 2026 08:00:00 +0800",
+        "",
+        "Already in inbox before first sync.",
+      ].join("\r\n"),
+    },
+  ];
+  const pop3 = await startMockPop3Server(pop3Messages);
+
+  const sentNotifications: PluginNotificationSendInput[] = [];
+  const notifications: PluginNotifications = {
+    async send(input) {
+      sentNotifications.push(input);
+      return { status: "sent", notificationId: `n-${sentNotifications.length}` };
+    },
+  };
+
+  const service = new EmailService({ dataDir, notifications });
+  try {
+    const accountId = "acc-notify";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId, { name: "Work Mail", email: "user@example.com" }),
+      receivePort: pop3.port,
+      lastSyncAt: null,
+    });
+
+    // Save a draft BEFORE first sync so the account index is non-empty while lastSyncAt is still null
+    await service.saveDraft({
+      accountId,
+      to: ["colleague@example.com"],
+      subject: "Pre-existing Draft",
+      text: "Draft written before first sync",
+    });
+
+    // First sync (lastSyncAt === null) with notify: true -> must NOT send notification
+    const firstSync = await service.syncAccounts({ accountId, notify: true });
+    assert.equal(firstSync.synced, 1);
+    assert.equal(firstSync.newCount, 0);
+    assert.equal(sentNotifications.length, 0);
+
+    const afterFirstInbox = await service.listMessages({ folder: "inbox", accountId });
+    assert.equal(afterFirstInbox.messages.length, 1);
+    assert.equal(afterFirstInbox.messages[0].subject, "Initial Mail");
+
+    // Subsequent sync with 2 new emails (newest added before older to verify date sorting)
+    pop3Messages.push(
+      {
+        uid: "uid-newest",
+        raw: [
+          "From: Boss <boss@example.com>",
+          "To: User <user@example.com>",
+          "Subject: Newest Urgent Update",
+          "Date: Tue, 15 Dec 2026 12:30:00 +0800",
+          "",
+          "Latest news.",
+        ].join("\r\n"),
+      },
+      {
+        uid: "uid-older",
+        raw: [
+          "From: Newsletter <news@example.com>",
+          "To: User <user@example.com>",
+          "Subject: Older Digest",
+          "Date: Tue, 15 Dec 2026 10:00:00 +0800",
+          "",
+          "Earlier digest.",
+        ].join("\r\n"),
+      },
+    );
+
+    const secondSync = await service.syncAccounts({ accountId, notify: true });
+    assert.equal(secondSync.synced, 1);
+    assert.equal(secondSync.newCount, 2);
+    assert.equal(sentNotifications.length, 1);
+
+    const notif = sentNotifications[0];
+    assert.equal(notif.title, "Work Mail (2)");
+    assert.equal(notif.body, "Newest Urgent Update");
+    assert.equal(notif.key, `email:${accountId}:pop3:uid-newest`);
+    assert.deepEqual(notif.open, {
+      type: "screen",
+      screenId: "email",
+      params: { accountId, messageId: "pop3:uid-newest" },
+    });
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});

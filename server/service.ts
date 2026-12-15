@@ -1,0 +1,1274 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, extname, join } from "node:path";
+import type { PluginNotifications } from "@getpaseo/plugin/server";
+import type {
+  AccountInput,
+  AccountPublic,
+  AttachmentMeta,
+  EmailAddress,
+  FolderId,
+  MessageDetail,
+  MessageSummary,
+  OutgoingAttachment,
+  StoredFolder,
+} from "../shared/contracts";
+import { formatAddressShort, makeSnippet } from "../shared/format";
+import { ACCOUNT_COLORS, classifyMailError, detectConfigForEmail } from "../shared/presets";
+import {
+  deleteImapMessagePermanently,
+  deleteImapMessagesBatch,
+  fetchImapRawMessage,
+  moveImapMessage,
+  syncImapAccount,
+  testImapConnection,
+  updateImapFlags,
+} from "./imap";
+import { parseRawEmail } from "./mime";
+import { Pop3Client, testPop3Connection } from "./pop3";
+import { sendSmtpMail, testSmtpConnection } from "./smtp";
+import { EmailStorage, type DecryptedAccount } from "./storage";
+
+export type EmailEvent = {
+  type: "updated" | "syncStart" | "syncEnd" | "newMail";
+  accountId?: string;
+  unreadCount?: number;
+};
+
+type EventListener = (event: EmailEvent) => void;
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || String(err);
+  return String(err);
+}
+
+function parseSimpleAddress(raw: string): EmailAddress {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(.*?)\s*<([^<>]+)>$/);
+  if (match) {
+    const name = match[1].replace(/^["']|["']$/g, "").trim();
+    return { name: name || undefined, address: match[2].trim() };
+  }
+  return { address: trimmed };
+}
+
+const MAX_DELETED_REMOTE_UIDS = 2000;
+
+function encodeScopedUid(mailbox: string, uid: string): string {
+  return `${mailbox}:${uid}`;
+}
+
+function parseScopedUid(entry: string): { mailbox: string; uid: string } | null {
+  const sepIdx = entry.lastIndexOf(":");
+  if (sepIdx <= 0 || sepIdx === entry.length - 1) return null;
+  return {
+    mailbox: entry.slice(0, sepIdx),
+    uid: entry.slice(sepIdx + 1),
+  };
+}
+
+function appendDeletedRemoteUid(list: string[], key: string): string[] {
+  if (!list.includes(key)) {
+    list.push(key);
+    if (list.length > MAX_DELETED_REMOTE_UIDS) {
+      return list.slice(-MAX_DELETED_REMOTE_UIDS);
+    }
+  }
+  return list;
+}
+
+async function writeUniqueDownloadFile(filename: string, buffer: Buffer): Promise<string> {
+  const rawName = basename(filename).replace(/[/\\:*?"<>|]/g, "_").trim();
+  const safeName = !rawName || rawName === "." || rawName === ".." ? "attachment" : rawName;
+  const downloadsDir = join(homedir(), "Downloads");
+  await mkdir(downloadsDir, { recursive: true });
+  const ext = extname(safeName);
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+
+  for (let i = 0; i < 100; i++) {
+    const candidate = join(downloadsDir, i === 0 ? safeName : `${stem} (${i})${ext}`);
+    try {
+      await writeFile(candidate, buffer, { flag: "wx" });
+      return candidate;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "EEXIST") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const fallback = join(downloadsDir, `${stem}-${Date.now()}-${randomUUID().slice(0, 6)}${ext}`);
+    try {
+      await writeFile(fallback, buffer, { flag: "wx" });
+      return fallback;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "EEXIST") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error("Failed to save attachment to a unique path");
+}
+
+export class EmailService {
+  readonly storage: EmailStorage;
+  private readonly notifications?: PluginNotifications;
+  private readonly listeners = new Set<EventListener>();
+  private readonly syncingPromises = new Map<
+    string,
+    Promise<{ newCount: number; error?: string; deleted?: boolean }>
+  >();
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private syncIntervalMinutes = 5;
+  private notifyNewMail = true;
+  private disposed = false;
+
+  constructor(options?: { dataDir?: string; notifications?: PluginNotifications }) {
+    this.storage = new EmailStorage(options?.dataDir);
+    this.notifications = options?.notifications;
+  }
+
+  configure(settings: { syncIntervalMinutes: number; notifyNewMail: boolean }) {
+    this.syncIntervalMinutes = settings.syncIntervalMinutes;
+    this.notifyNewMail = settings.notifyNewMail;
+    this.scheduleBackgroundSync();
+  }
+
+  private scheduleBackgroundSync() {
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (this.disposed || this.syncIntervalMinutes <= 0) return;
+
+    const intervalMs = Math.max(1, this.syncIntervalMinutes) * 60_000;
+    const timer = setInterval(() => {
+      void this.syncAccounts({ notify: true }).catch(() => {});
+    }, intervalMs);
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as NodeJS.Timeout).unref();
+    }
+    this.syncTimer = timer;
+  }
+
+  dispose() {
+    this.disposed = true;
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.listeners.clear();
+  }
+
+  subscribe(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: EmailEvent) {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore individual subscriber failures
+      }
+    }
+  }
+
+  async getState() {
+    const { accounts, counts, lastSyncAt } = await this.storage.computeCountsAndAccounts();
+    return {
+      accounts,
+      counts,
+      syncingAccountIds: Array.from(this.syncingPromises.keys()),
+      lastSyncAt,
+    };
+  }
+
+  async listMessages(input: {
+    folder: FolderId;
+    accountId?: string | null;
+    query?: string;
+    limit?: number;
+    offset?: number;
+  }) {
+    return this.storage.queryMessages(input);
+  }
+
+  async getMessage(accountId: string, id: string): Promise<MessageDetail> {
+    const cached = await this.storage.getMessageDetailFromCache(accountId, id);
+    if (cached) {
+      return cached;
+    }
+
+    // If summary exists without cached body (e.g. large IMAP email), download on demand.
+    const idx = await this.storage.loadAccountIndex(accountId);
+    const summary = idx.messages.find((m) => m.id === id);
+    if (!summary) {
+      throw new Error("Message not found");
+    }
+
+    if (summary.remoteMailbox && summary.remoteUid) {
+      const account = await this.storage.getDecryptedAccount(accountId);
+      if (account && account.receiveProtocol === "imap") {
+        const raw = await fetchImapRawMessage(
+          {
+            host: account.receiveHost,
+            port: account.receivePort,
+            security: account.receiveSecurity,
+            username: account.username,
+            password: account.password,
+          },
+          summary.remoteMailbox,
+          summary.remoteUid,
+        );
+        if (raw) {
+          const parsed = await parseRawEmail(raw);
+          const nonInline = parsed.attachments.filter((a) => !a.meta.inline);
+          await this.storage.saveMessageBody(
+            accountId,
+            id,
+            {
+              bcc: parsed.bcc.length > 0 ? parsed.bcc : undefined,
+              text: parsed.text,
+              html: parsed.html,
+              attachments: nonInline.map((a) => a.meta),
+              hasExternalImages: parsed.hasExternalImages,
+              externalImageOrigins: parsed.externalImageOrigins,
+              inReplyTo: parsed.inReplyTo,
+              references: parsed.references.length > 0 ? parsed.references : undefined,
+            },
+            nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+          );
+
+          await this.storage.mutateAccountIndex(accountId, (index) => {
+            const target = index.messages.find((m) => m.id === id);
+            if (target) {
+              target.snippet = parsed.snippet;
+              target.hasAttachments = nonInline.length > 0;
+              target.attachmentCount = nonInline.length;
+            }
+          });
+
+          return {
+            ...summary,
+            snippet: parsed.snippet,
+            hasAttachments: nonInline.length > 0,
+            attachmentCount: nonInline.length,
+            bcc: parsed.bcc.length > 0 ? parsed.bcc : undefined,
+            text: parsed.text,
+            html: parsed.html,
+            attachments: nonInline.map((a) => a.meta),
+            hasExternalImages: parsed.hasExternalImages,
+            externalImageOrigins: parsed.externalImageOrigins,
+            inReplyTo: parsed.inReplyTo,
+            references: parsed.references.length > 0 ? parsed.references : undefined,
+          };
+        }
+      }
+    }
+
+    return {
+      ...summary,
+      text: summary.snippet,
+      html: null,
+      attachments: [],
+      hasExternalImages: false,
+      externalImageOrigins: [],
+    };
+  }
+
+  private async resolvePasswordForInput(input: AccountInput): Promise<string> {
+    if (input.password && input.password.length > 0) {
+      return input.password;
+    }
+    if (input.id) {
+      const existing = await this.storage.getDecryptedAccount(input.id);
+      if (existing?.password) return existing.password;
+    }
+    throw new Error("Password is required");
+  }
+
+  async testAccount(input: AccountInput): Promise<{
+    ok: boolean;
+    receiveOk: boolean;
+    smtpOk: boolean;
+    errorCode?: string;
+    error?: string;
+  }> {
+    let password: string;
+    try {
+      password = await this.resolvePasswordForInput(input);
+    } catch (err) {
+      return {
+        ok: false,
+        receiveOk: false,
+        smtpOk: false,
+        errorCode: "auth_failed",
+        error: errorMessage(err),
+      };
+    }
+
+    const username = input.username?.trim() || input.email.trim();
+    let receiveOk = false;
+    let smtpOk = false;
+    let firstError = "";
+
+    try {
+      if (input.receiveProtocol === "pop3") {
+        await testPop3Connection({
+          host: input.receiveHost,
+          port: input.receivePort,
+          security: input.receiveSecurity,
+          username,
+          password,
+        });
+      } else {
+        await testImapConnection({
+          host: input.receiveHost,
+          port: input.receivePort,
+          security: input.receiveSecurity,
+          username,
+          password,
+        });
+      }
+      receiveOk = true;
+    } catch (err) {
+      firstError = errorMessage(err);
+    }
+
+    try {
+      await testSmtpConnection({
+        host: input.smtpHost,
+        port: input.smtpPort,
+        security: input.smtpSecurity,
+        username,
+        password,
+      });
+      smtpOk = true;
+    } catch (err) {
+      if (!firstError) {
+        firstError = errorMessage(err);
+      }
+    }
+
+    if (receiveOk && smtpOk) {
+      return { ok: true, receiveOk: true, smtpOk: true };
+    }
+
+    const presetId = input.presetId || detectConfigForEmail(input.email)?.presetId;
+    return {
+      ok: false,
+      receiveOk,
+      smtpOk,
+      errorCode: classifyMailError(firstError, presetId),
+      error: firstError,
+    };
+  }
+
+  async saveAccount(input: AccountInput): Promise<AccountPublic> {
+    if (!input.skipVerify) {
+      const check = await this.testAccount(input);
+      if (!check.ok) {
+        throw new Error(check.error || "Connection test failed");
+      }
+    }
+
+    const existingList = await this.storage.listStoredAccounts();
+    const existing = input.id ? existingList.find((a) => a.id === input.id) : undefined;
+    if (!existing && (!input.password || input.password.length === 0)) {
+      throw new Error("Password is required");
+    }
+    const id = existing?.id ?? randomUUID();
+    const email = input.email.trim();
+    const detected = detectConfigForEmail(email, input.receiveProtocol);
+    const defaultName = email.split("@")[0] || email;
+    const color =
+      input.color ||
+      existing?.color ||
+      detected?.color ||
+      ACCOUNT_COLORS[existingList.length % ACCOUNT_COLORS.length];
+
+    await this.storage.saveAccount({
+      id,
+      name: input.name?.trim() || existing?.name || defaultName,
+      email,
+      color,
+      presetId: input.presetId || detected?.presetId || "custom",
+      receiveProtocol: input.receiveProtocol,
+      receiveHost: input.receiveHost.trim(),
+      receivePort: input.receivePort,
+      receiveSecurity: input.receiveSecurity,
+      smtpHost: input.smtpHost.trim(),
+      smtpPort: input.smtpPort,
+      smtpSecurity: input.smtpSecurity,
+      username: input.username?.trim() || email,
+      password: input.password,
+      lastSyncAt: existing?.lastSyncAt ?? null,
+      lastError: null,
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
+    });
+
+    this.emit({ type: "updated", accountId: id });
+
+    // Kick off initial sync in the background so saving feels instantaneous.
+    void this.syncAccounts({ accountId: id, notify: false }).catch(() => {});
+
+    const state = await this.storage.computeCountsAndAccounts();
+    const saved = state.accounts.find((a) => a.id === id);
+    if (!saved) {
+      throw new Error("Failed to read saved account");
+    }
+    return saved;
+  }
+
+  async deleteAccount(accountId: string): Promise<void> {
+    await this.storage.deleteAccount(accountId);
+    this.emit({ type: "updated", accountId });
+  }
+
+  async syncAccounts(options?: {
+    accountId?: string;
+    notify?: boolean;
+  }): Promise<{
+    synced: number;
+    newCount: number;
+    errors: Array<{ accountId: string; error: string }>;
+  }> {
+    const accounts = await this.storage.listDecryptedAccounts();
+    const targets = options?.accountId
+      ? accounts.filter((a) => a.id === options.accountId)
+      : accounts;
+
+    let synced = 0;
+    let totalNew = 0;
+    const errors: Array<{ accountId: string; error: string }> = [];
+
+    for (const account of targets) {
+      let inFlight = this.syncingPromises.get(account.id);
+      if (!inFlight) {
+        this.emit({ type: "syncStart", accountId: account.id });
+        inFlight = (async () => {
+          try {
+            const { newInboxMessages } = await this.syncSingleAccount(account);
+            if (!(await this.storage.accountExists(account.id))) {
+              return { newCount: 0, deleted: true };
+            }
+            const now = new Date().toISOString();
+            await this.storage.updateAccountSyncStatus(account.id, {
+              lastSyncAt: now,
+              lastError: null,
+            });
+
+            if (
+              options?.notify &&
+              this.notifyNewMail &&
+              newInboxMessages.length > 0 &&
+              this.notifications
+            ) {
+              newInboxMessages.sort(
+                (a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0),
+              );
+              const newest = newInboxMessages[0];
+              const title =
+                newInboxMessages.length === 1
+                  ? formatAddressShort(newest.from)
+                  : `${account.name} (${newInboxMessages.length})`;
+              const body =
+                newInboxMessages.length === 1
+                  ? newest.subject || newest.snippet || "(No subject)"
+                  : newest.subject || newest.snippet || "";
+              void this.notifications
+                .send({
+                  title,
+                  body,
+                  key: `email:${account.id}:${newest.id}`,
+                  open: {
+                    type: "screen",
+                    screenId: "email",
+                    params: { accountId: account.id, messageId: newest.id },
+                  },
+                })
+                .catch(() => {});
+            }
+
+            return { newCount: newInboxMessages.length };
+          } catch (err) {
+            if (!(await this.storage.accountExists(account.id))) {
+              return { newCount: 0, deleted: true };
+            }
+            const msg = errorMessage(err);
+            await this.storage.updateAccountSyncStatus(account.id, { lastError: msg });
+            return { newCount: 0, error: msg };
+          } finally {
+            this.syncingPromises.delete(account.id);
+            this.emit({ type: "syncEnd", accountId: account.id });
+          }
+        })();
+        this.syncingPromises.set(account.id, inFlight);
+      }
+
+      const outcome = await inFlight;
+      if (outcome.deleted) {
+        continue;
+      }
+      if (outcome.error) {
+        errors.push({ accountId: account.id, error: outcome.error });
+      } else {
+        synced += 1;
+        totalNew += outcome.newCount;
+      }
+    }
+
+    const { counts } = await this.storage.computeCountsAndAccounts();
+    this.emit({
+      type: totalNew > 0 ? "newMail" : "updated",
+      unreadCount: counts.inboxUnread,
+    });
+
+    return { synced, newCount: totalNew, errors };
+  }
+
+  private async syncSingleAccount(
+    account: DecryptedAccount,
+  ): Promise<{ newInboxMessages: MessageSummary[] }> {
+    if (!(await this.storage.accountExists(account.id))) {
+      return { newInboxMessages: [] };
+    }
+    const existingIndex = await this.storage.loadAccountIndex(account.id);
+    const isFirstSync = account.lastSyncAt === null;
+    const newInboxMessages: MessageSummary[] = [];
+
+    if (account.receiveProtocol === "pop3") {
+      const knownUids = new Set<string>([
+        ...existingIndex.deletedRemoteUids,
+        ...existingIndex.messages
+          .map((m) => m.remoteUid)
+          .filter((u): u is string => Boolean(u)),
+      ]);
+
+      const client = new Pop3Client({
+        host: account.receiveHost,
+        port: account.receivePort,
+        security: account.receiveSecurity,
+        username: account.username,
+        password: account.password,
+      });
+
+      const downloaded: Array<{
+        summary: MessageSummary;
+        parsed: Awaited<ReturnType<typeof parseRawEmail>>;
+      }> = [];
+
+      try {
+        await client.connect();
+        const entries = await client.uidl();
+        // Download newest unseen messages first (capped to 40 per sync).
+        const unseen = entries.filter((e) => !knownUids.has(e.uid)).slice(-40).reverse();
+
+        for (const entry of unseen) {
+          const raw = await client.retr(entry.msgNum);
+          const parsed = await parseRawEmail(raw);
+          const nonInline = parsed.attachments.filter((a) => !a.meta.inline);
+          const summary: MessageSummary = {
+            id: `pop3:${entry.uid}`,
+            accountId: account.id,
+            folder: "inbox",
+            remoteUid: entry.uid,
+            remoteMailbox: "INBOX",
+            messageId: parsed.messageId,
+            subject: parsed.subject,
+            from: parsed.from,
+            to: parsed.to,
+            cc: parsed.cc.length > 0 ? parsed.cc : undefined,
+            date: parsed.date,
+            snippet: parsed.snippet,
+            read: false,
+            starred: false,
+            hasAttachments: nonInline.length > 0,
+            attachmentCount: nonInline.length,
+          };
+          downloaded.push({ summary, parsed });
+        }
+      } finally {
+        await client.quit();
+      }
+
+      if (!(await this.storage.accountExists(account.id))) {
+        return { newInboxMessages: [] };
+      }
+
+      for (const item of downloaded) {
+        const nonInline = item.parsed.attachments.filter((a) => !a.meta.inline);
+        await this.storage.saveMessageBody(
+          account.id,
+          item.summary.id,
+          {
+            bcc: item.parsed.bcc.length > 0 ? item.parsed.bcc : undefined,
+            text: item.parsed.text,
+            html: item.parsed.html,
+            attachments: nonInline.map((a) => a.meta),
+            hasExternalImages: item.parsed.hasExternalImages,
+            externalImageOrigins: item.parsed.externalImageOrigins,
+            inReplyTo: item.parsed.inReplyTo,
+            references: item.parsed.references.length > 0 ? item.parsed.references : undefined,
+          },
+          nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+        );
+      }
+
+      if (downloaded.length > 0) {
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          const existingIds = new Set(idx.messages.map((m) => m.id));
+          for (const item of downloaded) {
+            if (!existingIds.has(item.summary.id)) {
+              idx.messages.push(item.summary);
+              existingIds.add(item.summary.id);
+              if (!isFirstSync) {
+                newInboxMessages.push(item.summary);
+              }
+            }
+          }
+        });
+      }
+
+      return { newInboxMessages };
+    }
+
+    // IMAP sync
+    const knownUidsByMailbox = new Map<string, Set<string>>();
+    const addKnownUid = (mailbox: string, uid: string) => {
+      let set = knownUidsByMailbox.get(mailbox);
+      if (!set) {
+        set = new Set<string>();
+        knownUidsByMailbox.set(mailbox, set);
+      }
+      set.add(uid);
+    };
+
+    for (const msg of existingIndex.messages) {
+      if (!msg.remoteMailbox || !msg.remoteUid) continue;
+      addKnownUid(msg.remoteMailbox, msg.remoteUid);
+    }
+    for (const entry of existingIndex.deletedRemoteUids) {
+      const parsed = parseScopedUid(entry);
+      if (parsed) {
+        addKnownUid(parsed.mailbox, parsed.uid);
+      }
+    }
+
+    const { downloaded, flagUpdates, syncedWindows } = await syncImapAccount(
+      account.id,
+      {
+        host: account.receiveHost,
+        port: account.receivePort,
+        security: account.receiveSecurity,
+        username: account.username,
+        password: account.password,
+      },
+      knownUidsByMailbox,
+    );
+
+    if (!(await this.storage.accountExists(account.id))) {
+      return { newInboxMessages: [] };
+    }
+
+    for (const item of downloaded) {
+      if (!item.parsed) continue;
+      const nonInline = item.parsed.attachments.filter((a) => !a.meta.inline);
+      await this.storage.saveMessageBody(
+        account.id,
+        item.summary.id,
+        {
+          bcc: item.parsed.bcc.length > 0 ? item.parsed.bcc : undefined,
+          text: item.parsed.text,
+          html: item.parsed.html,
+          attachments: nonInline.map((a) => a.meta),
+          hasExternalImages: item.parsed.hasExternalImages,
+          externalImageOrigins: item.parsed.externalImageOrigins,
+          inReplyTo: item.parsed.inReplyTo,
+          references: item.parsed.references.length > 0 ? item.parsed.references : undefined,
+        },
+        nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+      );
+    }
+
+    const removedArtifactIds: string[] = [];
+
+    await this.storage.mutateAccountIndex(account.id, (idx) => {
+      // Reconcile remotely deleted/moved messages within synced windows
+      if (syncedWindows.length > 0) {
+        const windowByMailbox = new Map(
+          syncedWindows.map((w) => [
+            w.remoteMailbox,
+            { minUid: w.minUid, presentSet: new Set(w.presentUids) },
+          ]),
+        );
+        const remaining: MessageSummary[] = [];
+        for (const msg of idx.messages) {
+          const win = msg.remoteMailbox ? windowByMailbox.get(msg.remoteMailbox) : undefined;
+          if (
+            win &&
+            msg.remoteUid &&
+            (win.minUid === null || Number.parseInt(msg.remoteUid, 10) >= win.minUid) &&
+            !win.presentSet.has(msg.remoteUid)
+          ) {
+            removedArtifactIds.push(msg.id);
+            continue;
+          }
+          remaining.push(msg);
+        }
+        idx.messages = remaining;
+      }
+
+      // Apply flag updates from server
+      if (flagUpdates.length > 0) {
+        const updateMap = new Map(
+          flagUpdates.map((u) => [encodeScopedUid(u.remoteMailbox, u.remoteUid), u]),
+        );
+        for (const msg of idx.messages) {
+          if (!msg.remoteMailbox || !msg.remoteUid) continue;
+          const upd = updateMap.get(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
+          if (upd) {
+            msg.read = upd.read;
+            msg.starred = upd.starred;
+          }
+        }
+      }
+
+      const existingIds = new Set(idx.messages.map((m) => m.id));
+      for (const item of downloaded) {
+        if (existingIds.has(item.summary.id)) continue;
+
+        // Deduplicate locally recorded sent messages against IMAP-synced Sent copy
+        if (item.summary.folder === "sent" && item.summary.messageId) {
+          const localSentIdx = idx.messages.findIndex(
+            (m) =>
+              m.folder === "sent" &&
+              !m.remoteUid &&
+              m.messageId &&
+              m.messageId === item.summary.messageId,
+          );
+          if (localSentIdx >= 0) {
+            const [removedLocal] = idx.messages.splice(localSentIdx, 1);
+            if (removedLocal) {
+              removedArtifactIds.push(removedLocal.id);
+            }
+          }
+        }
+
+        idx.messages.push(item.summary);
+        existingIds.add(item.summary.id);
+
+        if (!isFirstSync && item.summary.folder === "inbox" && !item.summary.read) {
+          newInboxMessages.push(item.summary);
+        }
+      }
+    });
+
+    for (const removedId of removedArtifactIds) {
+      await this.storage.removeMessageArtifacts(account.id, removedId);
+    }
+
+    return { newInboxMessages };
+  }
+
+  async updateMessage(input: {
+    accountId: string;
+    id: string;
+    read?: boolean;
+    starred?: boolean;
+    folder?: StoredFolder;
+  }): Promise<MessageSummary> {
+    let targetSummary: MessageSummary | undefined;
+    let previousMailbox: string | undefined;
+    let remoteUid: string | undefined;
+
+    await this.storage.mutateAccountIndex(input.accountId, (idx) => {
+      const msg = idx.messages.find((m) => m.id === input.id);
+      if (!msg) throw new Error("Message not found");
+      previousMailbox = msg.remoteMailbox;
+      remoteUid = msg.remoteUid;
+
+      if (input.read !== undefined) msg.read = input.read;
+      if (input.starred !== undefined) msg.starred = input.starred;
+      if (input.folder !== undefined) msg.folder = input.folder;
+      targetSummary = { ...msg };
+    });
+
+    if (!targetSummary) {
+      throw new Error("Message not found");
+    }
+
+    // Best-effort remote IMAP sync so actions stay snappy in UI.
+    if (previousMailbox && remoteUid) {
+      const account = await this.storage.getDecryptedAccount(input.accountId);
+      if (account && account.receiveProtocol === "imap") {
+        const imapConfig = {
+          host: account.receiveHost,
+          port: account.receivePort,
+          security: account.receiveSecurity,
+          username: account.username,
+          password: account.password,
+        };
+        const flagPromise =
+          input.read !== undefined || input.starred !== undefined
+            ? updateImapFlags(imapConfig, previousMailbox, remoteUid, {
+                read: input.read,
+                starred: input.starred,
+              }).catch(() => {})
+            : Promise.resolve();
+
+        if (input.folder === "trash" || input.folder === "inbox") {
+          const oldMailbox = previousMailbox;
+          const oldUid = remoteUid;
+          const targetFolder = input.folder;
+          void flagPromise
+            .then(() => moveImapMessage(imapConfig, oldMailbox, oldUid, targetFolder))
+            .then(async (res) => {
+              if (!res) return;
+              await this.storage.mutateAccountIndex(input.accountId, (idx) => {
+                const msg = idx.messages.find((m) => m.id === input.id);
+                if (msg) {
+                  if (res.newUid) {
+                    msg.remoteMailbox = res.mailbox;
+                    msg.remoteUid = res.newUid;
+                  } else {
+                    msg.remoteMailbox = undefined;
+                    msg.remoteUid = undefined;
+                  }
+                }
+                idx.deletedRemoteUids = appendDeletedRemoteUid(
+                  idx.deletedRemoteUids,
+                  encodeScopedUid(oldMailbox, oldUid),
+                );
+              });
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    const { counts } = await this.storage.computeCountsAndAccounts();
+    this.emit({ type: "updated", accountId: input.accountId, unreadCount: counts.inboxUnread });
+    return targetSummary;
+  }
+
+  async deleteMessagePermanently(accountId: string, id: string): Promise<void> {
+    const account = await this.storage.getDecryptedAccount(accountId);
+    let removed: MessageSummary | undefined;
+
+    await this.storage.mutateAccountIndex(accountId, (idx) => {
+      const pos = idx.messages.findIndex((m) => m.id === id);
+      if (pos >= 0) {
+        removed = idx.messages[pos];
+        idx.messages.splice(pos, 1);
+        if (removed.remoteUid) {
+          const isImap = account?.receiveProtocol === "imap" && !removed.id.startsWith("pop3:");
+          const key =
+            isImap && removed.remoteMailbox
+              ? encodeScopedUid(removed.remoteMailbox, removed.remoteUid)
+              : removed.remoteUid;
+          idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, key);
+        }
+      }
+    });
+
+    await this.storage.removeMessageArtifacts(accountId, id);
+
+    if (
+      removed?.remoteUid &&
+      removed.remoteMailbox &&
+      account &&
+      account.receiveProtocol === "imap" &&
+      !removed.id.startsWith("pop3:")
+    ) {
+      void deleteImapMessagePermanently(
+        {
+          host: account.receiveHost,
+          port: account.receivePort,
+          security: account.receiveSecurity,
+          username: account.username,
+          password: account.password,
+        },
+        removed.remoteMailbox,
+        removed.remoteUid,
+      ).catch(() => {});
+    }
+
+    const { counts } = await this.storage.computeCountsAndAccounts();
+    this.emit({ type: "updated", accountId, unreadCount: counts.inboxUnread });
+  }
+
+  async emptyTrash(accountId?: string | null): Promise<number> {
+    const accounts = await this.storage.listStoredAccounts();
+    const targets = accountId ? accounts.filter((a) => a.id === accountId) : accounts;
+    let deleted = 0;
+
+    for (const acc of targets) {
+      const removed: MessageSummary[] = [];
+
+      await this.storage.mutateAccountIndex(acc.id, (idx) => {
+        const remaining: MessageSummary[] = [];
+        for (const msg of idx.messages) {
+          if (msg.folder === "trash") {
+            removed.push(msg);
+            if (msg.remoteUid) {
+              const isImap = acc.receiveProtocol === "imap" && !msg.id.startsWith("pop3:");
+              const key =
+                isImap && msg.remoteMailbox
+                  ? encodeScopedUid(msg.remoteMailbox, msg.remoteUid)
+                  : msg.remoteUid;
+              idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, key);
+            }
+          } else {
+            remaining.push(msg);
+          }
+        }
+        idx.messages = remaining;
+      });
+
+      if (removed.length === 0) continue;
+      deleted += removed.length;
+
+      for (const msg of removed) {
+        await this.storage.removeMessageArtifacts(acc.id, msg.id);
+      }
+
+      if (acc.receiveProtocol === "imap") {
+        const uidsByMailbox = new Map<string, string[]>();
+        for (const msg of removed) {
+          if (!msg.remoteMailbox || !msg.remoteUid || msg.id.startsWith("pop3:")) continue;
+          let uids = uidsByMailbox.get(msg.remoteMailbox);
+          if (!uids) {
+            uids = [];
+            uidsByMailbox.set(msg.remoteMailbox, uids);
+          }
+          uids.push(msg.remoteUid);
+        }
+
+        if (uidsByMailbox.size > 0) {
+          const decrypted = await this.storage.getDecryptedAccount(acc.id);
+          if (decrypted) {
+            const imapConfig = {
+              host: decrypted.receiveHost,
+              port: decrypted.receivePort,
+              security: decrypted.receiveSecurity,
+              username: decrypted.username,
+              password: decrypted.password,
+            };
+            for (const [mailbox, uids] of uidsByMailbox) {
+              void deleteImapMessagesBatch(imapConfig, mailbox, uids).catch(() => {});
+            }
+          }
+        }
+      }
+    }
+
+    if (deleted > 0) {
+      const { counts } = await this.storage.computeCountsAndAccounts();
+      this.emit({
+        type: "updated",
+        accountId: accountId ?? undefined,
+        unreadCount: counts.inboxUnread,
+      });
+    }
+
+    return deleted;
+  }
+
+  async sendEmail(input: {
+    accountId: string;
+    to: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject: string;
+    text: string;
+    html?: string;
+    inReplyTo?: string;
+    references?: string[];
+    draftId?: string;
+    draftAccountId?: string;
+    draftAttachmentIds?: string[];
+    attachments?: OutgoingAttachment[];
+  }): Promise<MessageSummary> {
+    const account = await this.storage.getDecryptedAccount(input.accountId);
+    if (!account) {
+      throw new Error("Account not found");
+    }
+
+    const draftOwnerId = input.draftAccountId ?? account.id;
+    const draftAttachments: OutgoingAttachment[] = [];
+    if (input.draftId && input.draftAttachmentIds && input.draftAttachmentIds.length > 0) {
+      const draftBody = await this.storage.loadMessageBody(draftOwnerId, input.draftId);
+      if (draftBody) {
+        const keepSet = new Set(input.draftAttachmentIds);
+        for (const meta of draftBody.attachments) {
+          if (!keepSet.has(meta.id)) continue;
+          const content = await this.storage.loadAttachmentBuffer(
+            draftOwnerId,
+            input.draftId,
+            meta.id,
+          );
+          if (content) {
+            draftAttachments.push({
+              filename: meta.filename,
+              contentType: meta.contentType,
+              contentBase64: content.toString("base64"),
+            });
+          }
+        }
+      }
+    }
+
+    const mergedAttachments = [...draftAttachments, ...(input.attachments ?? [])];
+
+    const { messageId } = await sendSmtpMail(
+      {
+        host: account.smtpHost,
+        port: account.smtpPort,
+        security: account.smtpSecurity,
+        username: account.username,
+        password: account.password,
+      },
+      {
+        fromName: account.name,
+        fromEmail: account.email,
+        to: input.to,
+        cc: input.cc,
+        bcc: input.bcc,
+        subject: input.subject,
+        text: input.text,
+        html: input.html,
+        inReplyTo: input.inReplyTo,
+        references: input.references,
+        attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+      },
+    );
+
+    const id = `local:sent:${randomUUID()}`;
+    const now = new Date().toISOString();
+    const savedAttachments = mergedAttachments.map((att, index) => {
+      const content = Buffer.from(att.contentBase64, "base64");
+      return {
+        meta: {
+          id: `att-${index}-${randomUUID().slice(0, 8)}`,
+          filename: att.filename,
+          contentType: att.contentType || "application/octet-stream",
+          size: content.length,
+        },
+        content,
+      };
+    });
+
+    const summary: MessageSummary = {
+      id,
+      accountId: account.id,
+      folder: "sent",
+      messageId,
+      subject: input.subject.trim(),
+      from: { name: account.name, address: account.email },
+      to: input.to.map(parseSimpleAddress),
+      cc: input.cc && input.cc.length > 0 ? input.cc.map(parseSimpleAddress) : undefined,
+      date: now,
+      snippet: makeSnippet(input.text || input.subject),
+      read: true,
+      starred: false,
+      hasAttachments: savedAttachments.length > 0,
+      attachmentCount: savedAttachments.length,
+    };
+
+    await this.storage.saveMessageBody(
+      account.id,
+      id,
+      {
+        bcc: input.bcc && input.bcc.length > 0 ? input.bcc.map(parseSimpleAddress) : undefined,
+        text: input.text,
+        html: input.html ?? null,
+        attachments: savedAttachments.map((a) => a.meta),
+        hasExternalImages: false,
+        externalImageOrigins: [],
+        inReplyTo: input.inReplyTo,
+        references: input.references,
+      },
+      savedAttachments.map((a) => ({ id: a.meta.id, content: a.content })),
+    );
+
+    await this.storage.mutateAccountIndex(account.id, (idx) => {
+      idx.messages.unshift(summary);
+      if (input.draftId && draftOwnerId === account.id) {
+        idx.messages = idx.messages.filter((m) => m.id !== input.draftId);
+      }
+    });
+
+    if (input.draftId) {
+      if (draftOwnerId !== account.id) {
+        const draftId = input.draftId;
+        await this.storage.mutateAccountIndex(draftOwnerId, (idx) => {
+          idx.messages = idx.messages.filter((m) => m.id !== draftId);
+        });
+      }
+      await this.storage.removeMessageArtifacts(draftOwnerId, input.draftId);
+    }
+
+    this.emit({ type: "updated", accountId: account.id });
+    return summary;
+  }
+
+  async saveDraft(input: {
+    id?: string;
+    accountId: string;
+    previousAccountId?: string;
+    to: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject: string;
+    text: string;
+    inReplyTo?: string;
+    references?: string[];
+    attachments?: OutgoingAttachment[];
+    keepAttachmentIds?: string[];
+  }): Promise<MessageSummary> {
+    const accounts = await this.storage.listStoredAccounts();
+    const account = accounts.find((a) => a.id === input.accountId);
+    if (!account) {
+      throw new Error("Account not found");
+    }
+
+    const id = input.id?.startsWith("local:draft:") ? input.id : `local:draft:${randomUUID()}`;
+
+    const keptAttachments: Array<{ meta: AttachmentMeta; content: Buffer }> = [];
+    if (input.id && input.keepAttachmentIds && input.keepAttachmentIds.length > 0) {
+      const sourceAccountId = input.previousAccountId ?? account.id;
+      const existingBody = await this.storage.loadMessageBody(sourceAccountId, input.id);
+      if (existingBody) {
+        const keepSet = new Set(input.keepAttachmentIds);
+        for (const meta of existingBody.attachments) {
+          if (!keepSet.has(meta.id)) continue;
+          const content = await this.storage.loadAttachmentBuffer(
+            sourceAccountId,
+            input.id,
+            meta.id,
+          );
+          if (content) {
+            keptAttachments.push({ meta, content });
+          }
+        }
+      }
+    }
+
+    const newAttachments = (input.attachments ?? []).map((att, index) => {
+      const content = Buffer.from(att.contentBase64, "base64");
+      return {
+        meta: {
+          id: `att-${keptAttachments.length + index}-${randomUUID().slice(0, 8)}`,
+          filename: att.filename,
+          contentType: att.contentType || "application/octet-stream",
+          size: content.length,
+        } as AttachmentMeta,
+        content,
+      };
+    });
+
+    const allAttachments = [...keptAttachments, ...newAttachments];
+
+    const now = new Date().toISOString();
+    const summary: MessageSummary = {
+      id,
+      accountId: account.id,
+      folder: "drafts",
+      subject: input.subject.trim(),
+      from: { name: account.name, address: account.email },
+      to: input.to.map(parseSimpleAddress),
+      cc: input.cc && input.cc.length > 0 ? input.cc.map(parseSimpleAddress) : undefined,
+      date: now,
+      snippet: makeSnippet(input.text || input.subject),
+      read: true,
+      starred: false,
+      hasAttachments: allAttachments.length > 0,
+      attachmentCount: allAttachments.length,
+    };
+
+    await this.storage.saveMessageBody(
+      account.id,
+      id,
+      {
+        bcc: input.bcc && input.bcc.length > 0 ? input.bcc.map(parseSimpleAddress) : undefined,
+        text: input.text,
+        html: null,
+        attachments: allAttachments.map((a) => a.meta),
+        hasExternalImages: false,
+        externalImageOrigins: [],
+        inReplyTo: input.inReplyTo,
+        references: input.references,
+      },
+      allAttachments.map((a) => ({ id: a.meta.id, content: a.content })),
+    );
+
+    await this.storage.mutateAccountIndex(account.id, (idx) => {
+      const existingIdx = idx.messages.findIndex((m) => m.id === id);
+      if (existingIdx >= 0) {
+        idx.messages[existingIdx] = summary;
+      } else {
+        idx.messages.unshift(summary);
+      }
+    });
+
+    if (input.previousAccountId && input.previousAccountId !== account.id && input.id) {
+      const oldId = input.id;
+      await this.storage.mutateAccountIndex(input.previousAccountId, (idx) => {
+        idx.messages = idx.messages.filter((m) => m.id !== oldId);
+      });
+      await this.storage.removeMessageArtifacts(input.previousAccountId, oldId);
+    }
+
+    this.emit({ type: "updated", accountId: account.id });
+    return summary;
+  }
+
+  async getAttachment(input: {
+    accountId: string;
+    messageId: string;
+    attachmentId: string;
+    saveToDownloads?: boolean;
+  }) {
+    const detail = await this.getMessage(input.accountId, input.messageId);
+    const meta = detail.attachments.find((a) => a.id === input.attachmentId);
+    if (!meta) {
+      throw new Error("Attachment not found");
+    }
+
+    const buffer = await this.storage.loadAttachmentBuffer(
+      input.accountId,
+      input.messageId,
+      input.attachmentId,
+    );
+    if (!buffer) {
+      throw new Error("Attachment data unavailable");
+    }
+
+    if (input.saveToDownloads) {
+      const targetPath = await writeUniqueDownloadFile(meta.filename, buffer);
+      return {
+        filename: meta.filename,
+        contentType: meta.contentType,
+        size: buffer.length,
+        savedPath: targetPath,
+      };
+    }
+
+    return {
+      filename: meta.filename,
+      contentType: meta.contentType,
+      size: buffer.length,
+      contentBase64: buffer.toString("base64"),
+    };
+  }
+}
