@@ -123,20 +123,43 @@ export class EmailService {
     string,
     Promise<{ newCount: number; error?: string; deleted?: boolean }>
   >();
+  private readonly pollIntervalUnitMs: number;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private syncIntervalMinutes = 5;
   private notifyNewMail = true;
   private disposed = false;
 
-  constructor(options?: { dataDir?: string; notifications?: PluginNotifications }) {
+  constructor(options?: {
+    dataDir?: string;
+    notifications?: PluginNotifications;
+    pollIntervalUnitMs?: number;
+  }) {
     this.storage = new EmailStorage(options?.dataDir);
     this.notifications = options?.notifications;
+    this.pollIntervalUnitMs =
+      options?.pollIntervalUnitMs && options.pollIntervalUnitMs > 0
+        ? options.pollIntervalUnitMs
+        : 60_000;
+  }
+
+  getConfig(): { syncIntervalMinutes: number; notifyNewMail: boolean; pollingActive: boolean } {
+    return {
+      syncIntervalMinutes: this.syncIntervalMinutes,
+      notifyNewMail: this.notifyNewMail,
+      pollingActive: this.syncTimer !== null,
+    };
   }
 
   configure(settings: { syncIntervalMinutes: number; notifyNewMail: boolean }) {
-    this.syncIntervalMinutes = settings.syncIntervalMinutes;
-    this.notifyNewMail = settings.notifyNewMail;
-    this.scheduleBackgroundSync();
+    const nextInterval = Number.isFinite(settings.syncIntervalMinutes)
+      ? Math.max(0, Math.min(120, Math.floor(settings.syncIntervalMinutes)))
+      : 5;
+    const intervalChanged = nextInterval !== this.syncIntervalMinutes;
+    this.syncIntervalMinutes = nextInterval;
+    this.notifyNewMail = Boolean(settings.notifyNewMail);
+    if (intervalChanged || (this.syncIntervalMinutes > 0 && !this.syncTimer)) {
+      this.scheduleBackgroundSync();
+    }
   }
 
   private scheduleBackgroundSync() {
@@ -146,7 +169,7 @@ export class EmailService {
     }
     if (this.disposed || this.syncIntervalMinutes <= 0) return;
 
-    const intervalMs = Math.max(1, this.syncIntervalMinutes) * 60_000;
+    const intervalMs = Math.max(1, this.syncIntervalMinutes) * this.pollIntervalUnitMs;
     const timer = setInterval(() => {
       void this.syncAccounts({ notify: true }).catch(() => {});
     }, intervalMs);
