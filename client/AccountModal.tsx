@@ -1,0 +1,892 @@
+import { type PluginHostProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  deleteAccountRpc,
+  saveAccountRpc,
+  testAccountRpc,
+  type AccountPublic,
+} from "../shared/contracts";
+import {
+  defaultPortFor,
+  detectConfigForEmail,
+  extractEmailDomain,
+  findPresetById,
+  guessCustomConfigForEmail,
+  PROVIDER_PRESETS,
+  resolveConfigFromPreset,
+  type FriendlyErrorCode,
+  type ReceiveProtocol,
+  type SecurityMode,
+} from "../shared/presets";
+import { useEmailTranslation } from "./i18n";
+
+interface AccountModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  editingAccount: AccountPublic | null;
+  theme: PluginHostProps["theme"];
+  compact: boolean;
+  onSaved: (account: AccountPublic) => void;
+  onDeleted: (accountId: string) => void;
+}
+
+const FEATURED_PRESET_IDS = [
+  "qq",
+  "163",
+  "126",
+  "gmail",
+  "outlook",
+  "icloud",
+  "aliyun",
+  "exmail",
+  "fastmail",
+] as const;
+
+export function AccountModal({
+  open,
+  onOpenChange,
+  editingAccount,
+  theme,
+  compact,
+  onSaved,
+  onDeleted,
+}: AccountModalProps) {
+  const { t } = useEmailTranslation();
+  const toast = useToast();
+  const testAccount = useRpc(testAccountRpc);
+  const saveAccount = useRpc(saveAccountRpc);
+  const deleteAccount = useRpc(deleteAccountRpc);
+
+  const [presetId, setPresetId] = useState<string>("qq");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [receiveProtocol, setReceiveProtocol] = useState<ReceiveProtocol>("imap");
+  const [receiveHost, setReceiveHost] = useState("imap.qq.com");
+  const [receivePort, setReceivePort] = useState("993");
+  const [receiveSecurity, setReceiveSecurity] = useState<SecurityMode>("tls");
+  const [smtpHost, setSmtpHost] = useState("smtp.qq.com");
+  const [smtpPort, setSmtpPort] = useState("465");
+  const [smtpSecurity, setSmtpSecurity] = useState<SecurityMode>("tls");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const receiveHostDirtyRef = useRef(false);
+  const smtpHostDirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setErrorText(null);
+    setConfirmDelete(false);
+    setPassword("");
+    receiveHostDirtyRef.current = false;
+    smtpHostDirtyRef.current = false;
+
+    if (editingAccount) {
+      setPresetId(editingAccount.presetId);
+      setEmail(editingAccount.email);
+      setName(editingAccount.name);
+      setUsername(editingAccount.username === editingAccount.email ? "" : editingAccount.username);
+      setReceiveProtocol(editingAccount.receiveProtocol);
+      setReceiveHost(editingAccount.receiveHost);
+      setReceivePort(String(editingAccount.receivePort));
+      setReceiveSecurity(editingAccount.receiveSecurity);
+      setSmtpHost(editingAccount.smtpHost);
+      setSmtpPort(String(editingAccount.smtpPort));
+      setSmtpSecurity(editingAccount.smtpSecurity);
+      setShowAdvanced(editingAccount.presetId === "custom");
+    } else {
+      const initial = findPresetById("qq")!;
+      const cfg = resolveConfigFromPreset(initial, "imap");
+      setPresetId(cfg.presetId);
+      setEmail("");
+      setName("");
+      setUsername("");
+      setReceiveProtocol(cfg.receiveProtocol);
+      setReceiveHost(cfg.receiveHost);
+      setReceivePort(String(cfg.receivePort));
+      setReceiveSecurity(cfg.receiveSecurity);
+      setSmtpHost(cfg.smtpHost);
+      setSmtpPort(String(cfg.smtpPort));
+      setSmtpSecurity(cfg.smtpSecurity);
+      setShowAdvanced(false);
+    }
+  }, [open, editingAccount]);
+
+  const applyPreset = (id: string, nextProtocol?: ReceiveProtocol) => {
+    setErrorText(null);
+    setPresetId(id);
+    receiveHostDirtyRef.current = false;
+    smtpHostDirtyRef.current = false;
+    const proto = nextProtocol ?? receiveProtocol;
+    if (id === "custom") {
+      const guessed = guessCustomConfigForEmail(email, proto);
+      setReceiveProtocol(guessed.receiveProtocol);
+      setReceiveHost(guessed.receiveHost);
+      setReceivePort(String(guessed.receivePort));
+      setReceiveSecurity(guessed.receiveSecurity);
+      setSmtpHost(guessed.smtpHost);
+      setSmtpPort(String(guessed.smtpPort));
+      setSmtpSecurity(guessed.smtpSecurity);
+      setShowAdvanced(true);
+      return;
+    }
+
+    const preset = findPresetById(id);
+    if (!preset) return;
+    const cfg = resolveConfigFromPreset(preset, proto);
+    setReceiveProtocol(cfg.receiveProtocol);
+    setReceiveHost(cfg.receiveHost);
+    setReceivePort(String(cfg.receivePort));
+    setReceiveSecurity(cfg.receiveSecurity);
+    setSmtpHost(cfg.smtpHost);
+    setSmtpPort(String(cfg.smtpPort));
+    setSmtpSecurity(cfg.smtpSecurity);
+  };
+
+  const handleEmailChange = (val: string) => {
+    setEmail(val);
+    setErrorText(null);
+    if (editingAccount) return;
+    const detected = detectConfigForEmail(val, receiveProtocol);
+    if (detected) {
+      receiveHostDirtyRef.current = false;
+      smtpHostDirtyRef.current = false;
+      setPresetId(detected.presetId);
+      setReceiveProtocol(detected.receiveProtocol);
+      setReceiveHost(detected.receiveHost);
+      setReceivePort(String(detected.receivePort));
+      setReceiveSecurity(detected.receiveSecurity);
+      setSmtpHost(detected.smtpHost);
+      setSmtpPort(String(detected.smtpPort));
+      setSmtpSecurity(detected.smtpSecurity);
+    } else if (presetId === "custom") {
+      const guessed = guessCustomConfigForEmail(val, receiveProtocol);
+      if (!receiveHostDirtyRef.current) setReceiveHost(guessed.receiveHost);
+      if (!smtpHostDirtyRef.current) setSmtpHost(guessed.smtpHost);
+    }
+  };
+
+  const handleProtocolSwitch = (proto: ReceiveProtocol) => {
+    const preset = findPresetById(presetId);
+    if (preset && proto === "pop3" && !preset.pop3) {
+      setReceiveProtocol("imap");
+      toast.show(t("account.pop3Unsupported"), { variant: "info" });
+      return;
+    }
+    if (preset) {
+      const resolved = resolveConfigFromPreset(preset, proto, extractEmailDomain(email));
+      if (proto === "pop3" && resolved.receiveProtocol !== "pop3") {
+        toast.show(t("account.pop3Unsupported"), { variant: "info" });
+      }
+      setReceiveProtocol(resolved.receiveProtocol);
+      setReceiveHost(resolved.receiveHost);
+      setReceivePort(String(resolved.receivePort));
+      setReceiveSecurity(resolved.receiveSecurity);
+    } else {
+      setReceiveProtocol(proto);
+      setReceivePort(String(defaultPortFor(proto, receiveSecurity)));
+      if (receiveHost.startsWith("imap.") && proto === "pop3") {
+        setReceiveHost(`pop.${receiveHost.slice(5)}`);
+      } else if (receiveHost.startsWith("pop.") && proto === "imap") {
+        setReceiveHost(`imap.${receiveHost.slice(4)}`);
+      }
+    }
+  };
+
+  const mapErrorCode = (code?: string, raw?: string): string => {
+    switch (code as FriendlyErrorCode | undefined) {
+      case "app_password_required":
+        return t("account.errAppPassword");
+      case "auth_failed":
+        return t("account.errAuth");
+      case "unsafe_login":
+        return t("account.errUnsafeLogin");
+      case "connection_refused":
+        return t("account.errConnectionRefused");
+      case "timeout":
+        return t("account.errTimeout");
+      case "dns_not_found":
+        return t("account.errDns");
+      case "tls_error":
+        return t("account.errTls");
+      default:
+        return raw || t("account.testFailed");
+    }
+  };
+
+  const connectMutation = useMutation({
+    mutationFn: async () => {
+      const parsePort = (raw: string, fallback: number): number => {
+        const trimmed = raw.trim();
+        if (!trimmed) return fallback;
+        if (!/^\d+$/.test(trimmed)) {
+          throw new Error(t("account.invalidPort"));
+        }
+        const port = Number(trimmed);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          throw new Error(t("account.invalidPort"));
+        }
+        return port;
+      };
+
+      const trimmedEmail = email.trim();
+      const parsedReceivePort = parsePort(
+        receivePort,
+        defaultPortFor(receiveProtocol, receiveSecurity),
+      );
+      const parsedSmtpPort = parsePort(smtpPort, defaultPortFor("smtp", smtpSecurity));
+
+      const payload = {
+        id: editingAccount?.id,
+        name: name.trim() || undefined,
+        email: trimmedEmail,
+        password: password || undefined,
+        presetId,
+        receiveProtocol,
+        receiveHost: receiveHost.trim(),
+        receivePort: parsedReceivePort,
+        receiveSecurity,
+        smtpHost: smtpHost.trim(),
+        smtpPort: parsedSmtpPort,
+        smtpSecurity,
+        username: username.trim() || undefined,
+      };
+
+      const testRes = await testAccount(payload);
+      if (!testRes.ok) {
+        throw new Error(mapErrorCode(testRes.errorCode, testRes.error));
+      }
+
+      const saved = await saveAccount({ ...payload, skipVerify: true });
+      return saved.account;
+    },
+    onSuccess: (account) => {
+      toast.show(editingAccount ? t("account.updatedToast") : t("account.connectedToast"), {
+        variant: "success",
+      });
+      onSaved(account);
+      onOpenChange(false);
+    },
+    onError: (err) => {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: async (accountId: string) => {
+      await deleteAccount({ accountId });
+      return accountId;
+    },
+    onSuccess: (accountId) => {
+      toast.show(t("account.removedToast"), { variant: "info" });
+      onDeleted(accountId);
+      onOpenChange(false);
+    },
+    onError: (err) => {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const activePreset = findPresetById(presetId);
+  const canSubmit =
+    email.trim().includes("@") &&
+    (Boolean(editingAccount) || password.length > 0) &&
+    receiveHost.trim().length > 0 &&
+    smtpHost.trim().length > 0 &&
+    !connectMutation.isPending &&
+    !removeMutation.isPending;
+
+  const fontSizeBase = theme.fontSize?.base ?? 14;
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+
+  const renderSecurityPills = (
+    value: SecurityMode,
+    onChange: (next: SecurityMode) => void,
+    kind: ReceiveProtocol | "smtp",
+    setPortStr: (p: string) => void,
+  ) => {
+    const items: Array<{ key: SecurityMode; label: string }> = [
+      { key: "tls", label: "TLS" },
+      { key: "starttls", label: "STARTTLS" },
+      { key: "none", label: t("account.securityNone") },
+    ];
+    return (
+      <View style={[styles.segmentRow, { backgroundColor: theme.colors.surface2 }]}>
+        {items.map((item) => {
+          const active = value === item.key;
+          return (
+            <Pressable
+              key={item.key}
+              accessibilityRole="button"
+              onPress={() => {
+                onChange(item.key);
+                setPortStr(String(defaultPortFor(kind, item.key)));
+              }}
+              style={[
+                styles.segmentBtn,
+                active && { backgroundColor: theme.colors.surface0 },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: fontSizeSm,
+                  fontWeight: active ? "600" : "400",
+                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                }}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  };
+
+  return (
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={editingAccount ? t("account.editTitle") : t("account.addTitle")}
+      icon={<Icon name="Mail" size={18} color={theme.colors.accent} />}
+    >
+      <Modal.Content contentContainerStyle={{ padding: compact ? 16 : 20, gap: 16 }}>
+        {/* Provider quick-pick pills */}
+        {!editingAccount && (
+          <View style={styles.presetGrid}>
+            {FEATURED_PRESET_IDS.map((id) => {
+              const preset = PROVIDER_PRESETS.find((p) => p.id === id);
+              if (!preset) return null;
+              const selected = presetId === preset.id;
+              return (
+                <Pressable
+                  key={preset.id}
+                  accessibilityRole="button"
+                  onPress={() => applyPreset(preset.id)}
+                  style={[
+                    styles.presetChip,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <View style={[styles.presetDot, { backgroundColor: preset.color }]} />
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm,
+                      fontWeight: selected ? "600" : "500",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {preset.name}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => applyPreset("custom")}
+              style={[
+                styles.presetChip,
+                {
+                  backgroundColor: presetId === "custom" ? theme.colors.surface2 : theme.colors.surface1,
+                  borderColor: presetId === "custom" ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon name="Server" size={12} color={theme.colors.foregroundMuted} />
+              <Text
+                style={{
+                  fontSize: fontSizeSm,
+                  fontWeight: presetId === "custom" ? "600" : "500",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {t("account.custom")}
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
+        {/* Primary 2-field card */}
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.fieldRow}>
+            <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+              {t("account.email")}
+            </Text>
+            <TextInput
+              value={email}
+              onChangeText={handleEmailChange}
+              placeholder={t("account.emailPlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="email-address"
+              style={[styles.input, { color: theme.colors.foreground, fontSize: fontSizeBase }]}
+            />
+          </View>
+
+          <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
+
+          <View style={styles.fieldRow}>
+            <View style={styles.labelRow}>
+              <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                {t("account.password")}
+              </Text>
+              {activePreset?.needsAppPassword && (
+                <View style={[styles.badge, { backgroundColor: theme.colors.surface2 }]}>
+                  <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>
+                    {t("account.appPasswordTag")}
+                  </Text>
+                </View>
+              )}
+            </View>
+            <TextInput
+              value={password}
+              onChangeText={(val) => {
+                setPassword(val);
+                setErrorText(null);
+              }}
+              placeholder={
+                editingAccount
+                  ? t("account.passwordKeepPlaceholder")
+                  : t("account.passwordPlaceholder")
+              }
+              placeholderTextColor={theme.colors.foregroundMuted}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={[styles.input, { color: theme.colors.foreground, fontSize: fontSizeBase }]}
+            />
+          </View>
+        </View>
+
+        {/* Collapsible Advanced Toggle */}
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setShowAdvanced((v) => !v)}
+          style={styles.advancedToggle}
+        >
+          <Icon
+            name={showAdvanced ? "ChevronDown" : "ChevronRight"}
+            size={15}
+            color={theme.colors.foregroundMuted}
+          />
+          <Text style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted, fontWeight: "500" }}>
+            {t("account.advanced")}
+          </Text>
+          {!showAdvanced && receiveHost ? (
+            <Text
+              numberOfLines={1}
+              style={{ fontSize: 11, color: theme.colors.foregroundMuted, marginLeft: 4, flex: 1 }}
+            >
+              {receiveProtocol.toUpperCase()} · {receiveHost}:{receivePort}
+            </Text>
+          ) : null}
+        </Pressable>
+
+        {showAdvanced && (
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border, padding: 12, gap: 12 },
+            ]}
+          >
+            {/* Protocol switcher: IMAP / POP3 */}
+            <View style={styles.inlineRow}>
+              <Text style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted, minWidth: 68 }}>
+                {t("account.protocol")}
+              </Text>
+              <View style={[styles.segmentRow, { backgroundColor: theme.colors.surface2, flex: 1 }]}>
+                {(["imap", "pop3"] as const).map((proto) => {
+                  const active = receiveProtocol === proto;
+                  const unsupported = proto === "pop3" && Boolean(activePreset && !activePreset.pop3);
+                  return (
+                    <Pressable
+                      key={proto}
+                      accessibilityRole="button"
+                      disabled={unsupported}
+                      onPress={() => handleProtocolSwitch(proto)}
+                      style={[
+                        styles.segmentBtn,
+                        active && { backgroundColor: theme.colors.surface0 },
+                        unsupported && { opacity: 0.45 },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizeSm,
+                          fontWeight: active ? "600" : "400",
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {proto.toUpperCase()}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {/* Receive server */}
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted, fontWeight: "600" }}>
+                {t("account.receiveServer")} ({receiveProtocol.toUpperCase()})
+              </Text>
+              <View style={styles.hostPortRow}>
+                <TextInput
+                  value={receiveHost}
+                  onChangeText={(val) => {
+                    receiveHostDirtyRef.current = true;
+                    setReceiveHost(val);
+                  }}
+                  placeholder={t("account.host")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.boxInput,
+                    {
+                      flex: 1,
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeSm,
+                    },
+                  ]}
+                />
+                <TextInput
+                  value={receivePort}
+                  onChangeText={setReceivePort}
+                  placeholder={t("account.port")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  keyboardType="numeric"
+                  style={[
+                    styles.boxInput,
+                    {
+                      width: 72,
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeSm,
+                    },
+                  ]}
+                />
+              </View>
+              {renderSecurityPills(receiveSecurity, setReceiveSecurity, receiveProtocol, setReceivePort)}
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
+
+            {/* SMTP server */}
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted, fontWeight: "600" }}>
+                {t("account.smtpServer")}
+              </Text>
+              <View style={styles.hostPortRow}>
+                <TextInput
+                  value={smtpHost}
+                  onChangeText={(val) => {
+                    smtpHostDirtyRef.current = true;
+                    setSmtpHost(val);
+                  }}
+                  placeholder={t("account.host")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.boxInput,
+                    {
+                      flex: 1,
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeSm,
+                    },
+                  ]}
+                />
+                <TextInput
+                  value={smtpPort}
+                  onChangeText={setSmtpPort}
+                  placeholder={t("account.port")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  keyboardType="numeric"
+                  style={[
+                    styles.boxInput,
+                    {
+                      width: 72,
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeSm,
+                    },
+                  ]}
+                />
+              </View>
+              {renderSecurityPills(smtpSecurity, setSmtpSecurity, "smtp", setSmtpPort)}
+            </View>
+
+            <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
+
+            {/* Display Name & Username */}
+            <View style={styles.hostPortRow}>
+              <TextInput
+                value={name}
+                onChangeText={setName}
+                placeholder={t("account.displayName")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.boxInput,
+                  {
+                    flex: 1,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    fontSize: fontSizeSm,
+                  },
+                ]}
+              />
+              <TextInput
+                value={username}
+                onChangeText={setUsername}
+                placeholder={t("account.username")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.boxInput,
+                  {
+                    flex: 1,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    fontSize: fontSizeSm,
+                  },
+                ]}
+              />
+            </View>
+          </View>
+        )}
+
+        {/* Single-line error banner */}
+        {errorText ? (
+          <View
+            style={[
+              styles.errorBox,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusDanger },
+            ]}
+          >
+            <Icon name="AlertCircle" size={15} color={theme.colors.statusDanger} />
+            <Text style={{ color: theme.colors.statusDanger, fontSize: fontSizeSm, flex: 1 }}>
+              {errorText}
+            </Text>
+          </View>
+        ) : editingAccount?.lastError ? (
+          <View
+            style={[
+              styles.errorBox,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusWarning },
+            ]}
+          >
+            <Icon name="AlertTriangle" size={15} color={theme.colors.statusWarning} />
+            <Text style={{ color: theme.colors.statusWarning, fontSize: fontSizeSm, flex: 1 }}>
+              {`${t("account.syncError")}: ${editingAccount.lastError}`}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Footer actions */}
+        <View style={styles.footer}>
+          {editingAccount ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={removeMutation.isPending}
+              onPress={() => {
+                if (!confirmDelete) {
+                  setConfirmDelete(true);
+                } else {
+                  removeMutation.mutate(editingAccount.id);
+                }
+              }}
+              style={[
+                styles.ghostBtn,
+                confirmDelete && { backgroundColor: theme.colors.statusDanger },
+                removeMutation.isPending && { opacity: 0.5 },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: fontSizeSm,
+                  fontWeight: "600",
+                  color: confirmDelete ? theme.colors.accentForeground : theme.colors.statusDanger,
+                }}
+              >
+                {confirmDelete ? t("app.confirmDelete") : t("app.delete")}
+              </Text>
+            </Pressable>
+          ) : (
+            <View />
+          )}
+
+          <View style={styles.footerRight}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onOpenChange(false)}
+              style={[styles.ghostBtn, { backgroundColor: theme.colors.surface2 }]}
+            >
+              <Text style={{ fontSize: fontSizeBase, color: theme.colors.foreground }}>
+                {t("app.cancel")}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={!canSubmit}
+              onPress={() => connectMutation.mutate()}
+              style={[
+                styles.primaryBtn,
+                {
+                  backgroundColor: theme.colors.accent,
+                  opacity: canSubmit ? 1 : 0.45,
+                },
+              ]}
+            >
+              <Text style={{ fontSize: fontSizeBase, fontWeight: "600", color: theme.colors.accentForeground }}>
+                {connectMutation.isPending
+                  ? t("account.connecting")
+                  : editingAccount
+                    ? t("app.save")
+                    : t("account.connect")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  presetGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  presetChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  presetDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+  },
+  card: {
+    borderRadius: 12,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  fieldRow: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 4,
+  },
+  labelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  fieldLabel: {
+    fontWeight: "500",
+  },
+  badge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  input: {
+    paddingVertical: 4,
+  },
+  divider: {
+    height: StyleSheet.hairlineWidth,
+  },
+  advancedToggle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingVertical: 2,
+  },
+  inlineRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  segmentRow: {
+    flexDirection: "row",
+    borderRadius: 8,
+    padding: 2,
+    gap: 2,
+  },
+  segmentBtn: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  hostPortRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  boxInput: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  errorBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  footer: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingTop: 4,
+  },
+  footerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  ghostBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+  primaryBtn: {
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+});
