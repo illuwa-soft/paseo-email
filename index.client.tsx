@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { EmailScreen } from "./client/EmailScreen";
 import { emailTranslations } from "./client/i18n";
-import { EmailSettingsScreen } from "./client/SettingsScreen";
+import { EmailSettingsPage, EmailSettingsScreen } from "./client/SettingsScreen";
 import { EmailSidebarItem } from "./client/SidebarEntry";
 
 export default function contribute(client: PluginClientContext) {
@@ -9,6 +9,12 @@ export default function contribute(client: PluginClientContext) {
     id: "email",
     title: emailTranslations.message("app.title"),
     Component: EmailScreen,
+  });
+
+  const removeSettingsPage = client.addScreen({
+    id: "settings",
+    title: emailTranslations.message("settings.title"),
+    Component: EmailSettingsPage,
   });
 
   const removeSidebar = client.addSidebarHeaderItem({
@@ -49,6 +55,17 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeSettingsCmd = client.addCommandCenterItem({
+    id: "open-email-settings",
+    title: emailTranslations.message("cmd.openSettings"),
+    icon: "Settings",
+    context: "global",
+    keywords: ["email", "settings", "polling", "sync", "notification", "邮件", "设置", "轮询", "通知"],
+    onSelect({ openScreen }) {
+      openScreen({ screenId: "settings" });
+    },
+  });
+
   const removeSlash = client.addSlashCommand({
     name: "email",
     description: emailTranslations.message("cmd.slashDesc"),
@@ -69,10 +86,12 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     removeSlash();
+    removeSettingsCmd();
     removeComposeCmd();
     removeOpenCmd();
     removeSettings();
     removeSidebar();
+    removeSettingsPage();
     removeScreen();
   };
 }

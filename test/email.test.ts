@@ -15,6 +15,7 @@ import { Pop3Client } from "../server/pop3";
 import { EmailService, type EmailEvent } from "../server/service";
 import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
+import { EmailSettings } from "../shared/contracts";
 import { makeSnippet, parseRecipientInput } from "../shared/format";
 import { buildEmailHtmlDocument } from "../shared/html-doc";
 import {
@@ -1389,6 +1390,244 @@ test("EmailService first sync suppresses notifications even with existing draft;
   } finally {
     service.dispose();
     pop3.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailSettings schema enforces defaults and polling interval bounds", () => {
+  const defaults = EmailSettings.schema.parse({});
+  assert.deepEqual(defaults, {
+    syncIntervalMinutes: 5,
+    notifyNewMail: true,
+    autoLoadImages: false,
+  });
+
+  const valid = EmailSettings.schema.parse({
+    syncIntervalMinutes: 0,
+    notifyNewMail: false,
+    autoLoadImages: true,
+  });
+  assert.equal(valid.syncIntervalMinutes, 0);
+  assert.equal(valid.notifyNewMail, false);
+  assert.equal(valid.autoLoadImages, true);
+
+  assert.equal(EmailSettings.schema.parse({ syncIntervalMinutes: 120 }).syncIntervalMinutes, 120);
+  assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: -1 }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 121 }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 2.5 }).success, false);
+});
+
+test("EmailService polling interval and notifyNewMail settings control background sync and notifications", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-poll-"));
+  const pop3Messages: Array<{ uid: string; raw: string }> = [
+    {
+      uid: "uid-seed",
+      raw: [
+        "From: Seed <seed@example.com>",
+        "To: User <user@example.com>",
+        "Subject: Seed Mail",
+        "Date: Tue, 15 Dec 2026 08:00:00 +0800",
+        "",
+        "Seed body.",
+      ].join("\r\n"),
+    },
+  ];
+  const pop3 = await startMockPop3Server(pop3Messages);
+
+  const sentNotifications: PluginNotificationSendInput[] = [];
+  const notifications: PluginNotifications = {
+    async send(input) {
+      sentNotifications.push(input);
+      return { status: "sent", notificationId: `n-${sentNotifications.length}` };
+    },
+  };
+
+  const service = new EmailService({
+    dataDir,
+    notifications,
+    pollIntervalUnitMs: 40,
+  });
+
+  const accountId = "acc-poll";
+
+  const waitForIdle = async (timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const state = await service.getState();
+      if (state.syncingAccountIds.length === 0) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error("Timed out waiting for in-flight background syncs to settle");
+  };
+
+  const waitForMessage = (subject: string, timeoutMs = 3000) =>
+    new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let checking = false;
+      let recheck = false;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        unsub();
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
+      const check = async () => {
+        if (settled) return;
+        if (checking) {
+          recheck = true;
+          return;
+        }
+        checking = true;
+        try {
+          do {
+            recheck = false;
+            const list = await service.listMessages({ folder: "inbox", accountId });
+            if (list.messages.some((m) => m.subject === subject)) {
+              const state = await service.getState();
+              if (!state.syncingAccountIds.includes(accountId)) {
+                finish();
+                return;
+              }
+            }
+          } while (recheck && !settled);
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        } finally {
+          checking = false;
+        }
+      };
+
+      const timeout = setTimeout(() => {
+        finish(new Error(`Timed out waiting for background sync of "${subject}"`));
+      }, timeoutMs);
+
+      const unsub = service.subscribe((event) => {
+        if (event.type === "syncEnd" && event.accountId === accountId) {
+          void check();
+        }
+      });
+
+      void check();
+    });
+
+  try {
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId, { name: "Poll Mail", email: "user@example.com" }),
+      receivePort: pop3.port,
+      lastSyncAt: null,
+    });
+
+    // Complete initial sync manually first so subsequent background polls treat new mail as new
+    await service.syncAccounts({ accountId, notify: false });
+    assert.equal(sentNotifications.length, 0);
+
+    // 1. Enable polling (interval = 1 unit = 40ms) with notifications OFF
+    service.configure({ syncIntervalMinutes: 1, notifyNewMail: false });
+    assert.deepEqual(service.getConfig(), {
+      syncIntervalMinutes: 1,
+      notifyNewMail: false,
+      pollingActive: true,
+    });
+
+    pop3Messages.push({
+      uid: "uid-silent",
+      raw: [
+        "From: Alice <alice@example.com>",
+        "To: User <user@example.com>",
+        "Subject: Silent Update",
+        "Date: Tue, 15 Dec 2026 09:00:00 +0800",
+        "",
+        "Should be downloaded without notifying.",
+      ].join("\r\n"),
+    });
+
+    await waitForMessage("Silent Update");
+    const afterSilent = await service.listMessages({ folder: "inbox", accountId });
+    assert.equal(afterSilent.messages.some((m) => m.subject === "Silent Update"), true);
+    assert.equal(sentNotifications.length, 0);
+
+    // 2. Toggle notifyNewMail ON without changing polling interval -> timer remains active and notifies
+    service.configure({ syncIntervalMinutes: 1, notifyNewMail: true });
+    assert.deepEqual(service.getConfig(), {
+      syncIntervalMinutes: 1,
+      notifyNewMail: true,
+      pollingActive: true,
+    });
+
+    pop3Messages.push({
+      uid: "uid-loud",
+      raw: [
+        "From: Bob <bob@example.com>",
+        "To: User <user@example.com>",
+        "Subject: Loud Alert",
+        "Date: Tue, 15 Dec 2026 10:00:00 +0800",
+        "",
+        "Should trigger a notification.",
+      ].join("\r\n"),
+    });
+
+    await waitForMessage("Loud Alert");
+    const afterLoud = await service.listMessages({ folder: "inbox", accountId });
+    assert.equal(afterLoud.messages.some((m) => m.subject === "Loud Alert"), true);
+    assert.equal(sentNotifications.length, 1);
+    assert.equal(sentNotifications[0].title, "Bob");
+    assert.equal(sentNotifications[0].body, "Loud Alert");
+
+    // 3. Disable polling (syncIntervalMinutes: 0) -> stops background timer
+    service.configure({ syncIntervalMinutes: 0, notifyNewMail: true });
+    assert.deepEqual(service.getConfig(), {
+      syncIntervalMinutes: 0,
+      notifyNewMail: true,
+      pollingActive: false,
+    });
+    await waitForIdle();
+
+    // 4. Out-of-range values are safely clamped
+    service.configure({ syncIntervalMinutes: 999, notifyNewMail: false });
+    assert.deepEqual(service.getConfig(), {
+      syncIntervalMinutes: 120,
+      notifyNewMail: false,
+      pollingActive: true,
+    });
+  } finally {
+    service.dispose();
+    await waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitForIdle();
+    pop3.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService falls back to default pollIntervalUnitMs for non-finite or non-positive values", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-unit-"));
+  const services: EmailService[] = [];
+  try {
+    const events: EmailEvent[] = [];
+    for (const badUnit of [Number.POSITIVE_INFINITY, Number.NaN, 0, -50]) {
+      const svc = new EmailService({ dataDir, pollIntervalUnitMs: badUnit });
+      services.push(svc);
+      svc.subscribe((event) => events.push(event));
+      svc.configure({ syncIntervalMinutes: 1, notifyNewMail: false });
+      assert.equal(svc.getConfig().pollingActive, true);
+    }
+
+    // If Infinity were passed to setInterval it would overflow to 1ms and emit immediately.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(events.length, 0);
+  } finally {
+    for (const svc of services) {
+      svc.dispose();
+    }
     await rm(dataDir, { recursive: true, force: true });
   }
 });

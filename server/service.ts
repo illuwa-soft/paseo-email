@@ -137,7 +137,9 @@ export class EmailService {
     this.storage = new EmailStorage(options?.dataDir);
     this.notifications = options?.notifications;
     this.pollIntervalUnitMs =
-      options?.pollIntervalUnitMs && options.pollIntervalUnitMs > 0
+      typeof options?.pollIntervalUnitMs === "number" &&
+      Number.isFinite(options.pollIntervalUnitMs) &&
+      options.pollIntervalUnitMs > 0
         ? options.pollIntervalUnitMs
         : 60_000;
   }

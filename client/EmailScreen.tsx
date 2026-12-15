@@ -55,7 +55,7 @@ const FOLDERS: readonly FolderDef[] = [
   { id: "trash", icon: "Trash2", color: "#6B7280" },
 ];
 
-export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
+export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -539,6 +539,26 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           </Text>
         </Pressable>
 
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => openScreen({ screenId: "settings" })}
+          style={[
+            styles.onboardingSecondaryBtn,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="Settings" size={15} color={theme.colors.foregroundMuted} />
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: fontSizeSm + 1,
+              fontWeight: "500",
+            }}
+          >
+            {t("app.settings")}
+          </Text>
+        </Pressable>
+
         <AccountModal
           open={accountModalOpen}
           onOpenChange={setAccountModalOpen}
@@ -799,7 +819,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         })}
       </ScrollView>
 
-      {/* Bottom add account action */}
+      {/* Bottom actions */}
       <View style={[styles.railFooter, { borderTopColor: theme.colors.border }]}>
         <Pressable
           accessibilityRole="button"
@@ -812,6 +832,17 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           <Icon name="Plus" size={15} color={theme.colors.foregroundMuted} />
           <Text style={{ fontSize: fontSizeSm + 1, color: theme.colors.foregroundMuted }}>
             {t("app.addAccount")}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("app.settings")}
+          onPress={() => openScreen({ screenId: "settings" })}
+          style={styles.railItem}
+        >
+          <Icon name="Settings" size={15} color={theme.colors.foregroundMuted} />
+          <Text style={{ fontSize: fontSizeSm + 1, color: theme.colors.foregroundMuted }}>
+            {t("app.settings")}
           </Text>
         </Pressable>
       </View>
@@ -884,17 +915,27 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           )}
 
           {layout.compact && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("app.addAccount")}
-              onPress={() => {
-                setEditingAccount(null);
-                setAccountModalOpen(true);
-              }}
-              style={[styles.iconBtn, { backgroundColor: theme.colors.surface1 }]}
-            >
-              <Icon name="UserPlus" size={16} color={theme.colors.foregroundMuted} />
-            </Pressable>
+            <>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("app.settings")}
+                onPress={() => openScreen({ screenId: "settings" })}
+                style={[styles.iconBtn, { backgroundColor: theme.colors.surface1 }]}
+              >
+                <Icon name="Settings" size={15} color={theme.colors.foregroundMuted} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("app.addAccount")}
+                onPress={() => {
+                  setEditingAccount(null);
+                  setAccountModalOpen(true);
+                }}
+                style={[styles.iconBtn, { backgroundColor: theme.colors.surface1 }]}
+              >
+                <Icon name="UserPlus" size={16} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </>
           )}
 
           <Pressable
@@ -1197,6 +1238,15 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 999,
     marginTop: 4,
+  },
+  onboardingSecondaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   rail: {
     width: 206,
