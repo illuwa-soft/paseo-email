@@ -5,6 +5,8 @@ export const ReceiveProtocolSchema = z.enum(["imap", "pop3"]);
 export const SecurityModeSchema = z.enum(["tls", "starttls", "none"]);
 export const FolderIdSchema = z.enum(["inbox", "starred", "sent", "drafts", "trash"]);
 export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
+export const LayoutModeSchema = z.enum(["classic", "vertical"]);
+export const MessageListStyleSchema = z.enum(["table", "cards"]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -16,6 +18,18 @@ export type ReceiveProtocol = z.infer<typeof ReceiveProtocolSchema>;
 export type SecurityMode = z.infer<typeof SecurityModeSchema>;
 export type FolderId = z.infer<typeof FolderIdSchema>;
 export type StoredFolder = z.infer<typeof StoredFolderSchema>;
+export type LayoutMode = z.infer<typeof LayoutModeSchema>;
+export type MessageListStyle = z.infer<typeof MessageListStyleSchema>;
+
+export const FolderCountsSchema = z.object({
+  inboxUnread: z.number().int().nonnegative(),
+  inboxTotal: z.number().int().nonnegative(),
+  starred: z.number().int().nonnegative(),
+  sent: z.number().int().nonnegative(),
+  drafts: z.number().int().nonnegative(),
+  trash: z.number().int().nonnegative(),
+});
+export type FolderCounts = z.infer<typeof FolderCountsSchema>;
 
 export const EmailAddressSchema = z.object({
   name: z.string().optional(),
@@ -40,6 +54,7 @@ export const AccountPublicSchema = z.object({
   lastSyncAt: z.string().nullable(),
   lastError: z.string().nullable(),
   unreadCount: z.number().int().nonnegative(),
+  folderCounts: FolderCountsSchema.optional(),
   createdAt: z.string(),
 });
 export type AccountPublic = z.infer<typeof AccountPublicSchema>;
@@ -105,16 +120,6 @@ export const MessageDetailSchema = MessageSummarySchema.extend({
 });
 export type MessageDetail = z.infer<typeof MessageDetailSchema>;
 
-export const FolderCountsSchema = z.object({
-  inboxUnread: z.number().int().nonnegative(),
-  inboxTotal: z.number().int().nonnegative(),
-  starred: z.number().int().nonnegative(),
-  sent: z.number().int().nonnegative(),
-  drafts: z.number().int().nonnegative(),
-  trash: z.number().int().nonnegative(),
-});
-export type FolderCounts = z.infer<typeof FolderCountsSchema>;
-
 export const OutgoingAttachmentSchema = z.object({
   filename: z.string().min(1),
   contentType: z.string().optional(),
@@ -130,6 +135,8 @@ export const EmailSettings = defineSettings({
     syncIntervalMinutes: z.number().int().min(0).max(120).default(5),
     notifyNewMail: z.boolean().default(true),
     autoLoadImages: z.boolean().default(false),
+    layoutMode: LayoutModeSchema.default("classic"),
+    messageListStyle: MessageListStyleSchema.default("table"),
   }),
 });
 

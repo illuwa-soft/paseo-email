@@ -190,59 +190,198 @@ export function ComposeModal({
 
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const totalAttachments = existingAttachments.length + attachments.length;
+  const currentAccount = accounts.find((a) => a.id === accountId) ?? accounts[0];
 
   return (
     <Modal
       open={open}
       onOpenChange={onOpenChange}
       title={title}
-      icon={<Icon name="SquarePen" size={17} color={theme.colors.accent} />}
+      icon={<Icon name="SquarePen" size={16} color={theme.colors.accent} />}
     >
-      <Modal.Content contentContainerStyle={{ padding: compact ? 14 : 20, gap: 12 }}>
-        {/* Account switcher when multiple accounts */}
-        {accounts.length > 1 && (
-          <View style={styles.accountRow}>
-            {accounts.map((acc) => {
-              const selected = acc.id === accountId;
-              return (
-                <Pressable
-                  key={acc.id}
-                  accessibilityRole="button"
-                  onPress={() => setAccountId(acc.id)}
-                  style={[
-                    styles.accountPill,
-                    {
-                      backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
-                      borderColor: selected ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <View style={[styles.dot, { backgroundColor: acc.color }]} />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: fontSizeSm,
-                      fontWeight: selected ? "600" : "400",
-                      color: theme.colors.foreground,
-                    }}
-                  >
-                    {acc.email}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        )}
-
-        {/* Header fields */}
+      <Modal.Content contentContainerStyle={{ padding: compact ? 12 : 16, gap: 10 }}>
+        {/* Thunderbird Top Composition Toolbar */}
         <View
           style={[
-            styles.card,
+            styles.composeToolbar,
             { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
           ]}
         >
+          <View style={styles.toolbarLeft}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={!accountId || isBusy}
+              onPress={() => {
+                if (!accountId || isBusy) return;
+                sendMutation.mutate();
+              }}
+              style={[
+                styles.sendBtn,
+                {
+                  backgroundColor: theme.colors.accent,
+                  opacity: !accountId || isBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon name="Send" size={13} color={theme.colors.accentForeground} />
+              <Text
+                style={{
+                  fontSize: fontSizeSm,
+                  fontWeight: "600",
+                  color: theme.colors.accentForeground,
+                }}
+              >
+                {sendMutation.isPending ? t("compose.sending") : t("compose.send")}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              disabled={!accountId || isBusy}
+              onPress={() => {
+                if (!accountId || isBusy) return;
+                draftMutation.mutate();
+              }}
+              style={[
+                styles.toolBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: !accountId || isBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon name="FileEdit" size={13} color={theme.colors.foregroundMuted} />
+              <Text style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.foreground }}>
+                {t("compose.saveDraft")}
+              </Text>
+            </Pressable>
+
+            {canPickFiles() && (
+              <Pressable
+                accessibilityRole="button"
+                disabled={isBusy}
+                onPress={() => void handlePickFiles()}
+                style={[
+                  styles.toolBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: isBusy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Paperclip" size={13} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.foreground }}
+                >
+                  {t("compose.attach")}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+
+          {totalAttachments > 0 && (
+            <View
+              style={[
+                styles.attCountBadge,
+                { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Paperclip" size={11} color={theme.colors.accent} />
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}>
+                {totalAttachments}
+              </Text>
+            </View>
+          )}
+        </View>
+
+        {/* Thunderbird Structured Addressing Grid */}
+        <View
+          style={[
+            styles.headerGrid,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+          ]}
+        >
+          {/* From row */}
+          {accounts.length > 0 && (
+            <>
+              <View style={styles.lineRow}>
+                <Text
+                  style={[
+                    styles.lineLabel,
+                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                  ]}
+                >
+                  {t("compose.fromLabel")}
+                </Text>
+                {accounts.length > 1 ? (
+                  <View style={styles.accountRow}>
+                    {accounts.map((acc) => {
+                      const selected = acc.id === accountId;
+                      return (
+                        <Pressable
+                          key={acc.id}
+                          accessibilityRole="button"
+                          disabled={isBusy}
+                          onPress={() => {
+                            if (!isBusy) setAccountId(acc.id);
+                          }}
+                          style={[
+                            styles.accountTab,
+                            {
+                              backgroundColor: selected
+                                ? theme.colors.surface0
+                                : "transparent",
+                              borderColor: selected
+                                ? theme.colors.accent
+                                : theme.colors.border,
+                              opacity: isBusy ? 0.5 : 1,
+                            },
+                          ]}
+                        >
+                          <View style={[styles.dot, { backgroundColor: acc.color }]} />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: fontSizeSm - 1,
+                              fontWeight: selected ? "600" : "400",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {acc.email}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <View style={styles.fromStatic}>
+                    {currentAccount && (
+                      <View style={[styles.dot, { backgroundColor: currentAccount.color }]} />
+                    )}
+                    <Text
+                      numberOfLines={1}
+                      style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}
+                    >
+                      {currentAccount?.email ?? ""}
+                    </Text>
+                  </View>
+                )}
+              </View>
+              <View style={[styles.hairline, { backgroundColor: theme.colors.border }]} />
+            </>
+          )}
+
+          {/* To row */}
           <View style={styles.lineRow}>
-            <Text style={[styles.lineLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+            <Text
+              style={[
+                styles.lineLabel,
+                { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+              ]}
+            >
               {t("mail.to")}
             </Text>
             <TextInput
@@ -256,11 +395,18 @@ export function ComposeModal({
               autoCapitalize="none"
               autoCorrect={false}
               keyboardType="email-address"
-              style={[styles.lineInput, { color: theme.colors.foreground, fontSize: fontSizeBase }]}
+              style={[styles.lineInput, { color: theme.colors.foreground, fontSize: fontSizeSm + 1 }]}
             />
             {!showCcBcc && (
-              <Pressable accessibilityRole="button" onPress={() => setShowCcBcc(true)}>
-                <Text style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowCcBcc(true)}
+                style={[
+                  styles.inlineToggleBtn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, fontWeight: "500" }}>
                   {t("compose.ccBccToggle")}
                 </Text>
               </Pressable>
@@ -271,7 +417,12 @@ export function ComposeModal({
             <>
               <View style={[styles.hairline, { backgroundColor: theme.colors.border }]} />
               <View style={styles.lineRow}>
-                <Text style={[styles.lineLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                <Text
+                  style={[
+                    styles.lineLabel,
+                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                  ]}
+                >
                   {t("mail.cc")}
                 </Text>
                 <TextInput
@@ -280,12 +431,20 @@ export function ComposeModal({
                   autoCapitalize="none"
                   autoCorrect={false}
                   keyboardType="email-address"
-                  style={[styles.lineInput, { color: theme.colors.foreground, fontSize: fontSizeBase }]}
+                  style={[
+                    styles.lineInput,
+                    { color: theme.colors.foreground, fontSize: fontSizeSm + 1 },
+                  ]}
                 />
               </View>
               <View style={[styles.hairline, { backgroundColor: theme.colors.border }]} />
               <View style={styles.lineRow}>
-                <Text style={[styles.lineLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                <Text
+                  style={[
+                    styles.lineLabel,
+                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                  ]}
+                >
                   {t("mail.bcc")}
                 </Text>
                 <TextInput
@@ -294,7 +453,10 @@ export function ComposeModal({
                   autoCapitalize="none"
                   autoCorrect={false}
                   keyboardType="email-address"
-                  style={[styles.lineInput, { color: theme.colors.foreground, fontSize: fontSizeBase }]}
+                  style={[
+                    styles.lineInput,
+                    { color: theme.colors.foreground, fontSize: fontSizeSm + 1 },
+                  ]}
                 />
               </View>
             </>
@@ -302,7 +464,16 @@ export function ComposeModal({
 
           <View style={[styles.hairline, { backgroundColor: theme.colors.border }]} />
 
+          {/* Subject row */}
           <View style={styles.lineRow}>
+            <Text
+              style={[
+                styles.lineLabel,
+                { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+              ]}
+            >
+              {t("mail.subject")}
+            </Text>
             <TextInput
               value={subject}
               onChangeText={setSubject}
@@ -316,11 +487,25 @@ export function ComposeModal({
           </View>
         </View>
 
+        {errorText ? (
+          <View
+            style={[
+              styles.errorBanner,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusDanger },
+            ]}
+          >
+            <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+            <Text style={{ color: theme.colors.statusDanger, fontSize: fontSizeSm, flex: 1 }}>
+              {errorText}
+            </Text>
+          </View>
+        ) : null}
+
         {/* Body editor */}
         <View
           style={[
-            styles.card,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            styles.bodyFrame,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
           ]}
         >
           <TextInput
@@ -337,231 +522,220 @@ export function ComposeModal({
           />
         </View>
 
-        {/* Attachments */}
-        {(existingAttachments.length > 0 || attachments.length > 0) && (
-          <View style={styles.attRow}>
-            {existingAttachments.map((att) => (
-              <View
-                key={`existing-${att.id}`}
-                style={[
-                  styles.attChip,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Paperclip" size={12} color={theme.colors.foregroundMuted} />
-                <Text
-                  numberOfLines={1}
-                  style={{ fontSize: fontSizeSm, color: theme.colors.foreground, maxWidth: 160 }}
-                >
-                  {att.filename}
-                </Text>
-                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                  {formatFileSize(att.size)}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={isBusy}
-                  onPress={() => {
-                    if (isBusy) return;
-                    setExistingAttachments((prev) => prev.filter((item) => item.id !== att.id));
-                  }}
-                  style={{ opacity: isBusy ? 0.5 : 1 }}
-                >
-                  <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </View>
-            ))}
-            {attachments.map((att, index) => (
-              <View
-                key={`${att.filename}-${index}`}
-                style={[
-                  styles.attChip,
-                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Paperclip" size={12} color={theme.colors.foregroundMuted} />
-                <Text
-                  numberOfLines={1}
-                  style={{ fontSize: fontSizeSm, color: theme.colors.foreground, maxWidth: 160 }}
-                >
-                  {att.filename}
-                </Text>
-                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                  {formatFileSize(att.size)}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={isBusy}
-                  onPress={() => {
-                    if (isBusy) return;
-                    setAttachments((prev) => prev.filter((_, i) => i !== index));
-                  }}
-                  style={{ opacity: isBusy ? 0.5 : 1 }}
-                >
-                  <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </View>
-            ))}
-          </View>
-        )}
-
-        {errorText ? (
-          <Text style={{ color: theme.colors.statusDanger, fontSize: fontSizeSm }}>{errorText}</Text>
-        ) : null}
-
-        {/* Footer */}
-        <View style={styles.footer}>
-          <View style={styles.footerLeft}>
-            {canPickFiles() && (
-              <Pressable
-                accessibilityRole="button"
-                disabled={isBusy}
-                onPress={() => void handlePickFiles()}
-                style={[
-                  styles.iconPill,
-                  { backgroundColor: theme.colors.surface2, opacity: isBusy ? 0.5 : 1 },
-                ]}
-              >
-                <Icon name="Paperclip" size={14} color={theme.colors.foreground} />
-                <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}>
-                  {t("compose.attach")}
-                </Text>
-              </Pressable>
-            )}
-            <Pressable
-              accessibilityRole="button"
-              disabled={!accountId || isBusy}
-              onPress={() => {
-                if (!accountId || isBusy) return;
-                draftMutation.mutate();
-              }}
-              style={[
-                styles.iconPill,
-                {
-                  backgroundColor: theme.colors.surface2,
-                  opacity: !accountId || isBusy ? 0.5 : 1,
-                },
-              ]}
-            >
-              <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}>
-                {t("compose.saveDraft")}
-              </Text>
-            </Pressable>
-          </View>
-
-          <Pressable
-            accessibilityRole="button"
-            disabled={!accountId || isBusy}
-            onPress={() => {
-              if (!accountId || isBusy) return;
-              sendMutation.mutate();
-            }}
+        {/* Bottom Attachment Pane */}
+        {totalAttachments > 0 && (
+          <View
             style={[
-              styles.sendBtn,
-              {
-                backgroundColor: theme.colors.accent,
-                opacity: !accountId || isBusy ? 0.5 : 1,
-              },
+              styles.attPane,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
             ]}
           >
-            <Icon name="Send" size={14} color={theme.colors.accentForeground} />
-            <Text style={{ fontSize: fontSizeBase, fontWeight: "600", color: theme.colors.accentForeground }}>
-              {sendMutation.isPending ? t("compose.sending") : t("compose.send")}
-            </Text>
-          </Pressable>
-        </View>
+            <View style={styles.attRow}>
+              {existingAttachments.map((att) => (
+                <View
+                  key={`existing-${att.id}`}
+                  style={[
+                    styles.attTile,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="Paperclip" size={12} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: fontSizeSm, color: theme.colors.foreground, maxWidth: 160 }}
+                  >
+                    {att.filename}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {formatFileSize(att.size)}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={isBusy}
+                    onPress={() => {
+                      if (isBusy) return;
+                      setExistingAttachments((prev) => prev.filter((item) => item.id !== att.id));
+                    }}
+                    style={{ opacity: isBusy ? 0.5 : 1 }}
+                  >
+                    <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                </View>
+              ))}
+              {attachments.map((att, index) => (
+                <View
+                  key={`${att.filename}-${index}`}
+                  style={[
+                    styles.attTile,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="Paperclip" size={12} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: fontSizeSm, color: theme.colors.foreground, maxWidth: 160 }}
+                  >
+                    {att.filename}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {formatFileSize(att.size)}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={isBusy}
+                    onPress={() => {
+                      if (isBusy) return;
+                      setAttachments((prev) => prev.filter((_, i) => i !== index));
+                    }}
+                    style={{ opacity: isBusy ? 0.5 : 1 }}
+                  >
+                    <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          </View>
+        )}
       </Modal.Content>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  accountRow: {
+  composeToolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 5,
+    borderWidth: 1,
+    gap: 8,
+  },
+  toolbarLeft: {
     flexDirection: "row",
     flexWrap: "wrap",
+    alignItems: "center",
     gap: 6,
   },
-  accountPill: {
+  sendBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    height: 28,
+    paddingHorizontal: 12,
+    borderRadius: 4,
+  },
+  toolBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 28,
     paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
+    borderRadius: 4,
     borderWidth: 1,
   },
-  dot: {
-    width: 7,
-    height: 7,
-    borderRadius: 999,
+  attCountBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 4,
+    borderWidth: 1,
   },
-  card: {
-    borderRadius: 12,
+  headerGrid: {
+    borderRadius: 5,
     borderWidth: 1,
     overflow: "hidden",
   },
   lineRow: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
     gap: 10,
   },
   lineLabel: {
-    minWidth: 42,
-    fontWeight: "500",
+    width: 54,
+    textAlign: "right",
+    fontWeight: "600",
   },
   lineInput: {
     flex: 1,
-    paddingVertical: 2,
+    paddingVertical: 1,
+  },
+  inlineToggleBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  accountRow: {
+    flex: 1,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  accountTab: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  fromStatic: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  dot: {
+    width: 7,
+    height: 7,
+    borderRadius: 2,
   },
   hairline: {
     height: StyleSheet.hairlineWidth,
   },
+  errorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  bodyFrame: {
+    borderRadius: 5,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
   bodyInput: {
-    minHeight: 200,
-    padding: 14,
-    lineHeight: 22,
+    minHeight: 220,
+    padding: 12,
+    lineHeight: 21,
+  },
+  attPane: {
+    borderRadius: 5,
+    borderWidth: 1,
+    padding: 8,
   },
   attRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
   },
-  attChip: {
+  attTile: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 4,
     borderWidth: 1,
-  },
-  footer: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingTop: 2,
-  },
-  footerLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  iconPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 999,
-  },
-  sendBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-    borderRadius: 999,
   },
 });

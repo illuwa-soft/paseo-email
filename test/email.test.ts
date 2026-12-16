@@ -1400,21 +1400,311 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     syncIntervalMinutes: 5,
     notifyNewMail: true,
     autoLoadImages: false,
+    layoutMode: "classic",
+    messageListStyle: "table",
   });
 
   const valid = EmailSettings.schema.parse({
     syncIntervalMinutes: 0,
     notifyNewMail: false,
     autoLoadImages: true,
+    layoutMode: "vertical",
+    messageListStyle: "cards",
   });
   assert.equal(valid.syncIntervalMinutes, 0);
   assert.equal(valid.notifyNewMail, false);
   assert.equal(valid.autoLoadImages, true);
+  assert.equal(valid.layoutMode, "vertical");
+  assert.equal(valid.messageListStyle, "cards");
 
   assert.equal(EmailSettings.schema.parse({ syncIntervalMinutes: 120 }).syncIntervalMinutes, 120);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: -1 }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 121 }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 2.5 }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ layoutMode: "grid" }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ messageListStyle: "compact" }).success, false);
+});
+
+test("EmailStorage.computeCountsAndAccounts populates per-account folderCounts and global sums", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-counts-"));
+  try {
+    const storage = new EmailStorage(dataDir);
+    await storage.saveAccount({
+      id: "acc-a",
+      name: "Work",
+      email: "work@example.com",
+      password: "pw",
+      color: "#0A84FF",
+      presetId: "custom",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      username: "work@example.com",
+      lastSyncAt: null,
+      lastError: null,
+      createdAt: "2026-12-15T00:00:00.000Z",
+    });
+    await storage.saveAccount({
+      id: "acc-b",
+      name: "Personal",
+      email: "personal@example.com",
+      password: "pw2",
+      color: "#34C759",
+      presetId: "custom",
+      receiveProtocol: "imap",
+      receiveHost: "imap.personal.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.personal.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      username: "personal@example.com",
+      lastSyncAt: null,
+      lastError: null,
+      createdAt: "2026-12-15T01:00:00.000Z",
+    });
+    await storage.mutateAccountIndex("acc-a", (idx) => {
+      idx.messages.push(
+        {
+          id: "a-m1",
+          accountId: "acc-a",
+          folder: "inbox",
+          subject: "Unread Starred",
+          from: { address: "a@example.com" },
+          to: [{ address: "work@example.com" }],
+          date: "2026-12-15T09:00:00.000Z",
+          snippet: "hello",
+          read: false,
+          starred: true,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "a-m2",
+          accountId: "acc-a",
+          folder: "inbox",
+          subject: "Read Inbox",
+          from: { address: "a2@example.com" },
+          to: [{ address: "work@example.com" }],
+          date: "2026-12-15T09:02:00.000Z",
+          snippet: "read inbox",
+          read: true,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "a-m3",
+          accountId: "acc-a",
+          folder: "sent",
+          subject: "Starred Sent",
+          from: { address: "work@example.com" },
+          to: [{ address: "client@example.com" }],
+          date: "2026-12-15T09:04:00.000Z",
+          snippet: "sent",
+          read: true,
+          starred: true,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "a-m4",
+          accountId: "acc-a",
+          folder: "drafts",
+          subject: "Draft",
+          from: { address: "work@example.com" },
+          to: [],
+          date: "2026-12-15T09:05:00.000Z",
+          snippet: "draft",
+          read: true,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "a-m5",
+          accountId: "acc-a",
+          folder: "trash",
+          subject: "Deleted Starred",
+          from: { address: "b@example.com" },
+          to: [{ address: "work@example.com" }],
+          date: "2026-12-15T09:10:00.000Z",
+          snippet: "trash",
+          read: true,
+          starred: true,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+      );
+    });
+    await storage.mutateAccountIndex("acc-b", (idx) => {
+      idx.messages.push(
+        {
+          id: "b-m1",
+          accountId: "acc-b",
+          folder: "inbox",
+          subject: "Personal Unread 1",
+          from: { address: "friend1@example.com" },
+          to: [{ address: "personal@example.com" }],
+          date: "2026-12-15T10:00:00.000Z",
+          snippet: "hi 1",
+          read: false,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m2",
+          accountId: "acc-b",
+          folder: "inbox",
+          subject: "Personal Unread Starred",
+          from: { address: "friend2@example.com" },
+          to: [{ address: "personal@example.com" }],
+          date: "2026-12-15T10:05:00.000Z",
+          snippet: "hi 2",
+          read: false,
+          starred: true,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m3",
+          accountId: "acc-b",
+          folder: "inbox",
+          subject: "Personal Read",
+          from: { address: "friend3@example.com" },
+          to: [{ address: "personal@example.com" }],
+          date: "2026-12-15T10:10:00.000Z",
+          snippet: "hi 3",
+          read: true,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m4",
+          accountId: "acc-b",
+          folder: "sent",
+          subject: "Personal Sent 1",
+          from: { address: "personal@example.com" },
+          to: [{ address: "friend1@example.com" }],
+          date: "2026-12-15T10:15:00.000Z",
+          snippet: "sent 1",
+          read: true,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m5",
+          accountId: "acc-b",
+          folder: "sent",
+          subject: "Personal Sent 2",
+          from: { address: "personal@example.com" },
+          to: [{ address: "friend2@example.com" }],
+          date: "2026-12-15T10:20:00.000Z",
+          snippet: "sent 2",
+          read: true,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m6",
+          accountId: "acc-b",
+          folder: "drafts",
+          subject: "Personal Starred Draft",
+          from: { address: "personal@example.com" },
+          to: [],
+          date: "2026-12-15T10:25:00.000Z",
+          snippet: "draft",
+          read: true,
+          starred: true,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m7",
+          accountId: "acc-b",
+          folder: "trash",
+          subject: "Personal Trash Starred Unread",
+          from: { address: "spam@example.com" },
+          to: [{ address: "personal@example.com" }],
+          date: "2026-12-15T10:30:00.000Z",
+          snippet: "trash starred",
+          read: false,
+          starred: true,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+        {
+          id: "b-m8",
+          accountId: "acc-b",
+          folder: "trash",
+          subject: "Personal Trash Read",
+          from: { address: "spam2@example.com" },
+          to: [{ address: "personal@example.com" }],
+          date: "2026-12-15T10:35:00.000Z",
+          snippet: "trash read",
+          read: true,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        },
+      );
+    });
+
+    const { accounts, counts } = await storage.computeCountsAndAccounts();
+    assert.equal(accounts.length, 2);
+
+    const accA = accounts.find((a) => a.id === "acc-a");
+    const accB = accounts.find((a) => a.id === "acc-b");
+    assert.ok(accA);
+    assert.ok(accB);
+
+    assert.equal(accA.unreadCount, 1);
+    assert.deepEqual(accA.folderCounts, {
+      inboxUnread: 1,
+      inboxTotal: 2,
+      starred: 2,
+      sent: 1,
+      drafts: 1,
+      trash: 1,
+    });
+
+    assert.equal(accB.unreadCount, 2);
+    assert.deepEqual(accB.folderCounts, {
+      inboxUnread: 2,
+      inboxTotal: 3,
+      starred: 2,
+      sent: 2,
+      drafts: 1,
+      trash: 2,
+    });
+
+    assert.deepEqual(counts, {
+      inboxUnread: accA.folderCounts.inboxUnread + accB.folderCounts.inboxUnread,
+      inboxTotal: accA.folderCounts.inboxTotal + accB.folderCounts.inboxTotal,
+      starred: accA.folderCounts.starred + accB.folderCounts.starred,
+      sent: accA.folderCounts.sent + accB.folderCounts.sent,
+      drafts: accA.folderCounts.drafts + accB.folderCounts.drafts,
+      trash: accA.folderCounts.trash + accB.folderCounts.trash,
+    });
+    assert.deepEqual(counts, {
+      inboxUnread: 3,
+      inboxTotal: 5,
+      starred: 4,
+      sent: 3,
+      drafts: 2,
+      trash: 3,
+    });
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });
 
 test("EmailService polling interval and notifyNewMail settings control background sync and notifications", async () => {

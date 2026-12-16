@@ -20,23 +20,35 @@ import { buildEmailHtmlDocument } from "../shared/html-doc";
 import { useEmailTranslation } from "./i18n";
 import { openExternal, triggerWebDownload } from "./web";
 
-interface ToolbarButtonProps {
+interface HeaderActionButtonProps {
   icon: string;
   label: string;
+  showLabel?: boolean;
   color?: string;
+  active?: boolean;
+  danger?: boolean;
   disabled?: boolean;
   theme: PluginHostProps["theme"];
   onPress: () => void;
 }
 
-function ToolbarButton({
+function HeaderActionButton({
   icon,
   label,
+  showLabel = true,
   color,
+  active,
+  danger,
   disabled,
   theme,
   onPress,
-}: ToolbarButtonProps) {
+}: HeaderActionButtonProps) {
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const fgColor = danger
+    ? theme.colors.statusDanger
+    : active
+      ? theme.colors.accent
+      : (color ?? theme.colors.foreground);
   return (
     <Pressable
       accessibilityRole="button"
@@ -44,12 +56,32 @@ function ToolbarButton({
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
-        styles.toolBtn,
-        pressed && !disabled && { backgroundColor: theme.colors.surface2 },
-        disabled && { opacity: 0.5 },
+        styles.headerActionBtn,
+        {
+          backgroundColor:
+            pressed || active ? theme.colors.surface2 : theme.colors.surface0,
+          borderColor: danger
+            ? theme.colors.statusDanger
+            : active
+              ? theme.colors.accent
+              : theme.colors.border,
+          opacity: disabled ? 0.5 : 1,
+        },
       ]}
     >
-      <Icon name={icon} size={17} color={color ?? theme.colors.foregroundMuted} />
+      <Icon name={icon} size={13} color={fgColor} />
+      {showLabel && (
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: fontSizeSm - 1,
+            fontWeight: active || danger ? "600" : "500",
+            color: fgColor,
+          }}
+        >
+          {label}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -100,12 +132,16 @@ export function MailDetail({
   const [allowImages, setAllowImages] = useState(autoLoadImages);
   const [preferPlain, setPreferPlain] = useState(false);
   const [confirmDeleteForever, setConfirmDeleteForever] = useState(false);
+  const [attachmentsExpanded, setAttachmentsExpanded] = useState(true);
+  const [recipientsExpanded, setRecipientsExpanded] = useState(false);
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
 
   useEffect(() => {
     setPreferPlain(false);
     setConfirmDeleteForever(false);
+    setAttachmentsExpanded(true);
+    setRecipientsExpanded(false);
   }, [messageKey]);
 
   useEffect(() => {
@@ -155,9 +191,14 @@ export function MailDetail({
     return buildEmailHtmlDocument(message.html, theme.colors);
   }, [message?.html, theme.colors]);
 
+  const totalAttachmentSize = useMemo(() => {
+    if (!message || message.attachments.length === 0) return 0;
+    return message.attachments.reduce((acc, att) => acc + att.size, 0);
+  }, [message]);
+
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const fontSizeBase = theme.fontSize?.base ?? 14;
-  const fontSizeXl = theme.fontSize?.xl ?? 19;
+  const fontSizeLg = theme.fontSize?.lg ?? 16;
 
   if (loading && !message) {
     return (
@@ -173,17 +214,29 @@ export function MailDetail({
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
         {compact && onBack ? (
-          <View style={[styles.toolbar, { borderBottomColor: theme.colors.border }]}>
-            <Pressable accessibilityRole="button" onPress={onBack} style={styles.backBtn}>
-              <Icon name="ChevronLeft" size={18} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.accent, fontSize: fontSizeBase, fontWeight: "500" }}>
+          <View
+            style={[
+              styles.compactTopBar,
+              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={onBack}
+              style={[
+                styles.headerActionBtn,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="ChevronLeft" size={14} color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}>
                 {t("app.back")}
               </Text>
             </Pressable>
           </View>
         ) : null}
         <View style={styles.emptyWrap}>
-          <Icon name="AlertCircle" size={28} color={theme.colors.statusDanger} />
+          <Icon name="AlertCircle" size={26} color={theme.colors.statusDanger} />
           <Text
             style={{
               color: theme.colors.foreground,
@@ -209,7 +262,7 @@ export function MailDetail({
             <Pressable
               accessibilityRole="button"
               onPress={onRetry}
-              style={[styles.pillAction, { backgroundColor: theme.colors.accent, marginTop: 4 }]}
+              style={[styles.primaryAction, { backgroundColor: theme.colors.accent, marginTop: 4 }]}
             >
               <Icon name="RefreshCw" size={13} color={theme.colors.accentForeground} />
               <Text
@@ -231,7 +284,10 @@ export function MailDetail({
   if (!message) {
     return (
       <View style={[styles.emptyWrap, { backgroundColor: theme.colors.surface0 }]}>
-        <Icon name="Mail" size={34} color={theme.colors.border} />
+        <Icon name="MailOpen" size={32} color={theme.colors.border} />
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+          {t("app.selectMessagePrompt")}
+        </Text>
       </View>
     );
   }
@@ -239,280 +295,383 @@ export function MailDetail({
   const isTrash = message.folder === "trash";
   const isDraft = message.folder === "drafts";
   const hasHtml = Boolean(htmlDocument) && typeof HtmlFrame === "function";
+  const showActionLabels = !compact;
+  const toText = message.to.map(formatAddressFull).join(", ");
+  const ccText = message.cc ? message.cc.map(formatAddressFull).join(", ") : "";
+  const toExpandable = message.to.length > 2 || toText.length > 60;
+  const ccExpandable = Boolean(message.cc && (message.cc.length > 2 || ccText.length > 60));
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-      {/* Minimal action toolbar */}
-      <View style={[styles.toolbar, { borderBottomColor: theme.colors.border }]}>
-        <View style={styles.toolbarGroup}>
+      {/* Thunderbird Message Header Pane (structured metadata + inline action bar) */}
+      <View
+        style={[
+          styles.headerPane,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderBottomColor: theme.colors.border,
+            paddingHorizontal: compact ? 12 : 16,
+            paddingVertical: compact ? 10 : 12,
+          },
+        ]}
+      >
+        {/* Top Row: Back (compact) / Avatar + Thunderbird Action Buttons */}
+        <View style={styles.headerTopRow}>
           {compact && onBack ? (
             <Pressable
               accessibilityRole="button"
               onPress={onBack}
-              style={styles.backBtn}
+              style={[
+                styles.headerActionBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                },
+              ]}
             >
-              <Icon name="ChevronLeft" size={18} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.accent, fontSize: fontSizeBase, fontWeight: "500" }}>
+              <Icon name="ChevronLeft" size={14} color={theme.colors.accent} />
+              <Text
+                style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}
+              >
                 {t("app.back")}
               </Text>
             </Pressable>
-          ) : null}
-
-          {isDraft ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => onEditDraft(message)}
-              style={[styles.pillAction, { backgroundColor: theme.colors.accent }]}
-            >
-              <Icon name="SquarePen" size={13} color={theme.colors.accentForeground} />
-              <Text style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.accentForeground }}>
-                {t("mail.draftEdited")}
-              </Text>
-            </Pressable>
           ) : (
-            <>
-              <ToolbarButton
-                icon="Reply"
-                label={t("mail.reply")}
-                theme={theme}
-                onPress={() => onReply(message, false)}
-              />
-              {(message.to.length > 1 || (message.cc && message.cc.length > 0)) && (
-                <ToolbarButton
-                  icon="ReplyAll"
-                  label={t("mail.replyAll")}
-                  theme={theme}
-                  onPress={() => onReply(message, true)}
-                />
-              )}
-              <ToolbarButton
-                icon="Forward"
-                label={t("mail.forward")}
-                theme={theme}
-                onPress={() => onForward(message)}
-              />
-            </>
+            <View
+              style={[
+                styles.avatarSquare,
+                { backgroundColor: avatarColorForAddress(message.from.address) },
+              ]}
+            >
+              <Text style={styles.avatarText}>{getInitials(message.from)}</Text>
+            </View>
           )}
+
+          {/* Thunderbird bordered button bar */}
+          <View style={styles.actionBar}>
+            {isDraft ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => onEditDraft(message)}
+                style={[styles.primaryAction, { backgroundColor: theme.colors.accent }]}
+              >
+                <Icon name="SquarePen" size={13} color={theme.colors.accentForeground} />
+                <Text
+                  style={{
+                    fontSize: fontSizeSm - 1,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {t("mail.draftEdited")}
+                </Text>
+              </Pressable>
+            ) : (
+              <>
+                <HeaderActionButton
+                  icon="Reply"
+                  label={t("mail.reply")}
+                  showLabel={showActionLabels}
+                  theme={theme}
+                  onPress={() => onReply(message, false)}
+                />
+                {(message.to.length > 1 || (message.cc && message.cc.length > 0)) && (
+                  <HeaderActionButton
+                    icon="ReplyAll"
+                    label={t("mail.replyAll")}
+                    showLabel={showActionLabels}
+                    theme={theme}
+                    onPress={() => onReply(message, true)}
+                  />
+                )}
+                <HeaderActionButton
+                  icon="Forward"
+                  label={t("mail.forward")}
+                  showLabel={showActionLabels}
+                  theme={theme}
+                  onPress={() => onForward(message)}
+                />
+              </>
+            )}
+
+            <HeaderActionButton
+              icon="Star"
+              label={message.starred ? t("mail.unstar") : t("mail.star")}
+              showLabel={false}
+              color={message.starred ? "#D97706" : theme.colors.foregroundMuted}
+              theme={theme}
+              onPress={() => onToggleStar(message)}
+            />
+
+            {!isDraft && (
+              <HeaderActionButton
+                icon={message.read ? "Mail" : "MailOpen"}
+                label={message.read ? t("mail.markUnread") : t("mail.markRead")}
+                showLabel={false}
+                theme={theme}
+                onPress={() => onToggleRead(message)}
+              />
+            )}
+
+            {hasHtml && (
+              <HeaderActionButton
+                icon="FileText"
+                label={preferPlain ? t("mail.richView") : t("mail.plainText")}
+                showLabel={showActionLabels}
+                active={preferPlain}
+                theme={theme}
+                onPress={() => setPreferPlain((v) => !v)}
+              />
+            )}
+
+            {isTrash ? (
+              <>
+                <HeaderActionButton
+                  icon="RotateCcw"
+                  label={t("mail.restore")}
+                  showLabel={showActionLabels}
+                  theme={theme}
+                  onPress={() => onRestore(message)}
+                />
+                {confirmDeleteForever ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("mail.confirmDeleteForever")}
+                    disabled={deleting}
+                    onPress={() => onDeleteForever(message)}
+                    style={[
+                      styles.primaryAction,
+                      {
+                        backgroundColor: theme.colors.statusDanger,
+                        opacity: deleting ? 0.5 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="Trash2" size={13} color={theme.colors.accentForeground} />
+                    <Text
+                      style={{
+                        fontSize: fontSizeSm - 1,
+                        fontWeight: "600",
+                        color: theme.colors.accentForeground,
+                      }}
+                    >
+                      {t("mail.confirmDeleteForever")}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <HeaderActionButton
+                    icon="Trash2"
+                    label={t("mail.deleteForever")}
+                    showLabel={showActionLabels}
+                    danger
+                    disabled={deleting}
+                    theme={theme}
+                    onPress={() => setConfirmDeleteForever(true)}
+                  />
+                )}
+              </>
+            ) : (
+              <HeaderActionButton
+                icon="Trash2"
+                label={t("mail.trash")}
+                showLabel={showActionLabels}
+                danger={isDraft}
+                disabled={isDraft && deleting}
+                theme={theme}
+                onPress={() => (isDraft ? onDeleteForever(message) : onMoveTrash(message))}
+              />
+            )}
+          </View>
         </View>
 
-        <View style={styles.toolbarGroup}>
-          {hasHtml && (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setPreferPlain((v) => !v)}
-              style={[styles.subtlePill, { backgroundColor: theme.colors.surface1 }]}
-            >
-              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                {preferPlain ? t("mail.richView") : t("mail.plainText")}
+        {/* Full-width wrapping Subject row */}
+        <View style={styles.subjectRow}>
+          <Text
+            selectable
+            style={{
+              color: theme.colors.foreground,
+              fontSize: fontSizeLg,
+              fontWeight: "700",
+              lineHeight: Math.round(fontSizeLg * 1.3),
+              flexShrink: 1,
+            }}
+          >
+            {message.subject || t("mail.noSubject")}
+          </Text>
+        </View>
+
+        {/* Structured Header Metadata Grid (From / To / Cc / Date) */}
+        <View style={[styles.metaGrid, { borderTopColor: theme.colors.border }]}>
+          <View style={styles.metaRow}>
+            <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+              {t("mail.from")}
+            </Text>
+            <View style={styles.metaValueRow}>
+              <View
+                style={[
+                  styles.addressChip,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text
+                  selectable
+                  numberOfLines={1}
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: fontSizeSm,
+                    fontWeight: "600",
+                    flexShrink: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {formatAddressShort(message.from)}
+                </Text>
+                {message.from.address &&
+                  message.from.address.toLowerCase() !==
+                    formatAddressShort(message.from).toLowerCase() && (
+                    <Text
+                      selectable
+                      numberOfLines={1}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: fontSizeSm - 1,
+                        flexShrink: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      {`<${message.from.address}>`}
+                    </Text>
+                  )}
+              </View>
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fontSizeSm - 1,
+                  marginLeft: "auto",
+                }}
+              >
+                {formatFullDate(message.date, locale)}
               </Text>
+            </View>
+          </View>
+
+          {message.to.length > 0 && (
+            <Pressable
+              accessibilityRole={toExpandable ? "button" : undefined}
+              disabled={!toExpandable}
+              onPress={() => setRecipientsExpanded((v) => !v)}
+              style={[styles.metaRow, styles.metaRowTop]}
+            >
+              <Text
+                style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
+              >
+                {t("mail.to")}
+              </Text>
+              <Text
+                selectable
+                numberOfLines={recipientsExpanded ? undefined : 2}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeSm,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {toText}
+              </Text>
+              {toExpandable && (
+                <View style={styles.metaChevron}>
+                  <Icon
+                    name={recipientsExpanded ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
+              )}
             </Pressable>
           )}
-          <ToolbarButton
-            icon="Star"
-            label={message.starred ? t("mail.unstar") : t("mail.star")}
-            color={message.starred ? theme.colors.statusWarning : theme.colors.foregroundMuted}
-            theme={theme}
-            onPress={() => onToggleStar(message)}
-          />
-          {!isDraft && (
-            <ToolbarButton
-              icon={message.read ? "Mail" : "MailOpen"}
-              label={message.read ? t("mail.markUnread") : t("mail.markRead")}
-              theme={theme}
-              onPress={() => onToggleRead(message)}
-            />
-          )}
-          {isTrash ? (
-            <>
-              <ToolbarButton
-                icon="RotateCcw"
-                label={t("mail.restore")}
-                theme={theme}
-                onPress={() => onRestore(message)}
-              />
-              {confirmDeleteForever ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.confirmDeleteForever")}
-                  disabled={deleting}
-                  onPress={() => onDeleteForever(message)}
-                  style={[
-                    styles.pillAction,
-                    {
-                      backgroundColor: theme.colors.statusDanger,
-                      opacity: deleting ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Icon name="Trash2" size={13} color={theme.colors.accentForeground} />
-                  <Text
-                    style={{
-                      fontSize: fontSizeSm,
-                      fontWeight: "600",
-                      color: theme.colors.accentForeground,
-                    }}
-                  >
-                    {t("mail.confirmDeleteForever")}
-                  </Text>
-                </Pressable>
-              ) : (
-                <ToolbarButton
-                  icon="Trash2"
-                  label={t("mail.deleteForever")}
-                  color={theme.colors.statusDanger}
-                  disabled={deleting}
-                  theme={theme}
-                  onPress={() => setConfirmDeleteForever(true)}
-                />
+
+          {message.cc && message.cc.length > 0 && (
+            <Pressable
+              accessibilityRole={ccExpandable ? "button" : undefined}
+              disabled={!ccExpandable}
+              onPress={() => setRecipientsExpanded((v) => !v)}
+              style={[styles.metaRow, styles.metaRowTop]}
+            >
+              <Text
+                style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
+              >
+                {t("mail.cc")}
+              </Text>
+              <Text
+                selectable
+                numberOfLines={recipientsExpanded ? undefined : 2}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fontSizeSm,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {ccText}
+              </Text>
+              {ccExpandable && (
+                <View style={styles.metaChevron}>
+                  <Icon
+                    name={recipientsExpanded ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
               )}
-            </>
-          ) : (
-            <ToolbarButton
-              icon="Trash2"
-              label={t("mail.trash")}
-              disabled={isDraft && deleting}
-              theme={theme}
-              onPress={() => (isDraft ? onDeleteForever(message) : onMoveTrash(message))}
-            />
+            </Pressable>
           )}
         </View>
       </View>
 
-      {/* Scrollable email body */}
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={{ padding: compact ? 16 : 28, gap: 18 }}
-      >
-        {/* Subject */}
-        <Text
-          selectable
-          style={{
-            color: theme.colors.foreground,
-            fontSize: fontSizeXl,
-            fontWeight: "700",
-            lineHeight: fontSizeXl * 1.32,
-          }}
+      {/* Thunderbird Remote Content Privacy Info Bar */}
+      {hasHtml && !preferPlain && message.hasExternalImages && !allowImages && (
+        <View
+          style={[
+            styles.remoteBar,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderBottomColor: theme.colors.border,
+              borderLeftColor: theme.colors.statusWarning,
+            },
+          ]}
         >
-          {message.subject || t("mail.noSubject")}
-        </Text>
-
-        {/* Sender / Recipient Header */}
-        <View style={styles.senderRow}>
-          <View
+          <Icon name="ShieldAlert" size={15} color={theme.colors.statusWarning} />
+          <Text
+            style={{
+              flex: 1,
+              color: theme.colors.foreground,
+              fontSize: fontSizeSm,
+            }}
+          >
+            {t("mail.remoteBlockedBanner")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setAllowImages(true)}
             style={[
-              styles.avatar,
-              { backgroundColor: avatarColorForAddress(message.from.address) },
+              styles.headerActionBtn,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
             ]}
           >
-            <Text style={styles.avatarText}>{getInitials(message.from)}</Text>
-          </View>
-
-          <View style={styles.senderMeta}>
-            <View style={styles.senderTopLine}>
-              <Text
-                selectable
-                numberOfLines={1}
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: fontSizeBase,
-                  fontWeight: "600",
-                  flex: 1,
-                }}
-              >
-                {formatAddressShort(message.from)}
-              </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-                {formatFullDate(message.date, locale)}
-              </Text>
-            </View>
-            <Text
-              selectable
-              numberOfLines={1}
-              style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}
-            >
-              {message.from.address}
+            <Icon name="Image" size={13} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm - 1, fontWeight: "600" }}>
+              {t("mail.loadImages")}
             </Text>
-            {message.to.length > 0 && (
-              <Text
-                selectable
-                numberOfLines={2}
-                style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, marginTop: 2 }}
-              >
-                {t("mail.to")}: {message.to.map(formatAddressFull).join(", ")}
-              </Text>
-            )}
-            {message.cc && message.cc.length > 0 && (
-              <Text
-                selectable
-                numberOfLines={2}
-                style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}
-              >
-                {t("mail.cc")}: {message.cc.map(formatAddressFull).join(", ")}
-              </Text>
-            )}
-          </View>
+          </Pressable>
         </View>
+      )}
 
-        {/* Attachments */}
-        {message.attachments.length > 0 && (
-          <View style={styles.attGrid}>
-            {message.attachments.map((att) => (
-              <Pressable
-                key={att.id}
-                accessibilityRole="button"
-                onPress={() => downloadMutation.mutate(att)}
-                style={[
-                  styles.attPill,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon name="Paperclip" size={13} color={theme.colors.accent} />
-                <Text
-                  numberOfLines={1}
-                  style={{ color: theme.colors.foreground, fontSize: fontSizeSm, maxWidth: 190 }}
-                >
-                  {att.filename}
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                  {formatFileSize(att.size)}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        )}
-
-        {/* Remote images pill (only when blocked) */}
-        {hasHtml && !preferPlain && message.hasExternalImages && !allowImages && (
-          <View style={styles.imagePromptRow}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setAllowImages(true)}
-              style={[
-                styles.subtlePill,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                },
-              ]}
-            >
-              <Icon name="Image" size={13} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}>
-                {t("mail.loadImages")}
-              </Text>
-            </Pressable>
-          </View>
-        )}
-
-        <View style={[styles.hairline, { backgroundColor: theme.colors.border }]} />
-
-        {/* Body */}
+      {/* Scrollable Email Body Canvas */}
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={{ padding: compact ? 14 : 20 }}
+      >
         {hasHtml && !preferPlain && htmlDocument ? (
           <HtmlFrame
             key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}`}
@@ -531,13 +690,80 @@ export function MailDetail({
             style={{
               color: theme.colors.foreground,
               fontSize: fontSizeBase,
-              lineHeight: fontSizeBase * 1.65,
+              lineHeight: fontSizeBase * 1.6,
             }}
           >
             {message.text || ""}
           </Text>
         )}
       </ScrollView>
+
+      {/* Classic Thunderbird Bottom Attachment Pane */}
+      {message.attachments.length > 0 && (
+        <View
+          style={[
+            styles.attachmentPane,
+            { backgroundColor: theme.colors.surface1, borderTopColor: theme.colors.border },
+          ]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setAttachmentsExpanded((v) => !v)}
+            style={styles.attachmentHeader}
+          >
+            <Icon
+              name={attachmentsExpanded ? "ChevronDown" : "ChevronRight"}
+              size={14}
+              color={theme.colors.foregroundMuted}
+            />
+            <Icon name="Paperclip" size={13} color={theme.colors.accent} />
+            <Text style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.foreground }}>
+              {message.attachments.length === 1
+                ? t("mail.attachmentSingle")
+                : `${message.attachments.length} ${t("mail.attachmentsLabel")}`}
+            </Text>
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              ({formatFileSize(totalAttachmentSize)})
+            </Text>
+          </Pressable>
+
+          {attachmentsExpanded && (
+            <View style={styles.attGrid}>
+              {message.attachments.map((att) => (
+                <Pressable
+                  key={att.id}
+                  accessibilityRole="button"
+                  disabled={downloadMutation.isPending}
+                  onPress={() => {
+                    if (downloadMutation.isPending) return;
+                    downloadMutation.mutate(att);
+                  }}
+                  style={({ pressed }) => [
+                    styles.attTile,
+                    {
+                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      opacity: downloadMutation.isPending ? 0.6 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="Paperclip" size={13} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foreground, fontSize: fontSizeSm, maxWidth: 190 }}
+                  >
+                    {att.filename}
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                    {formatFileSize(att.size)}
+                  </Text>
+                  <Icon name="Download" size={12} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ))}
+            </View>
+          )}
+        </View>
+      )}
     </View>
   );
 }
@@ -546,6 +772,7 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     minWidth: 0,
+    minHeight: 0,
   },
   emptyWrap: {
     flex: 1,
@@ -554,95 +781,140 @@ const styles = StyleSheet.create({
     gap: 10,
     padding: 24,
   },
-  toolbar: {
+  compactTopBar: {
     flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  headerPane: {
+    borderBottomWidth: 1,
+    gap: 8,
+  },
+  headerTopRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
   },
-  toolbarGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  backBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-    paddingRight: 10,
-    paddingVertical: 4,
-  },
-  toolBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  pillAction: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-  },
-  subtlePill: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-  },
-  scroll: {
-    flex: 1,
-  },
-  senderRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 12,
-  },
-  avatar: {
-    width: 36,
-    height: 36,
-    borderRadius: 999,
+  avatarSquare: {
+    width: 28,
+    height: 28,
+    borderRadius: 5,
     alignItems: "center",
     justifyContent: "center",
   },
   avatarText: {
     color: "#ffffff",
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: "700",
   },
-  senderMeta: {
-    flex: 1,
+  subjectRow: {
+    width: "100%",
     minWidth: 0,
-    gap: 2,
   },
-  senderTopLine: {
+  actionBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 5,
+  },
+  headerActionBtn: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
+    gap: 5,
+    height: 26,
+    paddingHorizontal: 8,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  primaryAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 26,
+    paddingHorizontal: 10,
+    borderRadius: 4,
+  },
+  metaGrid: {
+    paddingTop: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 4,
+  },
+  metaRow: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
+  },
+  metaRowTop: {
+    alignItems: "flex-start",
+  },
+  metaChevron: {
+    paddingTop: 2,
+  },
+  metaLabel: {
+    width: 52,
+    textAlign: "right",
+    fontWeight: "600",
+  },
+  metaValueRow: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  addressChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  remoteBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderLeftWidth: 3,
+  },
+  scroll: {
+    flex: 1,
+  },
+  attachmentPane: {
+    borderTopWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    gap: 8,
+  },
+  attachmentHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   attGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
   },
-  attPill: {
+  attTile: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 10,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 4,
     borderWidth: 1,
-  },
-  imagePromptRow: {
-    flexDirection: "row",
-  },
-  hairline: {
-    height: StyleSheet.hairlineWidth,
   },
 });

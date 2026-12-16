@@ -1,11 +1,11 @@
 {
   "id": "email",
   "name": "Email",
-  "description": "Clean, Things-inspired email client with IMAP, POP3, and SMTP support.",
+  "description": "Thunderbird-inspired desktop email client with IMAP, POP3, and SMTP support.",
   "translations": {
     "zh-CN": {
       "name": "邮件",
-      "description": "简洁直观的邮箱客户端，支持 IMAP、POP3 和 SMTP 主流邮箱协议。"
+      "description": "Thunderbird 风格桌面邮件客户端，支持 IMAP、POP3 和 SMTP 主流邮箱协议。"
     }
   },
   "media": [],

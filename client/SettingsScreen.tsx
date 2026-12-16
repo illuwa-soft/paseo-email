@@ -263,6 +263,42 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
         </View>
       ) : null}
 
+      <SettingsSection title={t("settings.sectionLayout")}>
+        <SettingsCard>
+          <SettingsSelect
+            label={t("settings.layoutMode")}
+            hint={t("settings.layoutModeHint")}
+            value={values.layoutMode}
+            options={[
+              { label: t("settings.layoutClassic"), value: "classic" },
+              { label: t("settings.layoutVertical"), value: "vertical" },
+            ]}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if ((next === "classic" || next === "vertical") && next !== values.layoutMode) {
+                void persist({ ...values, layoutMode: next });
+              }
+            }}
+          />
+
+          <SettingsSelect
+            label={t("settings.messageListStyle")}
+            hint={t("settings.messageListStyleHint")}
+            value={values.messageListStyle}
+            options={[
+              { label: t("settings.listTable"), value: "table" },
+              { label: t("settings.listCards"), value: "cards" },
+            ]}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if ((next === "table" || next === "cards") && next !== values.messageListStyle) {
+                void persist({ ...values, messageListStyle: next });
+              }
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settings.sectionSync")}>
         <SettingsCard>
           <SettingsSelect
@@ -389,8 +425,8 @@ export function EmailSettingsScreen({ theme }: PluginSurfaceProps) {
 /** Dedicated full-page Email Settings screen navigable directly from the Email app. */
 export function EmailSettingsPage({ theme, layout, openScreen }: PluginScreenProps) {
   const { t } = useEmailTranslation();
-  const fontSizeBase = theme.fontSize?.base ?? 14;
-  const fontSizeLg = theme.fontSize?.lg ?? 18;
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const fontSizeLg = theme.fontSize?.lg ?? 17;
 
   return (
     <View style={[styles.pageRoot, { backgroundColor: theme.colors.surface0 }]}>
@@ -398,8 +434,9 @@ export function EmailSettingsPage({ theme, layout, openScreen }: PluginScreenPro
         style={[
           styles.pageHeader,
           {
+            backgroundColor: theme.colors.surface1,
             borderBottomColor: theme.colors.border,
-            paddingHorizontal: layout.compact ? 14 : 24,
+            paddingHorizontal: layout.compact ? 12 : 20,
           },
         ]}
       >
@@ -410,19 +447,19 @@ export function EmailSettingsPage({ theme, layout, openScreen }: PluginScreenPro
           style={({ pressed }) => [
             styles.backBtn,
             {
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
               borderColor: theme.colors.border,
             },
           ]}
         >
-          <Icon name="ArrowLeft" size={15} color={theme.colors.foreground} />
-          <Text style={{ color: theme.colors.foreground, fontSize: fontSizeBase, fontWeight: "500" }}>
+          <Icon name="ArrowLeft" size={14} color={theme.colors.accent} />
+          <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}>
             {t("settings.backToEmail")}
           </Text>
         </Pressable>
 
         <View style={styles.pageTitleWrap}>
-          <Icon name="Settings" size={17} color={theme.colors.foregroundMuted} />
+          <Icon name="Settings" size={16} color={theme.colors.accent} />
           <Text
             numberOfLines={1}
             style={{ color: theme.colors.foreground, fontSize: fontSizeLg, fontWeight: "700" }}
@@ -436,7 +473,7 @@ export function EmailSettingsPage({ theme, layout, openScreen }: PluginScreenPro
         style={styles.pageScroll}
         contentContainerStyle={[
           styles.pageScrollContent,
-          { padding: layout.compact ? 16 : 24 },
+          { padding: layout.compact ? 14 : 22 },
         ]}
       >
         <View style={styles.pageInner}>
@@ -455,17 +492,17 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 9,
+    borderBottomWidth: 1,
   },
   backBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
+    height: 28,
+    paddingHorizontal: 10,
+    borderRadius: 4,
+    borderWidth: 1,
   },
   pageTitleWrap: {
     flexDirection: "row",
@@ -482,10 +519,10 @@ const styles = StyleSheet.create({
   },
   pageInner: {
     width: "100%",
-    maxWidth: 680,
+    maxWidth: 720,
   },
   formWrap: {
-    gap: 20,
+    gap: 18,
   },
   stateWrap: {
     paddingVertical: 40,
@@ -497,23 +534,23 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 10,
     padding: 24,
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 6,
+    borderWidth: 1,
   },
   primaryBtn: {
     marginTop: 4,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 4,
   },
   errorBanner: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 9,
+    borderRadius: 5,
+    borderWidth: 1,
   },
   customInputRow: {
     flexDirection: "row",
@@ -521,16 +558,16 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   customInput: {
-    width: 88,
+    width: 84,
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 5,
+    borderRadius: 4,
+    borderWidth: 1,
     textAlign: "center",
   },
   applyBtn: {
     paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 8,
+    paddingVertical: 6,
+    borderRadius: 4,
   },
 });

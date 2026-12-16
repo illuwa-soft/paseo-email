@@ -1,6 +1,6 @@
 # Email
 
-Email adds a minimal, Things-inspired email client to Paseo with support for IMAP, POP3, and SMTP mail servers.
+Email adds a Thunderbird-inspired email client to Paseo with support for IMAP, POP3, and SMTP mail servers, featuring a unified toolbar, collapsible folder tree, quick filter bar, Classic/Vertical layouts, and Table/Cards message views.
 
 ## How it works
 

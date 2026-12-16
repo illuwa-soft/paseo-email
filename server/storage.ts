@@ -364,23 +364,35 @@ export class EmailStorage {
 
     for (const acc of storedAccounts) {
       const idx = await this.loadAccountIndex(acc.id);
-      let accUnread = 0;
+      const accCounts: FolderCounts = {
+        inboxUnread: 0,
+        inboxTotal: 0,
+        starred: 0,
+        sent: 0,
+        drafts: 0,
+        trash: 0,
+      };
       for (const msg of idx.messages) {
         if (msg.folder === "inbox") {
           counts.inboxTotal += 1;
+          accCounts.inboxTotal += 1;
           if (!msg.read) {
             counts.inboxUnread += 1;
-            accUnread += 1;
+            accCounts.inboxUnread += 1;
           }
         } else if (msg.folder === "sent") {
           counts.sent += 1;
+          accCounts.sent += 1;
         } else if (msg.folder === "drafts") {
           counts.drafts += 1;
+          accCounts.drafts += 1;
         } else if (msg.folder === "trash") {
           counts.trash += 1;
+          accCounts.trash += 1;
         }
         if (msg.starred && msg.folder !== "trash") {
           counts.starred += 1;
+          accCounts.starred += 1;
         }
       }
 
@@ -404,7 +416,8 @@ export class EmailStorage {
         username: acc.username,
         lastSyncAt: acc.lastSyncAt,
         lastError: acc.lastError,
-        unreadCount: accUnread,
+        unreadCount: accCounts.inboxUnread,
+        folderCounts: accCounts,
         createdAt: acc.createdAt,
       });
     }
