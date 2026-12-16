@@ -282,17 +282,18 @@ test("Pop3Client handles UIDL, dot-unstuffed RETR, and auth failures", async () 
 
 test("EmailService end-to-end: POP3 sync, SMTP send, drafts, flags, and encrypted storage", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-svc-"));
+  const pop3Raw = [
+    "From: Things Team <hello@culturedcode.com>",
+    "To: User <user@example.com>",
+    "Subject: Welcome to Email",
+    "Date: Tue, 15 Dec 2026 09:20:00 +0800",
+    "",
+    "Simple and clean inbox.",
+  ].join("\r\n");
   const pop3 = await startMockPop3Server([
     {
       uid: "pop-uid-42",
-      raw: [
-        "From: Things Team <hello@culturedcode.com>",
-        "To: User <user@example.com>",
-        "Subject: Welcome to Email",
-        "Date: Tue, 15 Dec 2026 09:20:00 +0800",
-        "",
-        "Simple and clean inbox.",
-      ].join("\r\n"),
+      raw: pop3Raw,
     },
   ]);
   const smtp = await startMockSmtpServer();
@@ -321,10 +322,21 @@ test("EmailService end-to-end: POP3 sync, SMTP send, drafts, flags, and encrypte
     const inbox = await service.listMessages({ folder: "inbox", accountId: account.id });
     assert.equal(inbox.messages.length, 1);
     assert.equal(inbox.messages[0].subject, "Welcome to Email");
+    assert.equal(inbox.messages[0].size, Buffer.byteLength(pop3Raw));
     assert.equal(inbox.counts.inboxUnread, 1);
 
     // Mark read & starred
     const msgId = inbox.messages[0].id;
+    const detail = await service.getMessage(account.id, msgId);
+    assert.equal(detail.size, Buffer.byteLength(pop3Raw));
+
+    await service.storage.mutateAccountIndex(account.id, (idx) => {
+      const target = idx.messages.find((m) => m.id === msgId);
+      if (target) delete target.size;
+    });
+    const legacyDetail = await service.getMessage(account.id, msgId);
+    assert.equal(typeof legacyDetail.size, "number");
+    assert.ok(legacyDetail.size! > 0);
     await service.updateMessage({ accountId: account.id, id: msgId, read: true, starred: true });
     const starred = await service.listMessages({ folder: "starred" });
     assert.equal(starred.messages.length, 1);
@@ -338,6 +350,7 @@ test("EmailService end-to-end: POP3 sync, SMTP send, drafts, flags, and encrypte
       text: "Testing SMTP send!",
     });
     assert.equal(draft.folder, "drafts");
+    assert.equal(draft.size, Buffer.byteLength("Testing SMTP send!", "utf8"));
 
     const sent = await service.sendEmail({
       accountId: account.id,
@@ -347,6 +360,7 @@ test("EmailService end-to-end: POP3 sync, SMTP send, drafts, flags, and encrypte
       draftId: draft.id,
     });
     assert.equal(sent.folder, "sent");
+    assert.equal(sent.size, Buffer.byteLength("Testing SMTP send!", "utf8"));
     assert.equal(smtp.received.length, 1);
     assert.ok(smtp.received[0].includes("Testing SMTP send!"));
 
@@ -1228,6 +1242,12 @@ test("EmailService draft attachments and cross-account draft move and send", asy
       ],
     });
     assert.equal(draftA.attachmentCount, 2);
+    assert.equal(
+      draftA.size,
+      Buffer.byteLength("Initial draft text", "utf8") +
+        Buffer.byteLength("keep-payload", "utf8") +
+        Buffer.byteLength("drop-payload", "utf8"),
+    );
 
     const detailA = await service.getMessage(accountA.id, draftA.id);
     const keepMetaA = detailA.attachments.find((a) => a.filename === "keep.txt");
@@ -1252,6 +1272,12 @@ test("EmailService draft attachments and cross-account draft move and send", asy
     });
     assert.equal(draftB.accountId, accountB.id);
     assert.equal(draftB.attachmentCount, 2);
+    assert.equal(
+      draftB.size,
+      Buffer.byteLength("Moved draft text", "utf8") +
+        Buffer.byteLength("keep-payload", "utf8") +
+        Buffer.byteLength("added-payload", "utf8"),
+    );
 
     // Verify Account A draft and its artifacts are completely removed
     const draftsA = await service.listMessages({ folder: "drafts", accountId: accountA.id });

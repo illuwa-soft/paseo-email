@@ -53,6 +53,35 @@ function parseSimpleAddress(raw: string): EmailAddress {
   return { address: trimmed };
 }
 
+function normalizeMessageSize(size: number | undefined): number | undefined {
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return undefined;
+  return Math.floor(size);
+}
+
+function estimateMessageSize(
+  text: string,
+  html: string | null,
+  attachments: readonly AttachmentMeta[],
+): number {
+  const attachmentBytes = attachments.reduce((sum, att) => {
+    return sum + (Number.isFinite(att.size) && att.size > 0 ? Math.floor(att.size) : 0);
+  }, 0);
+  return (
+    Buffer.byteLength(text, "utf8") +
+    (html ? Buffer.byteLength(html, "utf8") : 0) +
+    attachmentBytes
+  );
+}
+
+function ensureMessageDetailSize(detail: MessageDetail): MessageDetail {
+  return {
+    ...detail,
+    size:
+      normalizeMessageSize(detail.size) ??
+      estimateMessageSize(detail.text, detail.html, detail.attachments),
+  };
+}
+
 const MAX_DELETED_REMOTE_UIDS = 2000;
 
 function encodeScopedUid(mailbox: string, uid: string): string {
@@ -230,7 +259,7 @@ export class EmailService {
   async getMessage(accountId: string, id: string): Promise<MessageDetail> {
     const cached = await this.storage.getMessageDetailFromCache(accountId, id);
     if (cached) {
-      return cached;
+      return ensureMessageDetailSize(cached);
     }
 
     // If summary exists without cached body (e.g. large IMAP email), download on demand.
@@ -279,11 +308,13 @@ export class EmailService {
               target.snippet = parsed.snippet;
               target.hasAttachments = nonInline.length > 0;
               target.attachmentCount = nonInline.length;
+              target.size = raw.length;
             }
           });
 
-          return {
+          return ensureMessageDetailSize({
             ...summary,
+            size: raw.length,
             snippet: parsed.snippet,
             hasAttachments: nonInline.length > 0,
             attachmentCount: nonInline.length,
@@ -295,19 +326,19 @@ export class EmailService {
             externalImageOrigins: parsed.externalImageOrigins,
             inReplyTo: parsed.inReplyTo,
             references: parsed.references.length > 0 ? parsed.references : undefined,
-          };
+          });
         }
       }
     }
 
-    return {
+    return ensureMessageDetailSize({
       ...summary,
       text: summary.snippet,
       html: null,
       attachments: [],
       hasExternalImages: false,
       externalImageOrigins: [],
-    };
+    });
   }
 
   private async resolvePasswordForInput(input: AccountInput): Promise<string> {
@@ -619,6 +650,7 @@ export class EmailService {
             starred: false,
             hasAttachments: nonInline.length > 0,
             attachmentCount: nonInline.length,
+            size: raw.length,
           };
           downloaded.push({ summary, parsed });
         }
@@ -764,6 +796,9 @@ export class EmailService {
           if (upd) {
             msg.read = upd.read;
             msg.starred = upd.starred;
+            if (upd.size !== undefined) {
+              msg.size = upd.size;
+            }
           }
         }
       }
@@ -1108,6 +1143,11 @@ export class EmailService {
       starred: false,
       hasAttachments: savedAttachments.length > 0,
       attachmentCount: savedAttachments.length,
+      size: estimateMessageSize(
+        input.text,
+        input.html ?? null,
+        savedAttachments.map((a) => a.meta),
+      ),
     };
 
     await this.storage.saveMessageBody(
@@ -1219,6 +1259,7 @@ export class EmailService {
       starred: false,
       hasAttachments: allAttachments.length > 0,
       attachmentCount: allAttachments.length,
+      size: estimateMessageSize(input.text, null, allAttachments.map((a) => a.meta)),
     };
 
     await this.storage.saveMessageBody(

@@ -9,12 +9,10 @@ import {
   type MessageDetail,
 } from "../shared/contracts";
 import {
-  avatarColorForAddress,
   formatAddressFull,
   formatAddressShort,
   formatFileSize,
   formatFullDate,
-  getInitials,
 } from "../shared/format";
 import { buildEmailHtmlDocument, htmlContainsImages } from "../shared/html-doc";
 import { useEmailTranslation } from "./i18n";
@@ -304,6 +302,10 @@ export function MailDetail({
   const showActionLabels = !compact;
   const toText = message.to.map(formatAddressFull).join(", ");
   const ccText = message.cc ? message.cc.map(formatAddressFull).join(", ") : "";
+  const sizeText =
+    typeof message.size === "number" && Number.isFinite(message.size) && message.size >= 0
+      ? formatFileSize(message.size)
+      : "—";
   const toExpandable = message.to.length > 2 || toText.length > 60;
   const ccExpandable = Boolean(message.cc && (message.cc.length > 2 || ccText.length > 60));
 
@@ -321,7 +323,7 @@ export function MailDetail({
           },
         ]}
       >
-        {/* Top Row: Back (compact) / Avatar + Thunderbird Action Buttons */}
+        {/* Top Row: Back (compact) / Thunderbird Action Buttons */}
         <View style={styles.headerTopRow}>
           {compact && onBack ? (
             <Pressable
@@ -342,16 +344,7 @@ export function MailDetail({
                 {t("app.back")}
               </Text>
             </Pressable>
-          ) : (
-            <View
-              style={[
-                styles.avatarSquare,
-                { backgroundColor: avatarColorForAddress(message.from.address) },
-              ]}
-            >
-              <Text style={styles.avatarText}>{getInitials(message.from)}</Text>
-            </View>
-          )}
+          ) : null}
 
           {/* Thunderbird bordered button bar */}
           <View style={styles.actionBar}>
@@ -419,7 +412,7 @@ export function MailDetail({
               />
             )}
 
-            {/* Mail format switcher: HTML (default) / Txt */}
+            {/* Mail format switcher: HTML (default) / TXT */}
             <View
               style={[
                 styles.formatSegment,
@@ -554,7 +547,7 @@ export function MailDetail({
           </Text>
         </View>
 
-        {/* Structured Header Metadata Grid (From / To / Cc / Date) */}
+        {/* Structured Header Metadata Grid (From / To / Cc / Date / Size) */}
         <View style={[styles.metaGrid, { borderTopColor: theme.colors.border }]}>
           <View style={styles.metaRow}>
             <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
@@ -597,15 +590,6 @@ export function MailDetail({
                     </Text>
                   )}
               </View>
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: fontSizeSm - 1,
-                  marginLeft: "auto",
-                }}
-              >
-                {formatFullDate(message.date, locale)}
-              </Text>
             </View>
           </View>
 
@@ -680,6 +664,44 @@ export function MailDetail({
               )}
             </Pressable>
           )}
+
+          <View style={styles.metaRow}>
+            <Text
+              style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
+            >
+              {t("mail.date")}
+            </Text>
+            <Text
+              selectable
+              style={{
+                color: theme.colors.foreground,
+                fontSize: fontSizeSm,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {formatFullDate(message.date, locale)}
+            </Text>
+          </View>
+
+          <View style={styles.metaRow}>
+            <Text
+              style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
+            >
+              {t("mail.size")}
+            </Text>
+            <Text
+              selectable
+              style={{
+                color: theme.colors.foreground,
+                fontSize: fontSizeSm,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {sizeText}
+            </Text>
+          </View>
         </View>
       </View>
 
@@ -698,7 +720,7 @@ export function MailDetail({
           <Icon name="ShieldAlert" size={15} color={theme.colors.statusWarning} />
           <Text
             style={{
-              flex: 1,
+              flexShrink: 1,
               color: theme.colors.foreground,
               fontSize: fontSizeSm,
             }}
@@ -707,14 +729,21 @@ export function MailDetail({
           </Text>
           <Pressable
             accessibilityRole="button"
+            accessibilityLabel={t("mail.loadImages")}
+            hitSlop={6}
             onPress={() => setAllowImages(true)}
-            style={[
-              styles.headerActionBtn,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            style={({ pressed }) => [
+              styles.remoteImagesLink,
+              { opacity: pressed ? 0.55 : 1 },
             ]}
           >
-            <Icon name="Image" size={13} color={theme.colors.accent} />
-            <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm - 1, fontWeight: "600" }}>
+            <Text
+              style={{
+                color: theme.colors.accent,
+                fontSize: fontSizeSm,
+                textDecorationLine: "underline",
+              }}
+            >
               {t("mail.loadImages")}
             </Text>
           </Pressable>
@@ -850,20 +879,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    justifyContent: "space-between",
+    justifyContent: "flex-start",
     gap: 8,
-  },
-  avatarSquare: {
-    width: 28,
-    height: 28,
-    borderRadius: 5,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  avatarText: {
-    color: "#ffffff",
-    fontSize: 11,
-    fontWeight: "700",
   },
   subjectRow: {
     width: "100%",
@@ -960,6 +977,9 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderLeftWidth: 3,
+  },
+  remoteImagesLink: {
+    paddingVertical: 1,
   },
   scroll: {
     flex: 1,

@@ -20,6 +20,7 @@ export interface ImapFlagUpdate {
   remoteUid: string;
   read: boolean;
   starred: boolean;
+  size?: number;
 }
 
 export interface ImapSyncedWindow {
@@ -238,6 +239,10 @@ export async function syncImapAccount(
           const flags = msg.flags ?? new Set<string>();
           const read = flags.has("\\Seen");
           const starred = flags.has("\\Flagged");
+          const size =
+            typeof msg.size === "number" && Number.isFinite(msg.size) && msg.size >= 0
+              ? Math.floor(msg.size)
+              : undefined;
 
           if (knownSet.has(uidStr)) {
             flagUpdates.push({
@@ -245,6 +250,7 @@ export async function syncImapAccount(
               remoteUid: uidStr,
               read,
               starred,
+              size,
             });
             continue;
           }
@@ -286,6 +292,7 @@ export async function syncImapAccount(
                 starred,
                 hasAttachments: true,
                 attachmentCount: 0,
+                size,
               },
             });
           }
@@ -333,6 +340,7 @@ export async function syncImapAccount(
                 starred: flags.has("\\Flagged"),
                 hasAttachments: nonInlineAttachments.length > 0,
                 attachmentCount: nonInlineAttachments.length,
+                size: msg.source.length,
               },
               parsed,
             });

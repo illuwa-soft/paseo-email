@@ -105,6 +105,7 @@ export const MessageSummarySchema = z.object({
   starred: z.boolean(),
   hasAttachments: z.boolean(),
   attachmentCount: z.number().int().nonnegative(),
+  size: z.number().int().nonnegative().optional(),
 });
 export type MessageSummary = z.infer<typeof MessageSummarySchema>;
 
