@@ -5,6 +5,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type {
   PluginNotifications,
   PluginNotificationSendInput,
@@ -2001,4 +2002,22 @@ test("EmailService falls back to default pollIntervalUnitMs for non-finite or no
     }
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("MailDetail HtmlFrame capability gate treats forwardRef host components as renderable", async () => {
+  // The Paseo host's HtmlFrame is a React forwardRef component, which is a plain
+  // object at runtime — typeof is "object", never "function". A capability gate
+  // written as `typeof HtmlFrame === "function"` can never pass, which silently
+  // disabled HTML rendering for every message and greyed out the HTML/TXT toggle.
+  const { forwardRef } = await import("react");
+  const Forward = forwardRef(() => null);
+  assert.equal(typeof Forward, "object");
+  assert.notEqual(typeof Forward, "function");
+
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const source = await readFile(mailDetailPath, "utf8");
+  assert.ok(
+    !/typeof\s+HtmlFrame\s*={2,3}\s*["']function["']/.test(source),
+    'MailDetail must not gate HtmlFrame behind typeof === "function": forwardRef host components are objects, so the gate can never open',
+  );
 });

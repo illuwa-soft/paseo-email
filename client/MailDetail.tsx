@@ -299,7 +299,7 @@ export function MailDetail({
 
   const isTrash = message.folder === "trash";
   const isDraft = message.folder === "drafts";
-  const hasHtml = Boolean(htmlDocument) && typeof HtmlFrame === "function";
+  const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
   const effectivePlain = !hasHtml || preferPlain;
   const showActionLabels = !compact;
   const toText = message.to.map(formatAddressFull).join(", ");
