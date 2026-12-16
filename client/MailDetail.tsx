@@ -16,7 +16,7 @@ import {
   formatFullDate,
   getInitials,
 } from "../shared/format";
-import { buildEmailHtmlDocument } from "../shared/html-doc";
+import { buildEmailHtmlDocument, htmlContainsImages } from "../shared/html-doc";
 import { useEmailTranslation } from "./i18n";
 import { openExternal, triggerWebDownload } from "./web";
 
@@ -188,8 +188,13 @@ export function MailDetail({
 
   const htmlDocument = useMemo(() => {
     if (!message?.html) return null;
-    return buildEmailHtmlDocument(message.html, theme.colors);
-  }, [message?.html, theme.colors]);
+    return buildEmailHtmlDocument(message.html, theme.colors, { showImages: allowImages });
+  }, [message?.html, theme.colors, allowImages]);
+
+  const hasAnyImages = useMemo(() => {
+    if (!message?.html) return false;
+    return message.hasExternalImages || htmlContainsImages(message.html);
+  }, [message?.html, message?.hasExternalImages]);
 
   const totalAttachmentSize = useMemo(() => {
     if (!message || message.attachments.length === 0) return 0;
@@ -295,6 +300,7 @@ export function MailDetail({
   const isTrash = message.folder === "trash";
   const isDraft = message.folder === "drafts";
   const hasHtml = Boolean(htmlDocument) && typeof HtmlFrame === "function";
+  const effectivePlain = !hasHtml || preferPlain;
   const showActionLabels = !compact;
   const toText = message.to.map(formatAddressFull).join(", ");
   const ccText = message.cc ? message.cc.map(formatAddressFull).join(", ") : "";
@@ -397,8 +403,8 @@ export function MailDetail({
             <HeaderActionButton
               icon="Star"
               label={message.starred ? t("mail.unstar") : t("mail.star")}
-              showLabel={false}
-              color={message.starred ? "#D97706" : theme.colors.foregroundMuted}
+              showLabel={showActionLabels}
+              color={message.starred ? "#D97706" : undefined}
               theme={theme}
               onPress={() => onToggleStar(message)}
             />
@@ -407,22 +413,70 @@ export function MailDetail({
               <HeaderActionButton
                 icon={message.read ? "Mail" : "MailOpen"}
                 label={message.read ? t("mail.markUnread") : t("mail.markRead")}
-                showLabel={false}
+                showLabel={showActionLabels}
                 theme={theme}
                 onPress={() => onToggleRead(message)}
               />
             )}
 
-            {hasHtml && (
-              <HeaderActionButton
-                icon="FileText"
-                label={preferPlain ? t("mail.richView") : t("mail.plainText")}
-                showLabel={showActionLabels}
-                active={preferPlain}
-                theme={theme}
-                onPress={() => setPreferPlain((v) => !v)}
+            {/* Mail format switcher: HTML (default) / Txt */}
+            <View
+              style={[
+                styles.formatSegment,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("mail.formatHtml")}
+                disabled={!hasHtml}
+                onPress={() => setPreferPlain(false)}
+                style={[
+                  styles.formatSegmentBtn,
+                  !effectivePlain && { backgroundColor: theme.colors.surface2 },
+                  !hasHtml && { opacity: 0.45 },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizeSm - 1,
+                    fontWeight: !effectivePlain ? "600" : "500",
+                    color: !effectivePlain
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t("mail.formatHtml")}
+                </Text>
+              </Pressable>
+              <View
+                style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
               />
-            )}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("mail.formatTxt")}
+                onPress={() => setPreferPlain(true)}
+                style={[
+                  styles.formatSegmentBtn,
+                  effectivePlain && { backgroundColor: theme.colors.surface2 },
+                ]}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizeSm - 1,
+                    fontWeight: effectivePlain ? "600" : "500",
+                    color: effectivePlain
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t("mail.formatTxt")}
+                </Text>
+              </Pressable>
+            </View>
 
             {isTrash ? (
               <>
@@ -629,8 +683,8 @@ export function MailDetail({
         </View>
       </View>
 
-      {/* Thunderbird Remote Content Privacy Info Bar */}
-      {hasHtml && !preferPlain && message.hasExternalImages && !allowImages && (
+      {/* HTML Hidden Images Notice Bar */}
+      {!effectivePlain && hasAnyImages && !allowImages && (
         <View
           style={[
             styles.remoteBar,
@@ -672,7 +726,7 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {hasHtml && !preferPlain && htmlDocument ? (
+        {!effectivePlain && htmlDocument ? (
           <HtmlFrame
             key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}`}
             html={htmlDocument}
@@ -829,6 +883,24 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     borderRadius: 4,
     borderWidth: 1,
+  },
+  formatSegment: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: 26,
+    borderRadius: 4,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  formatSegmentBtn: {
+    height: "100%",
+    paddingHorizontal: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  formatSegmentDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: "100%",
   },
   primaryAction: {
     flexDirection: "row",

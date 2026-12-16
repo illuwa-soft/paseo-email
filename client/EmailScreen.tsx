@@ -150,8 +150,8 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const persistedLayoutMode = settings.status === "ready" ? settings.values.layoutMode : null;
   const persistedListStyle = settings.status === "ready" ? settings.values.messageListStyle : null;
 
-  const layoutMode: LayoutMode = layoutModeOverride ?? persistedLayoutMode ?? "classic";
-  const listStyle: MessageListStyle = listStyleOverride ?? persistedListStyle ?? "table";
+  const layoutMode: LayoutMode = layoutModeOverride ?? persistedLayoutMode ?? "vertical";
+  const listStyle: MessageListStyle = listStyleOverride ?? persistedListStyle ?? "cards";
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1158,17 +1158,19 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           <Icon name="UserPlus" size={14} color={theme.colors.foregroundMuted} />
         </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.settings")}
-          onPress={() => openScreen({ screenId: "settings" })}
-          style={[
-            styles.tbIconBtn,
-            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
-        </Pressable>
+        {layout.compact && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.settings")}
+            onPress={() => openScreen({ screenId: "settings" })}
+            style={[
+              styles.tbIconBtn,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        )}
       </View>
     </View>
   );
@@ -1422,6 +1424,32 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           );
         })}
       </ScrollView>
+
+      {/* Folder Pane Footer: Settings */}
+      <View style={[styles.folderPaneFooter, { borderTopColor: theme.colors.border }]}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("app.settings")}
+          onPress={() => openScreen({ screenId: "settings" })}
+          style={({ pressed }) => [
+            styles.folderFooterBtn,
+            pressed && { backgroundColor: theme.colors.surface2 },
+          ]}
+        >
+          <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              fontSize: fontSizeSm + 1,
+              fontWeight: "500",
+              color: theme.colors.foreground,
+            }}
+          >
+            {t("app.settings")}
+          </Text>
+        </Pressable>
+      </View>
     </View>
   );
 
@@ -2599,6 +2627,19 @@ const styles = StyleSheet.create({
   },
   railScroll: {
     flex: 1,
+  },
+  folderPaneFooter: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 4,
+    paddingHorizontal: 6,
+  },
+  folderFooterBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    borderRadius: 5,
   },
   treeSection: {
     marginBottom: 6,

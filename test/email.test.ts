@@ -17,7 +17,7 @@ import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
 import { EmailSettings } from "../shared/contracts";
 import { makeSnippet, parseRecipientInput } from "../shared/format";
-import { buildEmailHtmlDocument } from "../shared/html-doc";
+import { buildEmailHtmlDocument, htmlContainsImages } from "../shared/html-doc";
 import {
   classifyMailError,
   detectConfigForEmail,
@@ -782,6 +782,87 @@ test("buildEmailHtmlDocument unwraps full documents, sanitizes theme colors, and
   assert.ok(plainDoc.includes("a { color: #2563eb; }"));
 });
 
+test("htmlContainsImages detects img tags, background attrs, and CSS image functions, and showImages:false hides images while preserving gradients and alt text", () => {
+  const colors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#eeeeee",
+    accent: "#2563eb",
+  };
+
+  // Image-free HTML (including prose mentioning url() or background= and pure CSS gradients)
+  assert.equal(
+    htmlContainsImages("<p>No images here: check url(foo) and background=red in text.</p>"),
+    false,
+  );
+  const gradientOnlyHtml =
+    '<a href="https://example.org" style="background-image: linear-gradient(90deg, #2563eb, #1d4ed8); color: #fff;">Verify</a>';
+  assert.equal(htmlContainsImages(gradientOnlyHtml), false);
+
+  const hiddenGradientDoc = buildEmailHtmlDocument(gradientOnlyHtml, colors, { showImages: false });
+  assert.ok(hiddenGradientDoc.includes("linear-gradient(90deg, #2563eb, #1d4ed8)"));
+  assert.ok(!hiddenGradientDoc.includes("background-image: none !important"));
+
+  // Inline data image, external image, background attr, inline CSS url, image-set, and head style url
+  const htmlWithImages = [
+    "<!doctype html><html><head>",
+    "<style>.banner { background-image: url('https://cdn.example.org/banner.png'); color: #222; } .hero { background-image: image-set('https://cdn.example.org/hero.png' 1x); }</style>",
+    "</head><body>",
+    "<p>Hello</p>",
+    '<a href="https://example.org"><img src="data:image/png;base64,AAAA" alt="Confirm <Now>"></a>',
+    '<img src="https://cdn.example.org/photo.jpg" width="200">',
+    '<table background="https://cdn.example.org/bg.gif"><tr><td style="background: url(\'https://cdn.example.org/cell.png\'); color: green;">Cell</td></tr></table>',
+    "</body></html>",
+  ].join("");
+
+  assert.equal(htmlContainsImages(htmlWithImages), true);
+  assert.equal(htmlContainsImages('<img src="data:image/png;base64,AAAA">'), true);
+  assert.equal(htmlContainsImages('<td background="https://cdn.example.org/bg.png">Hi</td>'), true);
+  assert.equal(
+    htmlContainsImages('<div style="background-image: url(https://cdn.example.org/a.png)">Hi</div>'),
+    true,
+  );
+  assert.equal(
+    htmlContainsImages(
+      '<div style="background-image: -webkit-image-set(url(\'https://cdn.example.org/a.png\') 1x)">Hi</div>',
+    ),
+    true,
+  );
+  assert.equal(
+    htmlContainsImages(
+      '<html><head><style>.bg { background: url("https://cdn.example.org/a.png"); }</style></head><body>Hi</body></html>',
+    ),
+    true,
+  );
+
+  const hiddenDoc = buildEmailHtmlDocument(htmlWithImages, colors, { showImages: false });
+  assert.ok(hiddenDoc.includes("<p>Hello</p>"));
+  assert.ok(hiddenDoc.includes("Cell"));
+  assert.ok(hiddenDoc.includes("color: #222;"));
+  assert.ok(hiddenDoc.includes("color: green;"));
+  assert.ok(hiddenDoc.includes("img { display: none !important; }"));
+  assert.ok(!hiddenDoc.includes("background-image: none !important"));
+  assert.ok(hiddenDoc.includes('<span class="paseo-img-alt">Confirm &lt;Now&gt;</span>'));
+  assert.ok(!hiddenDoc.includes("data:image/png;base64,AAAA"));
+  assert.ok(!hiddenDoc.includes("https://cdn.example.org/photo.jpg"));
+  assert.ok(!hiddenDoc.includes("https://cdn.example.org/banner.png"));
+  assert.ok(!hiddenDoc.includes("https://cdn.example.org/hero.png"));
+  assert.ok(!hiddenDoc.includes("https://cdn.example.org/bg.gif"));
+  assert.ok(!hiddenDoc.includes("https://cdn.example.org/cell.png"));
+  assert.ok(!/<img\b/i.test(hiddenDoc));
+
+  const shownDoc = buildEmailHtmlDocument(htmlWithImages, colors, { showImages: true });
+  assert.ok(shownDoc.includes("data:image/png;base64,AAAA"));
+  assert.ok(shownDoc.includes("https://cdn.example.org/photo.jpg"));
+  assert.ok(shownDoc.includes("https://cdn.example.org/banner.png"));
+  assert.ok(shownDoc.includes("https://cdn.example.org/hero.png"));
+  assert.ok(shownDoc.includes("https://cdn.example.org/bg.gif"));
+  assert.ok(shownDoc.includes("https://cdn.example.org/cell.png"));
+  assert.ok(!shownDoc.includes("img { display: none !important; }"));
+  assert.ok(!shownDoc.includes("paseo-img-alt"));
+});
+
 // ============================================================================
 // 4. POP3 protocol hardening
 // ============================================================================
@@ -1400,22 +1481,22 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     syncIntervalMinutes: 5,
     notifyNewMail: true,
     autoLoadImages: false,
-    layoutMode: "classic",
-    messageListStyle: "table",
+    layoutMode: "vertical",
+    messageListStyle: "cards",
   });
 
   const valid = EmailSettings.schema.parse({
     syncIntervalMinutes: 0,
     notifyNewMail: false,
     autoLoadImages: true,
-    layoutMode: "vertical",
-    messageListStyle: "cards",
+    layoutMode: "classic",
+    messageListStyle: "table",
   });
   assert.equal(valid.syncIntervalMinutes, 0);
   assert.equal(valid.notifyNewMail, false);
   assert.equal(valid.autoLoadImages, true);
-  assert.equal(valid.layoutMode, "vertical");
-  assert.equal(valid.messageListStyle, "cards");
+  assert.equal(valid.layoutMode, "classic");
+  assert.equal(valid.messageListStyle, "table");
 
   assert.equal(EmailSettings.schema.parse({ syncIntervalMinutes: 120 }).syncIntervalMinutes, 120);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: -1 }).success, false);

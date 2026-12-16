@@ -135,8 +135,8 @@ export const EmailSettings = defineSettings({
     syncIntervalMinutes: z.number().int().min(0).max(120).default(5),
     notifyNewMail: z.boolean().default(true),
     autoLoadImages: z.boolean().default(false),
-    layoutMode: LayoutModeSchema.default("classic"),
-    messageListStyle: MessageListStyleSchema.default("table"),
+    layoutMode: LayoutModeSchema.default("vertical"),
+    messageListStyle: MessageListStyleSchema.default("cards"),
   }),
 });
 
