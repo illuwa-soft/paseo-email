@@ -38,6 +38,13 @@ import { AccountModal } from "./AccountModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
 import { useEmailTranslation } from "./i18n";
 import { MailDetail } from "./MailDetail";
+import {
+  MessageCardRow,
+  MessageTableRow,
+  SelectionCheckbox,
+  type CheckboxState,
+} from "./MessageListRow";
+import { SelectedMessagesPane } from "./SelectedMessagesPane";
 
 const STATE_KEY = ["email", "state"];
 const MESSAGES_KEY = ["email", "messages"];
@@ -47,6 +54,16 @@ const MAX_PAGE_LIMIT = 2000;
 type SortField = "date" | "subject" | "correspondent" | "starred" | "unread";
 type SortDir = "asc" | "desc";
 type DisplayPrefPatch = Partial<{ layoutMode: LayoutMode; messageListStyle: MessageListStyle }>;
+type BatchActionInput =
+  | { kind: "star"; messages: MessageSummary[]; starred: boolean }
+  | { kind: "read"; messages: MessageSummary[]; read: boolean }
+  | { kind: "moveTrash"; messages: MessageSummary[] }
+  | { kind: "restore"; messages: MessageSummary[] }
+  | { kind: "deleteForever"; messages: MessageSummary[] };
+
+function messageKey(ref: { accountId: string; id: string }): string {
+  return `${ref.accountId}:${ref.id}`;
+}
 
 function parseDateMs(iso: string): number {
   const ms = Date.parse(iso);
@@ -118,6 +135,11 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     accountId: string;
     id: string;
   } | null>(null);
+  const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
+  const [compactSelectionView, setCompactSelectionView] = useState(false);
+  const [pendingRowKeys, setPendingRowKeys] = useState<Set<string>>(() => new Set());
+  const pendingRowKeysRef = useRef<Set<string>>(new Set());
+  const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
 
   // Thunderbird layout & view controls
   const [layoutModeOverride, setLayoutModeOverride] = useState<LayoutMode | null>(null);
@@ -299,7 +321,28 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
   useEffect(() => {
     setConfirmEmptyTrash(false);
-  }, [folder, selectedAccountId]);
+    setCheckedKeys((prev) => (prev.size > 0 ? new Set() : prev));
+    setCompactSelectionView(false);
+    setSwipedRowKey(null);
+  }, [folder, selectedAccountId, debouncedSearch]);
+
+  useEffect(() => {
+    setSwipedRowKey(null);
+  }, [
+    folder,
+    selectedAccountId,
+    searchQuery,
+    debouncedSearch,
+    quickFilterOpen,
+    quickFilterText,
+    filterUnread,
+    filterStarred,
+    filterAttachment,
+    sortField,
+    sortDir,
+    layout.compact,
+    listStyle,
+  ]);
 
   const stateQuery = useQuery({
     queryKey: STATE_KEY,
@@ -415,6 +458,9 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
       if (!accountExists) return;
       setFolder("inbox");
       setSelectedAccountId((prev) => (prev && prev !== params.accountId ? null : prev));
+      setCheckedKeys(new Set());
+      setCompactSelectionView(false);
+      setSwipedRowKey(null);
       setSelectedMessageRef({ accountId: params.accountId, id: params.messageId });
       mutateUpdateMessage({ accountId: params.accountId, id: params.messageId, read: true });
     }
@@ -433,9 +479,17 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const deleteMutation = useMutation({
     mutationFn: deleteMessage,
     onSuccess: (_res, vars) => {
-      if (selectedMessageRef?.id === vars.id && selectedMessageRef?.accountId === vars.accountId) {
-        setSelectedMessageRef(null);
-      }
+      setSelectedMessageRef((curr) =>
+        curr && curr.id === vars.id && curr.accountId === vars.accountId ? null : curr,
+      );
+      const key = messageKey(vars);
+      setSwipedRowKey((curr) => (curr === key ? null : curr));
+      setCheckedKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
       invalidateAll();
     },
     onError: (err) => {
@@ -443,11 +497,146 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     },
   });
 
+  const batchMutation = useMutation({
+    mutationFn: async (input: BatchActionInput) => {
+      const sourceFolder = folder;
+      const removedKeys: string[] = [];
+      let succeededCount = 0;
+      let failedCount = 0;
+      let firstError: string | null = null;
+
+      for (const msg of input.messages) {
+        try {
+          if (input.kind === "star") {
+            if (msg.starred === input.starred) continue;
+            await updateMessage({
+              accountId: msg.accountId,
+              id: msg.id,
+              starred: input.starred,
+            });
+            succeededCount += 1;
+            if (sourceFolder === "starred" && !input.starred) {
+              removedKeys.push(messageKey(msg));
+            }
+          } else if (input.kind === "read") {
+            if (msg.folder === "drafts" || msg.read === input.read) continue;
+            await updateMessage({
+              accountId: msg.accountId,
+              id: msg.id,
+              read: input.read,
+            });
+            succeededCount += 1;
+          } else if (input.kind === "moveTrash") {
+            if (msg.folder === "drafts") {
+              await deleteMessage({ accountId: msg.accountId, id: msg.id });
+            } else {
+              await updateMessage({
+                accountId: msg.accountId,
+                id: msg.id,
+                folder: "trash",
+              });
+            }
+            succeededCount += 1;
+            removedKeys.push(messageKey(msg));
+          } else if (input.kind === "restore") {
+            await updateMessage({
+              accountId: msg.accountId,
+              id: msg.id,
+              folder: "inbox",
+            });
+            succeededCount += 1;
+            removedKeys.push(messageKey(msg));
+          } else if (input.kind === "deleteForever") {
+            await deleteMessage({ accountId: msg.accountId, id: msg.id });
+            succeededCount += 1;
+            removedKeys.push(messageKey(msg));
+          }
+        } catch (err) {
+          failedCount += 1;
+          if (!firstError) {
+            firstError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      return { removedKeys, succeededCount, failedCount, firstError };
+    },
+    onSuccess: ({ removedKeys, succeededCount, failedCount, firstError }) => {
+      setSwipedRowKey(null);
+      if (removedKeys.length > 0) {
+        const removedSet = new Set(removedKeys);
+        setCheckedKeys((prev) => {
+          let changed = false;
+          const next = new Set<string>();
+          for (const key of prev) {
+            if (removedSet.has(key)) {
+              changed = true;
+            } else {
+              next.add(key);
+            }
+          }
+          return changed ? next : prev;
+        });
+        setSelectedMessageRef((curr) =>
+          curr && removedSet.has(messageKey(curr)) ? null : curr,
+        );
+      }
+      invalidateAll();
+      if (failedCount > 0) {
+        const errText = firstError ?? "";
+        if (succeededCount > 0) {
+          toast.error(
+            t("mail.batchPartialFailure", {
+              succeeded: succeededCount,
+              failed: failedCount,
+              error: errText,
+            }),
+          );
+        } else {
+          toast.error(errText || t("mail.batchActionFailed"));
+        }
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const batchPendingRef = useRef(false);
+  batchPendingRef.current = batchMutation.isPending;
+  const deletePendingRef = useRef(false);
+  deletePendingRef.current = deleteMutation.isPending;
+
+  const beginRowAction = useCallback((key: string): boolean => {
+    if (pendingRowKeysRef.current.has(key)) return false;
+    pendingRowKeysRef.current.add(key);
+    setPendingRowKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    return true;
+  }, []);
+
+  const endRowAction = useCallback((key: string) => {
+    if (!pendingRowKeysRef.current.has(key)) return;
+    pendingRowKeysRef.current.delete(key);
+    setPendingRowKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
   const emptyTrashMutation = useMutation({
     mutationFn: () => emptyTrash({ accountId: selectedAccountId }),
     onSuccess: () => {
       setConfirmEmptyTrash(false);
       setSelectedMessageRef(null);
+      setCheckedKeys(new Set());
+      setCompactSelectionView(false);
+      setSwipedRowKey(null);
       invalidateAll();
     },
     onError: (err) => {
@@ -587,6 +776,193 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     setFilterAttachment(false);
   }, []);
 
+  const checkedMessages = useMemo(() => {
+    if (checkedKeys.size === 0) return [];
+    return visibleMessages.filter((msg) => checkedKeys.has(messageKey(msg)));
+  }, [visibleMessages, checkedKeys]);
+
+  const visibleCheckedCount = checkedMessages.length;
+
+  useEffect(() => {
+    if (messagesQuery.isPlaceholderData || !messagesQuery.data) return;
+    const visibleKeySet = new Set(visibleMessages.map((msg) => messageKey(msg)));
+    setSwipedRowKey((curr) => (curr && !visibleKeySet.has(curr) ? null : curr));
+    setCheckedKeys((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const key of prev) {
+        if (visibleKeySet.has(key)) {
+          next.add(key);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [
+    visibleMessages,
+    messagesQuery.data,
+    messagesQuery.isPlaceholderData,
+    quickFilterText,
+    filterUnread,
+    filterStarred,
+    filterAttachment,
+  ]);
+
+  const selectAllState: CheckboxState =
+    visibleMessages.length > 0 && visibleCheckedCount === visibleMessages.length
+      ? "checked"
+      : visibleCheckedCount > 0
+        ? "indeterminate"
+        : "unchecked";
+
+  useEffect(() => {
+    if (checkedMessages.length === 0) {
+      setCompactSelectionView(false);
+    }
+  }, [checkedMessages.length]);
+
+  const closeSwipedRow = useCallback(() => {
+    setSwipedRowKey(null);
+  }, []);
+
+  const handleSwipeOpenChange = useCallback((key: string, open: boolean) => {
+    setSwipedRowKey((curr) => {
+      if (open) return key;
+      return curr === key ? null : curr;
+    });
+  }, []);
+
+  const toggleCheckMessage = useCallback((msg: MessageSummary) => {
+    if (batchPendingRef.current) return;
+    setSwipedRowKey(null);
+    const key = messageKey(msg);
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAllVisible = useCallback(() => {
+    if (batchPendingRef.current || visibleMessages.length === 0) return;
+    setSwipedRowKey(null);
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      const allVisibleChecked = visibleMessages.every((msg) => next.has(messageKey(msg)));
+      if (allVisibleChecked) {
+        for (const msg of visibleMessages) {
+          next.delete(messageKey(msg));
+        }
+      } else {
+        for (const msg of visibleMessages) {
+          next.add(messageKey(msg));
+        }
+      }
+      return next;
+    });
+  }, [visibleMessages]);
+
+  const selectAllVisible = useCallback(() => {
+    if (batchPendingRef.current || visibleMessages.length === 0) return;
+    setSwipedRowKey(null);
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      for (const msg of visibleMessages) {
+        next.add(messageKey(msg));
+      }
+      return next;
+    });
+  }, [visibleMessages]);
+
+  const clearCheckedMessages = useCallback(() => {
+    setSwipedRowKey(null);
+    setCheckedKeys(new Set());
+    setCompactSelectionView(false);
+  }, []);
+
+  const { mutate: mutateDeleteMessage } = deleteMutation;
+
+  const handleRowToggleStar = useCallback(
+    (msg: MessageSummary) => {
+      if (batchPendingRef.current) return;
+      const key = messageKey(msg);
+      if (!beginRowAction(key)) return;
+      setSwipedRowKey((curr) => (curr === key ? null : curr));
+      const nextStarred = !msg.starred;
+      mutateUpdateMessage(
+        {
+          accountId: msg.accountId,
+          id: msg.id,
+          starred: nextStarred,
+        },
+        {
+          onSuccess: () => {
+            if (folder === "starred" && !nextStarred) {
+              setCheckedKeys((prev) => {
+                if (!prev.has(key)) return prev;
+                const next = new Set(prev);
+                next.delete(key);
+                return next;
+              });
+            }
+          },
+          onSettled: () => {
+            endRowAction(key);
+          },
+        },
+      );
+    },
+    [beginRowAction, endRowAction, folder, mutateUpdateMessage],
+  );
+
+  const handleRowDelete = useCallback(
+    (msg: MessageSummary) => {
+      if (batchPendingRef.current) return;
+      const key = messageKey(msg);
+      const isPermanent = msg.folder === "trash" || msg.folder === "drafts";
+      if (isPermanent && deletePendingRef.current) return;
+      if (!beginRowAction(key)) return;
+      setSwipedRowKey((curr) => (curr === key ? null : curr));
+      if (isPermanent) {
+        mutateDeleteMessage(
+          { accountId: msg.accountId, id: msg.id },
+          {
+            onSettled: () => {
+              endRowAction(key);
+            },
+          },
+        );
+        return;
+      }
+      mutateUpdateMessage(
+        { accountId: msg.accountId, id: msg.id, folder: "trash" },
+        {
+          onSuccess: () => {
+            setCheckedKeys((prev) => {
+              if (!prev.has(key)) return prev;
+              const next = new Set(prev);
+              next.delete(key);
+              return next;
+            });
+            setSelectedMessageRef((curr) =>
+              curr && curr.accountId === msg.accountId && curr.id === msg.id ? null : curr,
+            );
+          },
+          onSettled: () => {
+            endRowAction(key);
+          },
+        },
+      );
+    },
+    [beginRowAction, endRowAction, mutateDeleteMessage, mutateUpdateMessage],
+  );
+
   const openDraftInComposer = useCallback(
     async (summary: MessageSummary) => {
       try {
@@ -617,16 +993,19 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
   const handleSelectMessage = useCallback(
     (msg: MessageSummary) => {
+      setSwipedRowKey(null);
+      setCheckedKeys((prev) => (prev.size > 0 ? new Set() : prev));
+      setCompactSelectionView(false);
       if (msg.folder === "drafts") {
         void openDraftInComposer(msg);
         return;
       }
       setSelectedMessageRef({ accountId: msg.accountId, id: msg.id });
       if (!msg.read) {
-        updateMutation.mutate({ accountId: msg.accountId, id: msg.id, read: true });
+        mutateUpdateMessage({ accountId: msg.accountId, id: msg.id, read: true });
       }
     },
-    [openDraftInComposer, updateMutation],
+    [openDraftInComposer, mutateUpdateMessage],
   );
 
   const handleReply = useCallback(
@@ -756,6 +1135,27 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const activeFolderDef = FOLDERS.find((f) => f.id === folder) ?? FOLDERS[0];
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const fontSizeBase = theme.fontSize?.base ?? 14;
+
+  const listExtraData = useMemo(
+    () => ({
+      checkedKeys,
+      selectedMessageRef,
+      batchPending: batchMutation.isPending,
+      deletePending: deleteMutation.isPending,
+      pendingRowKeys,
+      swipedRowKey,
+      compact: layout.compact,
+    }),
+    [
+      checkedKeys,
+      selectedMessageRef,
+      batchMutation.isPending,
+      deleteMutation.isPending,
+      pendingRowKeys,
+      swipedRowKey,
+      layout.compact,
+    ],
+  );
 
   // Initial loading state
   if (stateQuery.isLoading && !stateQuery.data) {
@@ -1453,254 +1853,69 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     </View>
   );
 
+  const showAccountDot = accounts.length > 1 && !selectedAccountId;
+
   const renderTableRow = ({ item, index }: { item: MessageSummary; index: number }) => {
+    const key = messageKey(item);
     const selected =
       selectedMessageRef?.id === item.id && selectedMessageRef?.accountId === item.accountId;
+    const checked = checkedKeys.has(key);
+    const rowPending = pendingRowKeys.has(key);
     const correspondent = showCorrespondentCol ? getCorrespondentText(item) : "";
-    const isUnread = !item.read;
-    const isZebra = index % 2 === 1;
 
     return (
-      <Pressable
-        accessibilityRole="button"
-        onPress={() => handleSelectMessage(item)}
-        style={[
-          styles.tableRow,
-          {
-            backgroundColor: selected
-              ? theme.colors.surface2
-              : isZebra
-                ? theme.colors.surface1
-                : theme.colors.surface0,
-            borderBottomColor: theme.colors.border,
-            borderLeftColor: selected ? theme.colors.accent : "transparent",
-          },
-        ]}
-      >
-        {/* Star cell */}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={item.starred ? t("mail.unstar") : t("mail.star")}
-          hitSlop={6}
-          onPress={(e) => {
-            e.stopPropagation?.();
-            updateMutation.mutate({
-              accountId: item.accountId,
-              id: item.id,
-              starred: !item.starred,
-            });
-          }}
-          style={styles.colStar}
-        >
-          <Icon
-            name="Star"
-            size={13}
-            color={item.starred ? "#D97706" : theme.colors.border}
-          />
-        </Pressable>
-
-        {/* Read / Unread dot toggle (classic Thunderbird click-to-toggle) */}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={item.read ? t("mail.markUnread") : t("mail.markRead")}
-          hitSlop={6}
-          onPress={(e) => {
-            e.stopPropagation?.();
-            updateMutation.mutate({
-              accountId: item.accountId,
-              id: item.id,
-              read: !item.read,
-            });
-          }}
-          style={styles.colRead}
-        >
-          <View
-            style={[
-              styles.readDot,
-              {
-                backgroundColor: isUnread ? theme.colors.statusSuccess : "transparent",
-                borderColor: isUnread ? theme.colors.statusSuccess : theme.colors.border,
-              },
-            ]}
-          />
-        </Pressable>
-
-        {/* Attachment cell */}
-        <View style={styles.colAttach}>
-          {item.hasAttachments ? (
-            <Icon name="Paperclip" size={12} color={theme.colors.foregroundMuted} />
-          ) : null}
-        </View>
-
-        {/* Subject cell */}
-        <View style={styles.colSubject}>
-          {accounts.length > 1 && !selectedAccountId && (
-            <View
-              style={[
-                styles.accountTinyDot,
-                { backgroundColor: accountColorMap.get(item.accountId) ?? theme.colors.border },
-              ]}
-            />
-          )}
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              fontSize: fontSizeSm + 1,
-              fontWeight: isUnread ? "700" : "400",
-              color: theme.colors.foreground,
-            }}
-          >
-            {item.subject || t("mail.noSubject")}
-          </Text>
-        </View>
-
-        {/* Correspondents cell (shown in Classic layout; hidden in narrower Vertical layout) */}
-        {showCorrespondentCol && (
-          <View style={styles.colCorrespondent}>
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: fontSizeSm + 1,
-                fontWeight: isUnread ? "600" : "400",
-                color: isUnread ? theme.colors.foreground : theme.colors.foregroundMuted,
-              }}
-            >
-              {correspondent}
-            </Text>
-          </View>
-        )}
-
-        {/* Date cell */}
-        <View style={[styles.colDate, !showCorrespondentCol && styles.colDateCompact]}>
-          <Text
-            numberOfLines={1}
-            style={{
-              fontSize: fontSizeSm,
-              fontWeight: isUnread ? "600" : "400",
-              color: isUnread ? theme.colors.foreground : theme.colors.foregroundMuted,
-            }}
-          >
-            {formatShortDate(item.date, locale)}
-          </Text>
-        </View>
-      </Pressable>
+      <MessageTableRow
+        item={item}
+        index={index}
+        correspondent={correspondent}
+        showCorrespondentCol={showCorrespondentCol}
+        selected={selected}
+        checked={checked}
+        showAccountDot={showAccountDot}
+        accountColor={accountColorMap.get(item.accountId)}
+        locale={locale}
+        actionsDisabled={batchMutation.isPending || rowPending}
+        deleteDisabled={batchMutation.isPending || deleteMutation.isPending || rowPending}
+        swipeEnabled={layout.compact}
+        swipeOpen={swipedRowKey === key}
+        onSwipeOpenChange={handleSwipeOpenChange}
+        theme={theme}
+        onSelect={handleSelectMessage}
+        onToggleCheck={toggleCheckMessage}
+        onToggleStar={handleRowToggleStar}
+        onDelete={handleRowDelete}
+      />
     );
   };
 
   const renderCardRow = ({ item }: { item: MessageSummary }) => {
+    const key = messageKey(item);
     const selected =
       selectedMessageRef?.id === item.id && selectedMessageRef?.accountId === item.accountId;
+    const checked = checkedKeys.has(key);
+    const rowPending = pendingRowKeys.has(key);
     const correspondent = getCorrespondentText(item);
-    const isUnread = !item.read;
 
     return (
-      <Pressable
-        accessibilityRole="button"
-        onPress={() => handleSelectMessage(item)}
-        style={[
-          styles.cardRow,
-          {
-            backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
-            borderColor: selected ? theme.colors.accent : theme.colors.border,
-            borderLeftColor: selected
-              ? theme.colors.accent
-              : isUnread
-                ? theme.colors.statusSuccess
-                : theme.colors.border,
-            borderLeftWidth: selected || isUnread ? 3 : 1,
-          },
-        ]}
-      >
-        <View style={styles.cardTopLine}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={item.read ? t("mail.markUnread") : t("mail.markRead")}
-            hitSlop={8}
-            onPress={(e) => {
-              e.stopPropagation?.();
-              updateMutation.mutate({
-                accountId: item.accountId,
-                id: item.id,
-                read: !item.read,
-              });
-            }}
-          >
-            <View
-              style={[
-                styles.readDot,
-                {
-                  backgroundColor: isUnread ? theme.colors.statusSuccess : "transparent",
-                  borderColor: isUnread ? theme.colors.statusSuccess : theme.colors.border,
-                },
-              ]}
-            />
-          </Pressable>
-          {accounts.length > 1 && !selectedAccountId && (
-            <View
-              style={[
-                styles.accountTinyDot,
-                { backgroundColor: accountColorMap.get(item.accountId) ?? theme.colors.border },
-              ]}
-            />
-          )}
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              fontSize: fontSizeSm + 1,
-              fontWeight: isUnread ? "700" : "500",
-              color: theme.colors.foreground,
-            }}
-          >
-            {correspondent}
-          </Text>
-          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-            {formatShortDate(item.date, locale)}
-          </Text>
-        </View>
-
-        <View style={styles.cardMidLine}>
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              fontSize: fontSizeSm + 1,
-              fontWeight: isUnread ? "700" : "400",
-              color: theme.colors.foreground,
-            }}
-          >
-            {item.subject || t("mail.noSubject")}
-          </Text>
-          {item.hasAttachments && (
-            <Icon name="Paperclip" size={12} color={theme.colors.foregroundMuted} />
-          )}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={item.starred ? t("mail.unstar") : t("mail.star")}
-            hitSlop={8}
-            onPress={(e) => {
-              e.stopPropagation?.();
-              updateMutation.mutate({
-                accountId: item.accountId,
-                id: item.id,
-                starred: !item.starred,
-              });
-            }}
-          >
-            <Icon name="Star" size={13} color={item.starred ? "#D97706" : theme.colors.border} />
-          </Pressable>
-        </View>
-
-        {item.snippet ? (
-          <Text
-            numberOfLines={1}
-            style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted }}
-          >
-            {item.snippet}
-          </Text>
-        ) : null}
-      </Pressable>
+      <MessageCardRow
+        item={item}
+        correspondent={correspondent}
+        selected={selected}
+        checked={checked}
+        showAccountDot={showAccountDot}
+        accountColor={accountColorMap.get(item.accountId)}
+        locale={locale}
+        actionsDisabled={batchMutation.isPending || rowPending}
+        deleteDisabled={batchMutation.isPending || deleteMutation.isPending || rowPending}
+        swipeEnabled={layout.compact}
+        swipeOpen={swipedRowKey === key}
+        onSwipeOpenChange={handleSwipeOpenChange}
+        theme={theme}
+        onSelect={handleSelectMessage}
+        onToggleCheck={toggleCheckMessage}
+        onToggleStar={handleRowToggleStar}
+        onDelete={handleRowDelete}
+      />
     );
   };
 
@@ -1722,7 +1937,10 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         ? `${totalInFolder} ${t("app.messagesCount")} · ${activeCounts.inboxUnread} ${t("app.unreadCountLabel")}`
         : `${totalInFolder} ${t("app.messagesCount")}`;
     const activeSortHiddenInTable =
-      useTableRows && !showCorrespondentCol && sortField === "correspondent";
+      useTableRows &&
+      ((!showCorrespondentCol && sortField === "correspondent") ||
+        sortField === "starred" ||
+        sortField === "unread");
     const canLoadMore = pageLimit < MAX_PAGE_LIMIT && rawMessages.length < totalInFolder;
 
     return (
@@ -1754,6 +1972,17 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           ]}
         >
           <View style={styles.listTitleRow}>
+            {!useTableRows && visibleMessages.length > 0 && (
+              <SelectionCheckbox
+                state={selectAllState}
+                accessibilityLabel={
+                  selectAllState === "checked" ? t("mail.clearSelection") : t("mail.selectAll")
+                }
+                disabled={batchMutation.isPending}
+                theme={theme}
+                onPress={toggleSelectAllVisible}
+              />
+            )}
             <Icon
               name={activeFolderDef.icon}
               size={15}
@@ -2142,6 +2371,49 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           </View>
         )}
 
+        {/* Compact Multi-Select Summary Bar */}
+        {layout.compact && checkedMessages.length > 0 && (
+          <View
+            style={[
+              styles.compactSelectionBar,
+              { backgroundColor: theme.colors.surface2, borderBottomColor: theme.colors.border },
+            ]}
+          >
+            <View style={styles.compactSelectionLeft}>
+              <Icon name="CheckSquare" size={14} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.foreground }}
+              >
+                {t("mail.selectedHeading")} ({checkedMessages.length})
+              </Text>
+            </View>
+            <View style={styles.compactSelectionRight}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setCompactSelectionView(true)}
+                style={[styles.smallTbBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accentForeground }}>
+                  {t("mail.viewSelected")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={clearCheckedMessages}
+                style={[
+                  styles.smallTbBtn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {t("mail.clearSelection")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
+
         {/* Thunderbird Table Column Headers */}
         {useTableRows && (
           <View
@@ -2150,28 +2422,17 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
               { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
             ]}
           >
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => toggleSort("starred")}
-              style={styles.colStar}
-            >
-              <Icon
-                name="Star"
-                size={12}
-                color={sortField === "starred" ? theme.colors.accent : theme.colors.foregroundMuted}
+            <View style={styles.colCheck}>
+              <SelectionCheckbox
+                state={selectAllState}
+                accessibilityLabel={
+                  selectAllState === "checked" ? t("mail.clearSelection") : t("mail.selectAll")
+                }
+                disabled={visibleMessages.length === 0 || batchMutation.isPending}
+                theme={theme}
+                onPress={toggleSelectAllVisible}
               />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => toggleSort("unread")}
-              style={styles.colRead}
-            >
-              <Icon
-                name="Mail"
-                size={12}
-                color={sortField === "unread" ? theme.colors.accent : theme.colors.foregroundMuted}
-              />
-            </Pressable>
+            </View>
             <View style={styles.colAttach}>
               <Icon name="Paperclip" size={11} color={theme.colors.foregroundMuted} />
             </View>
@@ -2243,8 +2504,10 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         {/* Message List */}
         <FlatList
           data={visibleMessages}
+          extraData={listExtraData}
           keyExtractor={(item) => `${item.accountId}:${item.id}`}
           renderItem={useTableRows ? renderTableRow : renderCardRow}
+          onScrollBeginDrag={closeSwipedRow}
           contentContainerStyle={
             visibleMessages.length === 0
               ? styles.emptyListContainer
@@ -2391,6 +2654,42 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     );
   };
 
+  const hasMultiSelection = checkedMessages.length > 0;
+
+  const selectedPaneView = (
+    <SelectedMessagesPane
+      messages={checkedMessages}
+      visibleCheckedCount={visibleCheckedCount}
+      totalVisibleCount={visibleMessages.length}
+      folder={folder}
+      showAccountDot={showAccountDot}
+      accountColorMap={accountColorMap}
+      busy={batchMutation.isPending}
+      theme={theme}
+      compact={layout.compact}
+      onBack={layout.compact ? () => setCompactSelectionView(false) : undefined}
+      onSelectAll={selectAllVisible}
+      onClearSelection={clearCheckedMessages}
+      onDeselect={toggleCheckMessage}
+      onOpenMessage={handleSelectMessage}
+      onBatchStar={(starred) =>
+        batchMutation.mutate({ kind: "star", messages: checkedMessages, starred })
+      }
+      onBatchRead={(read) =>
+        batchMutation.mutate({ kind: "read", messages: checkedMessages, read })
+      }
+      onBatchMoveTrash={() =>
+        batchMutation.mutate({ kind: "moveTrash", messages: checkedMessages })
+      }
+      onBatchRestore={() =>
+        batchMutation.mutate({ kind: "restore", messages: checkedMessages })
+      }
+      onBatchDeleteForever={() =>
+        batchMutation.mutate({ kind: "deleteForever", messages: checkedMessages })
+      }
+    />
+  );
+
   const detailView = (
     <MailDetail
       message={detailQuery.data?.message ?? null}
@@ -2431,12 +2730,22 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     />
   );
 
+  const rightPaneView = hasMultiSelection ? selectedPaneView : detailView;
+  const compactShowingSecondary =
+    layout.compact && ((compactSelectionView && hasMultiSelection) || Boolean(selectedMessageRef));
+
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-      {(!layout.compact || !selectedMessageRef) && renderUnifiedToolbar()}
+      {!compactShowingSecondary && renderUnifiedToolbar()}
 
       {layout.compact ? (
-        selectedMessageRef ? detailView : renderMessageListPane()
+        compactSelectionView && hasMultiSelection ? (
+          selectedPaneView
+        ) : selectedMessageRef ? (
+          detailView
+        ) : (
+          renderMessageListPane()
+        )
       ) : (
         <View style={styles.workspaceRow}>
           {renderFolderPane()}
@@ -2447,13 +2756,13 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           >
             {renderMessageListPane()}
             <View style={layoutMode === "classic" ? styles.classicDetailWrap : styles.verticalDetailWrap}>
-              {detailView}
+              {rightPaneView}
             </View>
           </View>
         </View>
       )}
 
-      {(!layout.compact || !selectedMessageRef) && renderStatusBar()}
+      {!compactShowingSecondary && renderStatusBar()}
 
       <AccountModal
         open={accountModalOpen}
@@ -2463,8 +2772,18 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         compact={layout.compact}
         onSaved={() => invalidateAll()}
         onDeleted={(removedId) => {
+          setSwipedRowKey(null);
           if (selectedAccountId === removedId) setSelectedAccountId(null);
           if (selectedMessageRef?.accountId === removedId) setSelectedMessageRef(null);
+          setCheckedKeys((prev) => {
+            if (prev.size === 0) return prev;
+            const prefix = `${removedId}:`;
+            const next = new Set<string>();
+            for (const key of prev) {
+              if (!key.startsWith(prefix)) next.add(key);
+            }
+            return next;
+          });
           invalidateAll();
         }}
       />
@@ -2771,6 +3090,27 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     borderWidth: 1,
   },
+  compactSelectionBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    gap: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  compactSelectionLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  compactSelectionRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
   tableHeader: {
     flexDirection: "row",
     alignItems: "center",
@@ -2780,21 +3120,8 @@ const styles = StyleSheet.create({
     borderLeftWidth: 3,
     borderLeftColor: "transparent",
   },
-  tableRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    height: 34,
-    paddingHorizontal: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderLeftWidth: 3,
-  },
-  colStar: {
-    width: 26,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  colRead: {
-    width: 24,
+  colCheck: {
+    width: 28,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -2835,33 +3162,10 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     gap: 4,
   },
-  readDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 999,
-    borderWidth: 1.2,
-  },
   cardsContent: {
     paddingVertical: 6,
     paddingHorizontal: 8,
     gap: 5,
-  },
-  cardRow: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 5,
-    borderWidth: 1,
-    gap: 3,
-  },
-  cardTopLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  cardMidLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
   },
   emptyListContainer: {
     flexGrow: 1,
