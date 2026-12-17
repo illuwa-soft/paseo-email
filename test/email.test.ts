@@ -15,6 +15,8 @@ import {
   buildSelectionNeighborSnapshot,
   getMessageKey,
   pickNextMessageAfterDelete,
+  resolveEffectiveAccountId,
+  resolveNotificationTargetAccountId,
 } from "../client/messageSelection";
 import { SecretBox } from "../server/crypto";
 import {
@@ -1548,6 +1550,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     blockTrackers: true,
     layoutMode: "vertical",
     messageListStyle: "cards",
+    unifiedFolders: false,
   });
 
   const valid = EmailSettings.schema.parse({
@@ -1558,6 +1561,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     blockTrackers: false,
     layoutMode: "classic",
     messageListStyle: "table",
+    unifiedFolders: true,
   });
   assert.equal(valid.syncIntervalMinutes, 0);
   assert.equal(valid.notifyNewMail, false);
@@ -1566,6 +1570,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
   assert.equal(valid.blockTrackers, false);
   assert.equal(valid.layoutMode, "classic");
   assert.equal(valid.messageListStyle, "table");
+  assert.equal(valid.unifiedFolders, true);
 
   assert.equal(EmailSettings.schema.parse({ syncIntervalMinutes: 120 }).syncIntervalMinutes, 120);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: -1 }).success, false);
@@ -1576,6 +1581,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
   assert.equal(EmailSettings.schema.safeParse({ blockTrackers: "yes" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ layoutMode: "grid" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ messageListStyle: "compact" }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ unifiedFolders: "yes" }).success, false);
 });
 
 test("EmailStorage.computeCountsAndAccounts populates per-account folderCounts and global sums", async () => {
@@ -4549,4 +4555,149 @@ test("SMTP-only folder landing/starred entry, AccountModal prefix switch preserv
   const resolveBlock = composeModalSrc.slice(resolveStart, resolveEnd);
   assert.ok(resolveBlock.includes("isValidCustomFromAddress(candidate, currentDomain)"));
   assert.ok(resolveBlock.includes('throw new Error(t("compose.invalidFromPrefix"))'));
+});
+
+test("unifiedFolders defaults to disabled with multiple accounts and falls back cleanly", async () => {
+  const twoAccounts = [{ id: "acc-1" }, { id: "acc-2" }];
+  const oneAccount = [{ id: "acc-1" }];
+
+  // Single or empty account list always resolves to null
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: [],
+      selectedAccountId: null,
+      unifiedFoldersEnabled: false,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: oneAccount,
+      selectedAccountId: "acc-1",
+      unifiedFoldersEnabled: false,
+    }),
+    null,
+  );
+
+  // Multiple accounts with Unified Folders disabled (default): fall back to first account
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: twoAccounts,
+      selectedAccountId: null,
+      unifiedFoldersEnabled: false,
+    }),
+    "acc-1",
+  );
+  // Explicit valid account selection is preserved
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: twoAccounts,
+      selectedAccountId: "acc-2",
+      unifiedFoldersEnabled: false,
+    }),
+    "acc-2",
+  );
+  // Stale/deleted account falls back to first account when Unified Folders is disabled
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: twoAccounts,
+      selectedAccountId: "deleted-acc",
+      unifiedFoldersEnabled: false,
+    }),
+    "acc-1",
+  );
+
+  // Multiple accounts with Unified Folders enabled: null selects unified view
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: twoAccounts,
+      selectedAccountId: null,
+      unifiedFoldersEnabled: true,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: twoAccounts,
+      selectedAccountId: "acc-2",
+      unifiedFoldersEnabled: true,
+    }),
+    "acc-2",
+  );
+  assert.equal(
+    resolveEffectiveAccountId({
+      accounts: twoAccounts,
+      selectedAccountId: "deleted-acc",
+      unifiedFoldersEnabled: true,
+    }),
+    null,
+  );
+
+  // Notification tap targeting respects unifiedFoldersEnabled
+  assert.equal(
+    resolveNotificationTargetAccountId({
+      accounts: twoAccounts,
+      currentAccountId: "acc-1",
+      targetAccountId: "acc-2",
+      unifiedFoldersEnabled: false,
+    }),
+    "acc-2",
+  );
+  assert.equal(
+    resolveNotificationTargetAccountId({
+      accounts: twoAccounts,
+      currentAccountId: null,
+      targetAccountId: "acc-2",
+      unifiedFoldersEnabled: false,
+    }),
+    "acc-2",
+  );
+  assert.equal(
+    resolveNotificationTargetAccountId({
+      accounts: twoAccounts,
+      currentAccountId: "acc-1",
+      targetAccountId: "acc-2",
+      unifiedFoldersEnabled: true,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveNotificationTargetAccountId({
+      accounts: twoAccounts,
+      currentAccountId: "acc-2",
+      targetAccountId: "acc-2",
+      unifiedFoldersEnabled: true,
+    }),
+    "acc-2",
+  );
+  assert.equal(
+    resolveNotificationTargetAccountId({
+      accounts: oneAccount,
+      currentAccountId: null,
+      targetAccountId: "acc-1",
+      unifiedFoldersEnabled: false,
+    }),
+    null,
+  );
+
+  // UI wiring across SettingsScreen, EmailScreen, and i18n
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [settingsSrc, emailScreenSrc, i18nSrc] = await Promise.all([
+    readFile(join(rootDir, "client/SettingsScreen.tsx"), "utf8"),
+    readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+    readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+  ]);
+
+  assert.ok(settingsSrc.includes('label={t("settings.unifiedFolders")}'));
+  assert.ok(settingsSrc.includes("value={values.unifiedFolders}"));
+  assert.ok(settingsSrc.includes("unifiedFolders: next"));
+
+  assert.ok(emailScreenSrc.includes("settings.values.unifiedFolders"));
+  assert.ok(emailScreenSrc.includes("const showUnifiedFolders = accounts.length > 1 && unifiedFoldersEnabled;"));
+  assert.ok(emailScreenSrc.includes("{showUnifiedFolders && ("));
+  assert.ok(emailScreenSrc.includes("resolveEffectiveAccountId("));
+  assert.ok(emailScreenSrc.includes("resolveNotificationTargetAccountId("));
+
+  assert.ok(i18nSrc.includes('unifiedFolders: "Unified Folders"'));
+  assert.ok(i18nSrc.includes('unifiedFolders: "统一文件夹"'));
 });

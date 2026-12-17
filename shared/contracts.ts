@@ -167,6 +167,7 @@ export const EmailSettings = defineSettings({
     blockTrackers: z.boolean().default(true),
     layoutMode: LayoutModeSchema.default("vertical"),
     messageListStyle: MessageListStyleSchema.default("cards"),
+    unifiedFolders: z.boolean().default(false),
   }),
 });
 

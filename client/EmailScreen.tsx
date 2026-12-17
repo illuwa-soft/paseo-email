@@ -49,6 +49,8 @@ import {
   getMessageKey,
   isSameMessageRef,
   pickNextMessageAfterDelete,
+  resolveEffectiveAccountId,
+  resolveNotificationTargetAccountId,
   type MessageRef,
   type SelectionNeighborSnapshot,
 } from "./messageSelection";
@@ -101,6 +103,8 @@ const FOLDERS: readonly FolderDef[] = [
   { id: "trash", icon: "Trash2", color: "#6B7280" },
 ];
 
+const EMPTY_ACCOUNTS: AccountPublic[] = [];
+
 const EMPTY_COUNTS: FolderCounts = {
   inboxUnread: 0,
   inboxTotal: 0,
@@ -146,9 +150,28 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     settings.status === "ready" ? settings.values.defaultFormat : "html";
   const blockTrackers =
     settings.status === "ready" ? Boolean(settings.values.blockTrackers) : true;
+  const unifiedFoldersEnabled =
+    settings.status === "ready" ? Boolean(settings.values.unifiedFolders) : false;
+
+  const stateQuery = useQuery({
+    queryKey: STATE_KEY,
+    queryFn: () => fetchState({}),
+    refetchOnWindowFocus: true,
+  });
+  const accounts = stateQuery.data?.accounts ?? EMPTY_ACCOUNTS;
+  const showUnifiedFolders = accounts.length > 1 && unifiedFoldersEnabled;
 
   const [folder, setFolder] = useState<FolderId>("inbox");
-  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [rawSelectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const selectedAccountId = useMemo(
+    () =>
+      resolveEffectiveAccountId({
+        accounts,
+        selectedAccountId: rawSelectedAccountId,
+        unifiedFoldersEnabled,
+      }),
+    [accounts, rawSelectedAccountId, unifiedFoldersEnabled],
+  );
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [pageLimit, setPageLimit] = useState(100);
@@ -468,12 +491,6 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     listStyle,
   ]);
 
-  const stateQuery = useQuery({
-    queryKey: STATE_KEY,
-    queryFn: () => fetchState({}),
-    refetchOnWindowFocus: true,
-  });
-
   const messagesQuery = useQuery({
     queryKey: [...MESSAGES_KEY, folder, selectedAccountId, debouncedSearch, pageLimit],
     queryFn: () =>
@@ -483,7 +500,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         query: debouncedSearch.trim() || undefined,
         limit: pageLimit,
       }),
-    enabled: (stateQuery.data?.accounts.length ?? 0) > 0,
+    enabled: accounts.length > 0 && (accounts.length === 1 || settings.status !== "loading"),
     placeholderData: keepPreviousData,
   });
 
@@ -591,6 +608,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       return;
     }
     if (!stateQuery.data) return;
+    if (stateQuery.data.accounts.length > 1 && settings.status === "loading") return;
 
     const deepLinkKey = JSON.stringify([
       params.compose ?? "",
@@ -614,14 +632,22 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     } else if (params.accountId && params.messageId) {
       const accountExists = stateQuery.data.accounts.some((a) => a.id === params.accountId);
       if (!accountExists) return;
+      const targetAccountId = params.accountId;
       closeAllOverlays();
       setFolder("inbox");
-      setSelectedAccountId((prev) => (prev && prev !== params.accountId ? null : prev));
+      setSelectedAccountId((prev) =>
+        resolveNotificationTargetAccountId({
+          accounts: stateQuery.data.accounts,
+          currentAccountId: prev,
+          targetAccountId,
+          unifiedFoldersEnabled,
+        }),
+      );
       setCheckedKeys(new Set());
       setCompactSelectionView(false);
       setSwipedRowKey(null);
-      updateSelectedMessageRef({ accountId: params.accountId, id: params.messageId });
-      mutateUpdateMessage({ accountId: params.accountId, id: params.messageId, read: true });
+      updateSelectedMessageRef({ accountId: targetAccountId, id: params.messageId });
+      mutateUpdateMessage({ accountId: targetAccountId, id: params.messageId, read: true });
     }
   }, [
     params.compose,
@@ -631,6 +657,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     params.messageId,
     params.nonce,
     stateQuery.data,
+    settings.status,
+    unifiedFoldersEnabled,
     selectedAccountId,
     closeAllOverlays,
     openComposeModal,
@@ -896,7 +924,6 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     },
   });
 
-  const accounts = stateQuery.data?.accounts ?? [];
   const globalCounts = stateQuery.data?.counts ?? EMPTY_COUNTS;
   const activeAccount = useMemo(
     () => (selectedAccountId ? accounts.find((a) => a.id === selectedAccountId) ?? null : null),
@@ -908,7 +935,25 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   );
 
   useEffect(() => {
+    if (accounts.length > 1 && settings.status === "loading") return;
+    if (
+      selectedAccountId !== null &&
+      selectedMessageRef &&
+      selectedMessageRef.accountId !== selectedAccountId
+    ) {
+      updateSelectedMessageRef(null);
+    }
+  }, [
+    accounts.length,
+    settings.status,
+    selectedAccountId,
+    selectedMessageRef,
+    updateSelectedMessageRef,
+  ]);
+
+  useEffect(() => {
     if (folder !== "inbox") return;
+    if (accounts.length > 1 && settings.status === "loading") return;
     if (
       activeAccount?.receiveProtocol === "none" ||
       (selectedAccountId === null && allAccountsSmtpOnly)
@@ -916,7 +961,15 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       setFolder("sent");
       updateSelectedMessageRef(null);
     }
-  }, [folder, activeAccount, selectedAccountId, allAccountsSmtpOnly, updateSelectedMessageRef]);
+  }, [
+    folder,
+    accounts.length,
+    settings.status,
+    activeAccount,
+    selectedAccountId,
+    allAccountsSmtpOnly,
+    updateSelectedMessageRef,
+  ]);
   const activeCounts = useMemo<FolderCounts>(() => {
     if (selectedAccountId === null) {
       return stateQuery.data?.counts ?? messagesQuery.data?.counts ?? EMPTY_COUNTS;
@@ -1670,8 +1723,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       )}
 
       <ScrollView style={styles.railScroll} contentContainerStyle={{ paddingVertical: 6 }}>
-        {/* Unified Folders node when multiple accounts exist */}
-        {accounts.length > 1 && (
+        {/* Unified Folders node when multiple accounts exist and Unified Folders is enabled */}
+        {showUnifiedFolders && (
           <View style={styles.treeSection}>
             <Pressable
               accessibilityRole="button"
@@ -3132,7 +3185,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         onSaved={() => invalidateAll()}
         onDeleted={(removedId) => {
           setSwipedRowKey(null);
-          if (selectedAccountId === removedId) setSelectedAccountId(null);
+          setSelectedAccountId((prev) => (prev === removedId ? null : prev));
           if (selectedMessageRef?.accountId === removedId) updateSelectedMessageRef(null);
           setCheckedKeys((prev) => {
             if (prev.size === 0) return prev;

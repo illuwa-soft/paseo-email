@@ -20,6 +20,31 @@ export function isSameMessageRef(a: MessageRef | null | undefined, b: MessageRef
   return a.accountId === b.accountId && a.id === b.id;
 }
 
+export function resolveEffectiveAccountId(options: {
+  accounts: readonly { id: string }[];
+  selectedAccountId: string | null;
+  unifiedFoldersEnabled: boolean;
+}): string | null {
+  const { accounts, selectedAccountId, unifiedFoldersEnabled } = options;
+  if (accounts.length <= 1) return null;
+  if (selectedAccountId && accounts.some((a) => a.id === selectedAccountId)) {
+    return selectedAccountId;
+  }
+  return unifiedFoldersEnabled ? null : accounts[0].id;
+}
+
+export function resolveNotificationTargetAccountId(options: {
+  accounts: readonly { id: string }[];
+  currentAccountId: string | null;
+  targetAccountId: string;
+  unifiedFoldersEnabled: boolean;
+}): string | null {
+  const { accounts, currentAccountId, targetAccountId, unifiedFoldersEnabled } = options;
+  if (accounts.length <= 1) return null;
+  if (!unifiedFoldersEnabled) return targetAccountId;
+  return currentAccountId && currentAccountId !== targetAccountId ? null : currentAccountId;
+}
+
 export function buildSelectionNeighborSnapshot(
   messages: readonly MessageSummary[],
   selected: MessageRef | null,

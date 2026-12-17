@@ -295,6 +295,17 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
               }
             }}
           />
+
+          <SettingsSwitch
+            label={t("settings.unifiedFolders")}
+            hint={t("settings.unifiedFoldersHint")}
+            value={values.unifiedFolders}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving) return;
+              void persist({ ...values, unifiedFolders: next });
+            }}
+          />
         </SettingsCard>
       </SettingsSection>
 
