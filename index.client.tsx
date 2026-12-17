@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { EmailScreen } from "./client/EmailScreen";
 import { emailTranslations } from "./client/i18n";
-import { EmailSettingsPage, EmailSettingsScreen } from "./client/SettingsScreen";
+import { EmailSettingsScreen } from "./client/SettingsScreen";
 import { EmailSidebarItem } from "./client/SidebarEntry";
 
 export default function contribute(client: PluginClientContext) {
@@ -9,12 +9,6 @@ export default function contribute(client: PluginClientContext) {
     id: "email",
     title: emailTranslations.message("app.title"),
     Component: EmailScreen,
-  });
-
-  const removeSettingsPage = client.addScreen({
-    id: "settings",
-    title: emailTranslations.message("settings.title"),
-    Component: EmailSettingsPage,
   });
 
   const removeSidebar = client.addSidebarHeaderItem({
@@ -62,7 +56,10 @@ export default function contribute(client: PluginClientContext) {
     context: "global",
     keywords: ["email", "settings", "polling", "sync", "notification", "邮件", "设置", "轮询", "通知"],
     onSelect({ openScreen }) {
-      openScreen({ screenId: "settings" });
+      openScreen({
+        screenId: "email",
+        params: { settings: "1", nonce: String(Date.now()) },
+      });
     },
   });
 
@@ -91,7 +88,6 @@ export default function contribute(client: PluginClientContext) {
     removeOpenCmd();
     removeSettings();
     removeSidebar();
-    removeSettingsPage();
     removeScreen();
   };
 }

@@ -57,7 +57,7 @@ export function EmailSidebarItem({ currentScreen, openScreen, theme }: PluginSid
     <SidebarRow
       icon="Mail"
       label={t("app.title")}
-      active={currentScreen?.screenId === "email" || currentScreen?.screenId === "settings"}
+      active={currentScreen?.screenId === "email"}
       onPress={() => openScreen({ screenId: "email" })}
       trailing={
         unread > 0 ? (

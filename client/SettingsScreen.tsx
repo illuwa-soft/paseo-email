@@ -1,13 +1,12 @@
 import {
   type PluginHostProps,
-  type PluginScreenProps,
   type PluginSurfaceProps,
   useSettings,
 } from "@getpaseo/plugin/client";
 import {
   Icon,
   Loading,
-  ScrollView,
+  Modal,
   SettingsAction,
   SettingsCard,
   SettingsRow,
@@ -454,105 +453,36 @@ export function EmailSettingsScreen({ theme }: PluginSurfaceProps) {
   return <EmailSettingsForm theme={theme} />;
 }
 
-/** Dedicated full-page Email Settings screen navigable directly from the Email app. */
-export function EmailSettingsPage({ theme, layout, openScreen }: PluginScreenProps) {
+interface EmailSettingsModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  theme: PluginHostProps["theme"];
+  compact: boolean;
+}
+
+export function EmailSettingsModal({
+  open,
+  onOpenChange,
+  theme,
+  compact,
+}: EmailSettingsModalProps) {
   const { t } = useEmailTranslation();
-  const fontSizeSm = theme.fontSize?.sm ?? 12;
-  const fontSizeLg = theme.fontSize?.lg ?? 17;
 
   return (
-    <View style={[styles.pageRoot, { backgroundColor: theme.colors.surface0 }]}>
-      <View
-        style={[
-          styles.pageHeader,
-          {
-            backgroundColor: theme.colors.surface1,
-            borderBottomColor: theme.colors.border,
-            paddingHorizontal: layout.compact ? 12 : 20,
-          },
-        ]}
-      >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("settings.backToEmail")}
-          onPress={() => openScreen({ screenId: "email" })}
-          style={({ pressed }) => [
-            styles.backBtn,
-            {
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <Icon name="ArrowLeft" size={14} color={theme.colors.accent} />
-          <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}>
-            {t("settings.backToEmail")}
-          </Text>
-        </Pressable>
-
-        <View style={styles.pageTitleWrap}>
-          <Icon name="Settings" size={16} color={theme.colors.accent} />
-          <Text
-            numberOfLines={1}
-            style={{ color: theme.colors.foreground, fontSize: fontSizeLg, fontWeight: "700" }}
-          >
-            {t("settings.title")}
-          </Text>
-        </View>
-      </View>
-
-      <ScrollView
-        style={styles.pageScroll}
-        contentContainerStyle={[
-          styles.pageScrollContent,
-          { padding: layout.compact ? 14 : 22 },
-        ]}
-      >
-        <View style={styles.pageInner}>
-          <EmailSettingsForm theme={theme} />
-        </View>
-      </ScrollView>
-    </View>
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={t("settings.title")}
+      icon={<Icon name="Settings" size={16} color={theme.colors.accent} />}
+    >
+      <Modal.Content contentContainerStyle={{ padding: compact ? 14 : 18, gap: 14 }}>
+        {open ? <EmailSettingsForm theme={theme} /> : null}
+      </Modal.Content>
+    </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  pageRoot: {
-    flex: 1,
-  },
-  pageHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    paddingVertical: 9,
-    borderBottomWidth: 1,
-  },
-  backBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: 28,
-    paddingHorizontal: 10,
-    borderRadius: 4,
-    borderWidth: 1,
-  },
-  pageTitleWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    flex: 1,
-    minWidth: 0,
-  },
-  pageScroll: {
-    flex: 1,
-  },
-  pageScrollContent: {
-    alignItems: "center",
-  },
-  pageInner: {
-    width: "100%",
-    maxWidth: 720,
-  },
   formWrap: {
     gap: 18,
   },

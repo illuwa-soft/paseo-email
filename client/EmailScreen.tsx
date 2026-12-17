@@ -55,6 +55,7 @@ import {
   type CheckboxState,
 } from "./MessageListRow";
 import { SelectedMessagesPane } from "./SelectedMessagesPane";
+import { EmailSettingsModal } from "./SettingsScreen";
 
 const STATE_KEY = ["email", "state"];
 const MESSAGES_KEY = ["email", "messages"];
@@ -116,7 +117,7 @@ function badgeForFolder(counts: FolderCounts, id: FolderId): number {
   }
 }
 
-export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenProps) {
+export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -161,6 +162,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   }, []);
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
   const [compactSelectionView, setCompactSelectionView] = useState(false);
+  const [compactDrawerOpen, setCompactDrawerOpen] = useState(false);
   const [pendingRowKeys, setPendingRowKeys] = useState<Set<string>>(() => new Set());
   const pendingRowKeysRef = useRef<Set<string>>(new Set());
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
@@ -190,6 +192,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountPublic | null>(null);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeSeed, setComposeSeed] = useState<ComposeSeed | null>(null);
 
@@ -448,6 +451,25 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const { mutate: mutateUpdateMessage, mutateAsync: mutateUpdateMessageAsync } = updateMutation;
 
   const lastDeepLinkKeyRef = useRef<string | null>(null);
+  const lastSettingsDeepLinkKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!layout.compact || Boolean(selectedMessageRef) || (compactSelectionView && checkedKeys.size > 0)) {
+      setCompactDrawerOpen(false);
+    }
+  }, [layout.compact, selectedMessageRef, compactSelectionView, checkedKeys.size]);
+
+  useEffect(() => {
+    if (params.settings !== "1") {
+      lastSettingsDeepLinkKeyRef.current = null;
+      return;
+    }
+    const settingsDeepLinkKey = params.nonce ?? "open";
+    if (lastSettingsDeepLinkKeyRef.current === settingsDeepLinkKey) return;
+    lastSettingsDeepLinkKeyRef.current = settingsDeepLinkKey;
+    setCompactDrawerOpen(false);
+    setSettingsModalOpen(true);
+  }, [params.settings, params.nonce]);
 
   // Handle deep-link screen params (compose / notification tap)
   useEffect(() => {
@@ -472,6 +494,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
     if (isCompose) {
       if (stateQuery.data.accounts.length === 0) return;
+      setCompactDrawerOpen(false);
       setComposeSeed({
         mode: "new",
         accountId: selectedAccountId ?? undefined,
@@ -482,6 +505,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     } else if (params.accountId && params.messageId) {
       const accountExists = stateQuery.data.accounts.some((a) => a.id === params.accountId);
       if (!accountExists) return;
+      setCompactDrawerOpen(false);
       setFolder("inbox");
       setSelectedAccountId((prev) => (prev && prev !== params.accountId ? null : prev));
       setCheckedKeys(new Set());
@@ -1311,6 +1335,12 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeBase }}>
           {t("app.loading")}
         </Text>
+        <EmailSettingsModal
+          open={settingsModalOpen}
+          onOpenChange={setSettingsModalOpen}
+          theme={theme}
+          compact={layout.compact}
+        />
       </View>
     );
   }
@@ -1355,6 +1385,12 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
             </Text>
           </Pressable>
         </View>
+        <EmailSettingsModal
+          open={settingsModalOpen}
+          onOpenChange={setSettingsModalOpen}
+          theme={theme}
+          compact={layout.compact}
+        />
       </View>
     );
   }
@@ -1421,7 +1457,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
             <Pressable
               accessibilityRole="button"
-              onPress={() => openScreen({ screenId: "settings" })}
+              onPress={() => setSettingsModalOpen(true)}
               style={[
                 styles.tbBtn,
                 { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -1450,6 +1486,13 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           onSaved={() => invalidateAll()}
           onDeleted={() => invalidateAll()}
         />
+
+        <EmailSettingsModal
+          open={settingsModalOpen}
+          onOpenChange={setSettingsModalOpen}
+          theme={theme}
+          compact={layout.compact}
+        />
       </View>
     );
   }
@@ -1472,6 +1515,28 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     >
       {/* Left primary Thunderbird actions */}
       <View style={styles.toolbarGroup}>
+        {layout.compact && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.folderPaneTitle")}
+            onPress={() => setCompactDrawerOpen((v) => !v)}
+            style={({ pressed }) => [
+              styles.tbIconBtn,
+              {
+                backgroundColor:
+                  compactDrawerOpen || pressed ? theme.colors.surface2 : theme.colors.surface0,
+                borderColor: compactDrawerOpen ? theme.colors.accent : theme.colors.border,
+              },
+            ]}
+          >
+            <Icon
+              name="Menu"
+              size={15}
+              color={compactDrawerOpen ? theme.colors.accent : theme.colors.foreground}
+            />
+          </Pressable>
+        )}
+
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("app.getMessages")}
@@ -1550,45 +1615,6 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
       {/* Right view controls & tools */}
       <View style={styles.toolbarGroup}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.quickFilter")}
-          onPress={() => setQuickFilterOpen((v) => !v)}
-          style={[
-            styles.tbBtn,
-            {
-              backgroundColor:
-                quickFilterOpen || hasQuickFilter ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor:
-                quickFilterOpen || hasQuickFilter ? theme.colors.accent : theme.colors.border,
-            },
-          ]}
-        >
-          <Icon
-            name="Filter"
-            size={13}
-            color={
-              quickFilterOpen || hasQuickFilter
-                ? theme.colors.accent
-                : theme.colors.foregroundMuted
-            }
-          />
-          {!layout.compact && (
-            <Text
-              style={{
-                fontSize: fontSizeSm,
-                fontWeight: quickFilterOpen || hasQuickFilter ? "600" : "500",
-                color:
-                  quickFilterOpen || hasQuickFilter
-                    ? theme.colors.accent
-                    : theme.colors.foreground,
-              }}
-            >
-              {t("app.quickFilter")}
-            </Text>
-          )}
-        </Pressable>
-
         {!layout.compact && (
           <>
             {/* Classic vs Vertical layout switcher */}
@@ -1689,26 +1715,11 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           </>
         )}
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.addAccount")}
-          onPress={() => {
-            setEditingAccount(null);
-            setAccountModalOpen(true);
-          }}
-          style={[
-            styles.tbIconBtn,
-            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="UserPlus" size={14} color={theme.colors.foregroundMuted} />
-        </Pressable>
-
         {layout.compact && (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("app.settings")}
-            onPress={() => openScreen({ screenId: "settings" })}
+            onPress={() => setSettingsModalOpen(true)}
             style={[
               styles.tbIconBtn,
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -1745,6 +1756,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           setFolder(item.id);
           setSelectedAccountId(accounts.length === 1 ? null : targetAccountId);
           updateSelectedMessageRef(null);
+          if (layout.compact) setCompactDrawerOpen(false);
         }}
         style={[
           styles.treeRow,
@@ -1801,15 +1813,21 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     );
   };
 
-  const renderFolderPane = () => (
+  const renderFolderPane = ({ inDrawer = false }: { inDrawer?: boolean } = {}) => (
     <View
       style={[
-        styles.folderPane,
+        inDrawer ? styles.folderPaneDrawer : styles.folderPane,
         { backgroundColor: theme.colors.surface1, borderRightColor: theme.colors.border },
       ]}
     >
       {/* Folder Pane Header */}
-      <View style={[styles.paneSubHeader, { borderBottomColor: theme.colors.border }]}>
+      <View
+        style={[
+          styles.paneSubHeader,
+          inDrawer && styles.paneSubHeaderDrawer,
+          { borderBottomColor: theme.colors.border },
+        ]}
+      >
         <Text
           style={{
             fontSize: 11,
@@ -1822,17 +1840,30 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         >
           {t("app.folderPaneTitle")}
         </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.addAccount")}
-          hitSlop={6}
-          onPress={() => {
-            setEditingAccount(null);
-            setAccountModalOpen(true);
-          }}
-        >
-          <Icon name="Plus" size={14} color={theme.colors.foregroundMuted} />
-        </Pressable>
+        <View style={styles.paneSubHeaderActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.addAccount")}
+            hitSlop={6}
+            onPress={() => {
+              if (inDrawer) setCompactDrawerOpen(false);
+              setEditingAccount(null);
+              setAccountModalOpen(true);
+            }}
+          >
+            <Icon name="Plus" size={14} color={theme.colors.foregroundMuted} />
+          </Pressable>
+          {inDrawer && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("app.close")}
+              hitSlop={6}
+              onPress={() => setCompactDrawerOpen(false)}
+            >
+              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          )}
+        </View>
       </View>
 
       <ScrollView style={styles.railScroll} contentContainerStyle={{ paddingVertical: 6 }}>
@@ -1928,6 +1959,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
                     hitSlop={6}
                     onPress={(e) => {
                       e.stopPropagation?.();
+                      if (inDrawer) setCompactDrawerOpen(false);
                       setEditingAccount(acc);
                       setAccountModalOpen(true);
                     }}
@@ -1954,6 +1986,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
                   hitSlop={6}
                   onPress={(e) => {
                     e.stopPropagation?.();
+                    if (inDrawer) setCompactDrawerOpen(false);
                     setEditingAccount(acc);
                     setAccountModalOpen(true);
                   }}
@@ -1976,7 +2009,10 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("app.settings")}
-          onPress={() => openScreen({ screenId: "settings" })}
+          onPress={() => {
+            if (inDrawer) setCompactDrawerOpen(false);
+            setSettingsModalOpen(true);
+          }}
           style={({ pressed }) => [
             styles.folderFooterBtn,
             pressed && { backgroundColor: theme.colors.surface2 },
@@ -2161,6 +2197,43 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           </View>
 
           <View style={styles.listActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("app.quickFilter")}
+              onPress={() => setQuickFilterOpen((v) => !v)}
+              style={[
+                styles.smallTbBtn,
+                {
+                  backgroundColor:
+                    quickFilterOpen || hasQuickFilter ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor:
+                    quickFilterOpen || hasQuickFilter ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon
+                name="Filter"
+                size={12}
+                color={
+                  quickFilterOpen || hasQuickFilter
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: quickFilterOpen || hasQuickFilter ? "600" : "500",
+                  color:
+                    quickFilterOpen || hasQuickFilter
+                      ? theme.colors.accent
+                      : theme.colors.foreground,
+                }}
+              >
+                {t("app.quickFilter")}
+              </Text>
+            </Pressable>
+
             {folder === "trash" && rawMessages.length > 0 && (
               <Pressable
                 accessibilityRole="button"
@@ -2243,137 +2316,38 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           </View>
         </View>
 
-        {/* Compact Folder + Account Strip + Global Search */}
+        {/* Compact Global Search */}
         {layout.compact && (
-          <>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={[
-                styles.compactStrip,
-                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-              ]}
-            >
-              {FOLDERS.map((item) => {
-                const active = folder === item.id;
-                const badge = badgeForFolder(activeCounts, item.id);
-                return (
-                  <Pressable
-                    key={item.id}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setFolder(item.id);
-                      updateSelectedMessageRef(null);
-                    }}
-                    style={[
-                      styles.compactTab,
-                      {
-                        backgroundColor: active ? theme.colors.surface0 : "transparent",
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Icon
-                      name={item.icon}
-                      size={13}
-                      color={item.id === "trash" ? theme.colors.foregroundMuted : item.color}
-                    />
-                    <Text
-                      style={{
-                        fontSize: fontSizeSm,
-                        fontWeight: active ? "700" : "500",
-                        color: theme.colors.foreground,
-                      }}
-                    >
-                      {folderLabel(item.id)}
-                      {badge > 0 ? ` (${badge})` : ""}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-
-              {accounts.map((acc) => {
-                const active = selectedAccountId === acc.id;
-                return (
-                  <Pressable
-                    key={acc.id}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setSelectedAccountId(active ? null : acc.id);
-                      updateSelectedMessageRef(null);
-                    }}
-                    onLongPress={() => {
-                      setEditingAccount(acc);
-                      setAccountModalOpen(true);
-                    }}
-                    style={[
-                      styles.compactTab,
-                      {
-                        backgroundColor: active ? theme.colors.surface0 : "transparent",
-                        borderColor: active ? acc.color : theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <View style={[styles.accountDot, { backgroundColor: acc.color }]} />
-                    <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}>
-                      {acc.name || acc.email}
-                    </Text>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={
-                        acc.lastError ? t("account.syncError") : t("account.editTitle")
-                      }
-                      hitSlop={6}
-                      onPress={(e) => {
-                        e.stopPropagation?.();
-                        setEditingAccount(acc);
-                        setAccountModalOpen(true);
-                      }}
-                    >
-                      <Icon
-                        name={acc.lastError ? "AlertCircle" : "SlidersHorizontal"}
-                        size={12}
-                        color={
-                          acc.lastError ? theme.colors.statusWarning : theme.colors.foregroundMuted
-                        }
-                      />
-                    </Pressable>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-
+          <View
+            style={[
+              styles.compactSearchBar,
+              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+            ]}
+          >
             <View
               style={[
-                styles.compactSearchBar,
-                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+                styles.tbSearchBox,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
               ]}
             >
-              <View
+              <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+              <TextInput
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder={t("app.search")}
+                placeholderTextColor={theme.colors.foregroundMuted}
                 style={[
-                  styles.tbSearchBox,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  styles.searchInput,
+                  { color: theme.colors.foreground, fontSize: fontSizeSm },
                 ]}
-              >
-                <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
-                <TextInput
-                  value={searchQuery}
-                  onChangeText={setSearchQuery}
-                  placeholder={t("app.search")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.searchInput,
-                    { color: theme.colors.foreground, fontSize: fontSizeSm },
-                  ]}
-                />
-                {searchQuery.length > 0 && (
-                  <Pressable accessibilityRole="button" onPress={() => setSearchQuery("")}>
-                    <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-                  </Pressable>
-                )}
-              </View>
+              />
+              {searchQuery.length > 0 && (
+                <Pressable accessibilityRole="button" onPress={() => setSearchQuery("")}>
+                  <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              )}
             </View>
-          </>
+          </View>
         )}
 
         {/* Thunderbird Quick Filter Bar */}
@@ -2912,6 +2886,28 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
       {!compactShowingSecondary && renderStatusBar()}
 
+      {layout.compact && compactDrawerOpen && !compactShowingSecondary && (
+        <View style={styles.compactDrawerOverlay}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.close")}
+            onPress={() => setCompactDrawerOpen(false)}
+            style={styles.compactDrawerBackdrop}
+          />
+          <View
+            style={[
+              styles.compactDrawerPanel,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderRightColor: theme.colors.border,
+              },
+            ]}
+          >
+            {renderFolderPane({ inDrawer: true })}
+          </View>
+        </View>
+      )}
+
       <AccountModal
         open={accountModalOpen}
         onOpenChange={setAccountModalOpen}
@@ -2936,6 +2932,13 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         }}
       />
 
+      <EmailSettingsModal
+        open={settingsModalOpen}
+        onOpenChange={setSettingsModalOpen}
+        theme={theme}
+        compact={layout.compact}
+      />
+
       <ComposeModal
         open={composeOpen}
         onOpenChange={setComposeOpen}
@@ -2952,6 +2955,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+    position: "relative",
   },
   workspaceRow: {
     flex: 1,
@@ -3085,12 +3089,47 @@ const styles = StyleSheet.create({
     width: 232,
     borderRightWidth: 1,
   },
+  folderPaneDrawer: {
+    flex: 1,
+    width: "100%",
+  },
   paneSubHeader: {
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 12,
     height: 32,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  paneSubHeaderDrawer: {
+    height: 44,
+  },
+  paneSubHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  compactDrawerOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 40,
+    elevation: 16,
+    flexDirection: "row",
+  },
+  compactDrawerBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 1,
+    backgroundColor: "rgba(0, 0, 0, 0.35)",
+  },
+  compactDrawerPanel: {
+    zIndex: 2,
+    width: 268,
+    maxWidth: "82%",
+    height: "100%",
+    borderRightWidth: 1,
+    shadowColor: "#000",
+    shadowOpacity: 0.22,
+    shadowRadius: 12,
+    shadowOffset: { width: 2, height: 0 },
+    elevation: 16,
   },
   railScroll: {
     flex: 1,
@@ -3181,21 +3220,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 4,
-    borderWidth: 1,
-  },
-  compactStrip: {
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    gap: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  compactTab: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 5,
     borderWidth: 1,
   },
   compactSearchBar: {

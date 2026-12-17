@@ -2914,3 +2914,56 @@ test("MailDetail derives messageKey-scoped format and loadFullEml synchronously 
     "MailDetail must not rely on useEffect setLoadFullEml(false) to clear stale state after render",
   );
 });
+
+test("Email settings use a modal and the toolbar omits the account setup icon", async () => {
+  const emailScreenPath = fileURLToPath(new URL("../client/EmailScreen.tsx", import.meta.url));
+  const settingsPath = fileURLToPath(new URL("../client/SettingsScreen.tsx", import.meta.url));
+  const indexPath = fileURLToPath(new URL("../index.client.tsx", import.meta.url));
+  const i18nPath = fileURLToPath(new URL("../client/i18n.ts", import.meta.url));
+  const [emailSource, settingsSource, indexSource, i18nSource] = await Promise.all([
+    readFile(emailScreenPath, "utf8"),
+    readFile(settingsPath, "utf8"),
+    readFile(indexPath, "utf8"),
+    readFile(i18nPath, "utf8"),
+  ]);
+
+  const toolbarStart = emailSource.indexOf("const renderUnifiedToolbar");
+  const toolbarEnd = emailSource.indexOf("const renderFolderTreeRow");
+  assert.ok(toolbarStart >= 0 && toolbarEnd > toolbarStart);
+  const toolbarSource = emailSource.slice(toolbarStart, toolbarEnd);
+  assert.ok(!toolbarSource.includes('name="UserPlus"'));
+  assert.ok(!toolbarSource.includes('t("app.addAccount")'));
+  const menuIdx = toolbarSource.indexOf('name="Menu"');
+  const getMessagesIdx = toolbarSource.indexOf('t("app.getMessages")');
+  assert.ok(
+    menuIdx >= 0 && getMessagesIdx > menuIdx,
+    "Compact Accounts drawer toggle must appear at the top-left of the toolbar",
+  );
+  assert.ok(toolbarSource.includes("setCompactDrawerOpen((v) => !v)"));
+
+  const folderPaneStart = emailSource.indexOf("const renderFolderPane");
+  assert.ok(folderPaneStart > toolbarEnd);
+  const folderPaneSource = emailSource.slice(folderPaneStart, emailSource.indexOf("const showAccountDot"));
+  assert.ok(folderPaneSource.includes('t("app.addAccount")'));
+  assert.ok(folderPaneSource.includes('t("app.close")'));
+
+  assert.ok(emailSource.includes("styles.compactDrawerOverlay"));
+  assert.ok(emailSource.includes("renderFolderPane({ inDrawer: true })"));
+  assert.ok(!emailSource.includes("styles.compactStrip"));
+  assert.ok(emailSource.includes("<EmailSettingsModal"));
+  assert.ok(
+    (emailSource.match(/<EmailSettingsModal/g) ?? []).length >= 4,
+    "EmailSettingsModal should be mounted in loading, error, empty, and main states",
+  );
+  assert.ok(emailSource.includes("setSettingsModalOpen(true)"));
+  assert.ok(!emailSource.includes('openScreen({ screenId: "settings" })'));
+  assert.ok(settingsSource.includes("<Modal"));
+  assert.ok(settingsSource.includes("export function EmailSettingsModal"));
+  assert.ok(settingsSource.includes("{open ? <EmailSettingsForm theme={theme} /> : null}"));
+  assert.ok(!indexSource.includes('id: "settings"'));
+  assert.ok(indexSource.includes('params: { settings: "1", nonce: String(Date.now()) }'));
+  assert.ok(i18nSource.includes('folderPaneTitle: "Accounts"'));
+  assert.ok(i18nSource.includes('folderPaneTitle: "账户"'));
+  assert.ok(i18nSource.includes('close: "Close"'));
+  assert.ok(i18nSource.includes('close: "关闭"'));
+});
