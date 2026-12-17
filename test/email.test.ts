@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,13 @@ import {
   pickNextMessageAfterDelete,
 } from "../client/messageSelection";
 import { SecretBox } from "../server/crypto";
+import {
+  buildEmailExportHtml,
+  extractPdfBlocksFromHtml,
+  renderEmailPdfBuffer,
+  resolveChromiumBrowser,
+  synthesizeEmlBuffer,
+} from "../server/export";
 import { extractEnvelopeReplyTo } from "../server/imap";
 import { parseRawEmail, sanitizeEmailHtml } from "../server/mime";
 import { Pop3Client } from "../server/pop3";
@@ -23,7 +31,12 @@ import { EmailService, sliceUtf8Buffer, type EmailEvent } from "../server/servic
 import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
 import { EmailSettings, type MessageSummary } from "../shared/contracts";
-import { makeSnippet, parseRecipientInput, resolveReplyRecipients } from "../shared/format";
+import {
+  buildExportFilename,
+  makeSnippet,
+  parseRecipientInput,
+  resolveReplyRecipients,
+} from "../shared/format";
 import {
   buildEmailHtmlDocument,
   htmlContainsImages,
@@ -3069,4 +3082,479 @@ test("Email settings and compact accounts drawer use host Modal and the toolbar 
     mailDetailSource.slice(emptyStart, isTrashStart).includes("{compactBackBar}"),
     "Compact MailDetail empty (!message) fallback state must keep the back button accessible",
   );
+});
+
+test("buildExportFilename sanitizes filenames, preserves CJK/surrogates, and falls back cleanly", () => {
+  assert.equal(
+    buildExportFilename("季度汇报: Q4/财务*报告?", "2026-12-17T08:00:00.000Z", "pdf"),
+    "季度汇报_ Q4_财务_报告_.pdf",
+  );
+  assert.equal(
+    buildExportFilename("  ../hello\r\nworld..  ", "2026-12-17T08:00:00.000Z", "eml"),
+    "_hello world.eml",
+  );
+  assert.equal(
+    buildExportFilename("   ...   ", "2026-12-17T08:00:00.000Z", "pdf"),
+    "email-20261217.pdf",
+  );
+  assert.equal(buildExportFilename("", "not-a-date", "eml"), "email.eml");
+
+  // Long subject ending on a UTF-16 surrogate pair must not split the surrogate pair
+  const emojiLong = `${"a".repeat(79)}😀tail`;
+  const truncated = buildExportFilename(emojiLong, "2026-12-17T08:00:00.000Z", "pdf");
+  assert.equal(truncated, `${"a".repeat(79)}.pdf`);
+});
+
+test("extractPdfBlocksFromHtml and renderEmailPdfBuffer generate valid PDFs with tracker/image privacy", async () => {
+  // 1x1 valid PNG data URI
+  const png1x1 =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const html = [
+    "<html><head><style>.hidden{color:red}</style></head><body>",
+    "<h1>项目周报 Weekly Report</h1>",
+    '<p>请查看 <a href="https://example.com/report?id=42&utm_source=newsletter&fbclid=abc">在线报告</a>。</p>',
+    '<img src="https://mailtrack.io/trace/open.gif" width="1" height="1" />',
+    `<img src="${png1x1}" alt="图表预览" />`,
+    "<ul><li>完成接口设计</li><li>通过单元测试</li></ul>",
+    "<blockquote>引用的历史回复内容</blockquote>",
+    "<table><tr><th>项目</th><th>状态</th></tr><tr><td>导出 PDF</td><td>已完成</td></tr></table>",
+    "<pre>const ok = true;</pre>",
+    "<hr />",
+    "</body></html>",
+  ].join("");
+
+  const blocksHidden = extractPdfBlocksFromHtml(html, { showImages: false, blockTrackers: true });
+  assert.ok(blocksHidden.some((b) => b.type === "heading" && b.text.includes("项目周报")));
+  assert.ok(
+    blocksHidden.some(
+      (b) =>
+        b.type === "paragraph" &&
+        b.text.includes("https://example.com/report?id=42") &&
+        !b.text.includes("utm_source") &&
+        !b.text.includes("fbclid"),
+    ),
+    "Tracking query parameters should be stripped from PDF links",
+  );
+  assert.ok(
+    !blocksHidden.some((b) => b.type === "image"),
+    "Images should not be embedded when showImages is false",
+  );
+  assert.ok(
+    !blocksHidden.some((b) => b.type === "paragraph" && b.text.includes("图表预览")),
+    "Image alt placeholders must not be injected when showImages is false",
+  );
+  assert.ok(blocksHidden.some((b) => b.type === "table" && b.rows.length === 2));
+  assert.ok(blocksHidden.some((b) => b.type === "blockquote"));
+  assert.ok(blocksHidden.some((b) => b.type === "code" && b.text.includes("const ok = true;")));
+
+  const blocksShown = extractPdfBlocksFromHtml(html, { showImages: true, blockTrackers: true });
+  assert.ok(
+    blocksShown.some((b) => b.type === "image"),
+    "Safe inline PNG data URI should be embedded when showImages is true",
+  );
+
+  const detail = {
+    id: "msg-pdf-1",
+    accountId: "acc1",
+    folder: "inbox" as const,
+    subject: "测试导出 PDF — Weekly Report",
+    from: { name: "张三", address: "zhangsan@example.com" },
+    replyTo: [{ name: "支持团队", address: "support@example.com" }],
+    to: [{ name: "李四", address: "lisi@example.com" }],
+    cc: [{ address: "cc@example.com" }],
+    date: "2026-12-17T08:30:00.000Z",
+    snippet: "项目周报",
+    read: true,
+    starred: false,
+    hasAttachments: true,
+    attachmentCount: 1,
+    size: 2048,
+    text: "项目周报纯文本备用内容",
+    html,
+    attachments: [
+      {
+        id: "att-1",
+        filename: "季度数据.xlsx",
+        contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        size: 12345,
+      },
+    ],
+    hasExternalImages: false,
+    externalImageOrigins: [],
+  };
+
+  const pdfZh = await renderEmailPdfBuffer(detail, {
+    locale: "zh-CN",
+    showImages: true,
+    blockTrackers: true,
+  });
+  assert.ok(pdfZh.length > 500, "PDF output should be non-trivial");
+  assert.equal(pdfZh.subarray(0, 5).toString("ascii"), "%PDF-");
+  assert.ok(pdfZh.subarray(pdfZh.length - 32).toString("ascii").includes("%%EOF"));
+
+  const pdfPlainEn = await renderEmailPdfBuffer(
+    { ...detail, html: null, text: "Hello world.\n\n> Quoted line 1\n> Quoted line 2", attachments: [] },
+    { locale: "en", showImages: false, blockTrackers: true },
+  );
+  assert.equal(pdfPlainEn.subarray(0, 5).toString("ascii"), "%PDF-");
+  assert.ok(pdfPlainEn.subarray(pdfPlainEn.length - 32).toString("ascii").includes("%%EOF"));
+
+  // Explicit pdf-lib fallback path sanity check (works even when no Chromium binary is installed)
+  const pdfLibFallback = await renderEmailPdfBuffer(detail, {
+    locale: "zh-CN",
+    showImages: false,
+    blockTrackers: true,
+    renderer: "pdf-lib",
+  });
+  assert.equal(pdfLibFallback.subarray(0, 5).toString("ascii"), "%PDF-");
+  assert.ok(pdfLibFallback.subarray(pdfLibFallback.length - 32).toString("ascii").includes("%%EOF"));
+});
+
+test("buildEmailExportHtml defaults to HTML layout, renders images only when loaded, and strips images/placeholders when not loaded", () => {
+  const png1x1 =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const detail = {
+    id: "msg-html-export",
+    accountId: "acc1",
+    folder: "inbox" as const,
+    subject: 'HTML 邮件 <script>alert("x")</script>',
+    from: { name: "Alice", address: "alice@example.com" },
+    to: [{ name: "Bob", address: "bob@example.com" }],
+    date: "2026-12-17T08:30:00.000Z",
+    snippet: "HTML body",
+    read: true,
+    starred: false,
+    hasAttachments: false,
+    attachmentCount: 0,
+    text: "PLAIN_TEXT_SHOULD_NOT_REPLACE_HTML",
+    html: [
+      '<html><head><style>.banner { background-color: #eff6ff; background-image: url("https://cdn.example.com/bg.png"); }</style></head><body>',
+      '<div class="banner" style="padding: 12px; color: #1d4ed8;"><h2>HTML 卡片标题</h2></div>',
+      '<p>查看 <a href="https://example.com/doc?id=7&utm_medium=email">详情</a></p>',
+      '<img src="https://cdn.example.com/photo.png" alt="远程图片说明" />',
+      `<img src="${png1x1}" alt="内联图片说明" />`,
+      '<img src="https://mailtrack.io/trace/open.gif" width="1" height="1" />',
+      '<noscript><img src="https://tracker.example.com/pixel.gif" width="1" height="1" /></noscript>',
+      "<script>window.__xss = 1;</script>",
+      "</body></html>",
+    ].join(""),
+    attachments: [],
+    hasExternalImages: true,
+    externalImageOrigins: ["https://cdn.example.com/"],
+  };
+
+  // 1. Default (showImages omitted / false): HTML format preserved, ZERO images and ZERO alt placeholders
+  const htmlWithoutImages = buildEmailExportHtml(detail, { locale: "zh-CN", blockTrackers: true });
+  assert.ok(htmlWithoutImages.includes("HTML 卡片标题"), "Should use HTML body by default");
+  assert.ok(htmlWithoutImages.includes("background-color: #eff6ff"), "Should preserve HTML CSS styling");
+  assert.ok(
+    !htmlWithoutImages.includes("PLAIN_TEXT_SHOULD_NOT_REPLACE_HTML"),
+    "Should prefer HTML over plain text when HTML exists",
+  );
+  assert.ok(htmlWithoutImages.includes("img-src 'none'"), "CSP must block all images when not loaded");
+  assert.ok(!/<img\b/i.test(htmlWithoutImages), "All <img> tags must be stripped when showImages is false");
+  assert.ok(!htmlWithoutImages.includes("cdn.example.com/photo.png"));
+  assert.ok(!htmlWithoutImages.includes("cdn.example.com/bg.png"));
+  assert.ok(!htmlWithoutImages.includes("data:image/png"));
+  assert.ok(!htmlWithoutImages.includes("远程图片说明"), "Must not inject remote image alt placeholder");
+  assert.ok(!htmlWithoutImages.includes("内联图片说明"), "Must not inject inline image alt placeholder");
+  assert.ok(!htmlWithoutImages.includes("paseo-img-alt"));
+  assert.ok(!htmlWithoutImages.includes("utm_medium"));
+  assert.ok(!htmlWithoutImages.includes("<script>"), "Active scripts must be stripped/escaped");
+  assert.ok(!htmlWithoutImages.includes("tracker.example.com/pixel.gif"));
+
+  // 2. When images ARE loaded (showImages: true): legitimate inline & remote images kept, trackers still blocked
+  const htmlWithImages = buildEmailExportHtml(detail, {
+    locale: "zh-CN",
+    showImages: true,
+    blockTrackers: true,
+  });
+  assert.ok(htmlWithImages.includes("img-src data: https: http:"));
+  assert.ok(htmlWithImages.includes("https://cdn.example.com/photo.png"), "Loaded remote image must be rendered");
+  assert.ok(htmlWithImages.includes("https://cdn.example.com/bg.png"), "Loaded CSS background image must be rendered");
+  assert.ok(htmlWithImages.includes(png1x1), "Loaded inline data image must be rendered");
+  assert.ok(!htmlWithImages.includes("mailtrack.io"), "Tracking pixel must remain blocked");
+  assert.ok(!htmlWithImages.includes("tracker.example.com/pixel.gif"), "Noscript tracker must be stripped");
+
+  // 3. Plain-text-only email falls back cleanly to semantic HTML
+  const htmlFromPlain = buildEmailExportHtml(
+    { ...detail, html: null, text: "First line\n\n> Quoted reply" },
+    { locale: "en", showImages: false },
+  );
+  assert.ok(htmlFromPlain.includes("First line"));
+  assert.ok(htmlFromPlain.includes("Quoted reply"));
+  assert.ok(htmlFromPlain.includes("paseo-pdf-plain-quote"));
+});
+
+test("renderEmailPdfBuffer renders HTML with remote images only when showImages is true and makes zero image requests when false", async () => {
+  const pngBuf = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC",
+    "base64",
+  );
+  let photoHits = 0;
+  let trackerHits = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/photo.png") {
+      photoHits += 1;
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(pngBuf);
+      return;
+    }
+    if (req.url === "/track/open.gif") {
+      trackerHits += 1;
+      res.writeHead(200, { "Content-Type": "image/gif" });
+      res.end(Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const detail = {
+      id: "msg-pdf-remote",
+      accountId: "acc1",
+      folder: "inbox" as const,
+      subject: "图片渲染测试",
+      from: { name: "Sender", address: "sender@example.com" },
+      to: [{ name: "Receiver", address: "receiver@example.com" }],
+      date: "2026-12-17T09:00:00.000Z",
+      snippet: "HTML with remote image",
+      read: true,
+      starred: false,
+      hasAttachments: false,
+      attachmentCount: 0,
+      text: "Plain fallback text",
+      html: [
+        '<div style="background:#f8fafc;border:1px solid #cbd5e1;padding:12px;border-radius:6px;">',
+        '<h2 style="color:#0f172a;">HTML 样式正文</h2>',
+        `<img src="${baseUrl}/photo.png" alt="产品截图" width="40" height="40" />`,
+        `<img src="${baseUrl}/track/open.gif" width="1" height="1" />`,
+        "</div>",
+      ].join(""),
+      attachments: [],
+      hasExternalImages: true,
+      externalImageOrigins: [],
+    };
+
+    // 1. Images NOT loaded -> zero HTTP requests and zero embedded image XObjects
+    photoHits = 0;
+    trackerHits = 0;
+    const pdfNoImages = await renderEmailPdfBuffer(detail, {
+      locale: "zh-CN",
+      showImages: false,
+      blockTrackers: true,
+    });
+    assert.equal(pdfNoImages.subarray(0, 5).toString("ascii"), "%PDF-");
+    assert.equal(photoHits, 0, "Must not fetch remote image when showImages is false");
+    assert.equal(trackerHits, 0, "Must not fetch tracker pixel when showImages is false");
+    assert.equal(
+      pdfNoImages.includes("/Subtype /Image"),
+      false,
+      "PDF exported without loaded images must not embed image objects",
+    );
+
+    // 2. Images ARE loaded -> fetches & embeds legitimate remote image, blocks tracker pixel
+    photoHits = 0;
+    trackerHits = 0;
+    const pdfWithImages = await renderEmailPdfBuffer(detail, {
+      locale: "zh-CN",
+      showImages: true,
+      blockTrackers: true,
+    });
+    assert.equal(pdfWithImages.subarray(0, 5).toString("ascii"), "%PDF-");
+    assert.equal(photoHits, 1, "Must fetch legitimate remote image when showImages is true");
+    assert.equal(trackerHits, 0, "Must still block 1x1 tracking pixel when blockTrackers is true");
+    assert.equal(
+      pdfWithImages.includes("/Subtype /Image"),
+      true,
+      "PDF exported with loaded images must embed rendered image objects",
+    );
+
+    // 3. Also verify pdf-lib fallback obeys the exact same image rules
+    photoHits = 0;
+    const pdfLibNoImg = await renderEmailPdfBuffer(detail, {
+      locale: "zh-CN",
+      showImages: false,
+      blockTrackers: true,
+      renderer: "pdf-lib",
+    });
+    assert.equal(photoHits, 0);
+    assert.equal(pdfLibNoImg.includes("/Subtype /Image"), false);
+
+    photoHits = 0;
+    const pdfLibWithImg = await renderEmailPdfBuffer(detail, {
+      locale: "zh-CN",
+      showImages: true,
+      blockTrackers: true,
+      renderer: "pdf-lib",
+    });
+    assert.equal(photoHits, 1);
+    assert.equal(pdfLibWithImg.includes("/Subtype /Image"), true);
+
+    // Sanity check that Chromium was resolved on hosts that have it
+    if (resolveChromiumBrowser()) {
+      assert.ok(pdfWithImages.length > 0);
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test("EmailService.exportMessage exports raw EML, synthesizes EML fallback for drafts, and exports PDF", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-export-"));
+  const rawPop3 = [
+    "From: Alice <alice@example.com>",
+    "To: Bob <bob@example.com>",
+    "Subject: =?UTF-8?B?5rWL6K+V5a+85Ye6?=",
+    "Date: Thu, 17 Dec 2026 08:00:00 +0000",
+    "Message-ID: <export-raw-1@example.com>",
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    "Hello from raw EML export!",
+    "",
+  ].join("\r\n");
+
+  const pop3 = await startMockPop3Server([{ uid: "exp-uid-1", raw: rawPop3 }]);
+  const smtp = await startMockSmtpServer();
+
+  try {
+    const service = new EmailService({ dataDir: dir });
+    const account = await service.saveAccount({
+      email: "bob@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    await service.syncAccounts({ accountId: account.id, notify: false });
+    const list = await service.listMessages({ folder: "inbox", accountId: account.id });
+    assert.equal(list.messages.length, 1);
+    const syncedMsg = list.messages[0];
+
+    // 1. Export synced message as EML -> exact raw bytes preserved
+    const emlExport = await service.exportMessage({
+      accountId: account.id,
+      id: syncedMsg.id,
+      format: "eml",
+    });
+    assert.equal(emlExport.contentType, "message/rfc822");
+    assert.equal(emlExport.filename, "测试导出.eml");
+    assert.ok(emlExport.contentBase64);
+    const decodedEml = Buffer.from(emlExport.contentBase64, "base64").toString("utf8");
+    assert.equal(decodedEml, rawPop3);
+    assert.equal(emlExport.size, Buffer.byteLength(rawPop3, "utf8"));
+
+    // 2. Export synced message as PDF -> valid PDF binary
+    const pdfExport = await service.exportMessage({
+      accountId: account.id,
+      id: syncedMsg.id,
+      format: "pdf",
+      locale: "zh-CN",
+    });
+    assert.equal(pdfExport.contentType, "application/pdf");
+    assert.equal(pdfExport.filename, "测试导出.pdf");
+    assert.ok(pdfExport.contentBase64);
+    const pdfBuf = Buffer.from(pdfExport.contentBase64, "base64");
+    assert.equal(pdfBuf.subarray(0, 5).toString("ascii"), "%PDF-");
+    assert.equal(pdfExport.size, pdfBuf.length);
+
+    // 3. Export local draft (no cached raw .eml) as EML -> synthesized RFC 5322 with attachments
+    const draft = await service.saveDraft({
+      accountId: account.id,
+      to: ["carol@example.com"],
+      cc: ["dave@example.com"],
+      subject: "Draft Export Check",
+      text: "Draft body line 1\nDraft body line 2",
+      attachments: [
+        {
+          filename: "notes.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("attachment hello", "utf8").toString("base64"),
+        },
+      ],
+    });
+
+    const draftEmlExport = await service.exportMessage({
+      accountId: account.id,
+      id: draft.id,
+      format: "eml",
+    });
+    assert.equal(draftEmlExport.filename, "Draft Export Check.eml");
+    assert.equal(draftEmlExport.contentType, "message/rfc822");
+    assert.ok(draftEmlExport.contentBase64);
+    const parsedDraftEml = await parseRawEmail(Buffer.from(draftEmlExport.contentBase64, "base64"));
+    assert.equal(parsedDraftEml.subject, "Draft Export Check");
+    assert.equal(parsedDraftEml.to[0]?.address, "carol@example.com");
+    assert.equal(parsedDraftEml.cc[0]?.address, "dave@example.com");
+    assert.ok(parsedDraftEml.text.includes("Draft body line 1"));
+    assert.equal(parsedDraftEml.attachments.length, 1);
+    assert.equal(parsedDraftEml.attachments[0]?.meta.filename, "notes.txt");
+    assert.equal(parsedDraftEml.attachments[0]?.content.toString("utf8"), "attachment hello");
+
+    // Direct synthesizeEmlBuffer sanity check
+    const detail = await service.getMessage(account.id, draft.id);
+    const synthesized = await synthesizeEmlBuffer(detail);
+    assert.ok(synthesized.toString("utf8").includes("Subject: Draft Export Check"));
+
+    // 4. Unknown message rejects cleanly
+    await assert.rejects(
+      () => service.exportMessage({ accountId: account.id, id: "missing-id", format: "pdf" }),
+      /Message not found/,
+    );
+
+    service.dispose();
+  } finally {
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("toolbar export controls for PDF and EML are wired across detail, batch pane, server, and i18n", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [mailDetailSource, selectedPaneSource, emailScreenSource, indexServerSource, i18nSource] =
+    await Promise.all([
+      readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+      readFile(join(rootDir, "client/SelectedMessagesPane.tsx"), "utf8"),
+      readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+      readFile(join(rootDir, "index.server.ts"), "utf8"),
+      readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+    ]);
+
+  assert.ok(indexServerSource.includes("server.handle(exportMessageRpc"));
+
+  // MailDetail action bar export dropdown + synchronous messageKey scoping
+  assert.ok(mailDetailSource.includes("useRpc(exportMessageRpc)"));
+  assert.ok(mailDetailSource.includes("const exportMenuOpen = messageKey !== null && exportMenuMessageKey === messageKey;"));
+  assert.ok(mailDetailSource.includes('t("mail.export")'));
+  assert.ok(mailDetailSource.includes('t("mail.exportPdf")'));
+  assert.ok(mailDetailSource.includes('t("mail.exportEml")'));
+  assert.ok(mailDetailSource.includes('handleExportFormat("pdf")'));
+  assert.ok(mailDetailSource.includes('handleExportFormat("eml")'));
+
+  // SelectedMessagesPane batch toolbar export dropdown + EmailScreen wiring
+  assert.ok(selectedPaneSource.includes('onBatchExport("pdf")'));
+  assert.ok(selectedPaneSource.includes('onBatchExport("eml")'));
+  assert.ok(emailScreenSource.includes("useRpc(exportMessageRpc)"));
+  assert.ok(emailScreenSource.includes("batchExportMutation"));
+
+  // English & Chinese translations
+  assert.ok(i18nSource.includes('exportPdf: "Export as PDF"'));
+  assert.ok(i18nSource.includes('exportEml: "Export as EML"'));
+  assert.ok(i18nSource.includes('exportPdf: "导出为 PDF"'));
+  assert.ok(i18nSource.includes('exportEml: "导出为 EML"'));
 });

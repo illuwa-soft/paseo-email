@@ -2,16 +2,18 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { FolderId, MessageSummary } from "../shared/contracts";
+import type { ExportFormat, FolderId, MessageSummary } from "../shared/contracts";
 import { formatAddressShort, formatShortDate } from "../shared/format";
 import { useEmailTranslation } from "./i18n";
 import { useRowHover } from "./MessageListRow";
 
 interface ActionBtnProps {
   icon: string;
+  trailingIcon?: string;
   label: string;
   showLabel?: boolean;
   color?: string;
+  active?: boolean;
   danger?: boolean;
   disabled?: boolean;
   theme: PluginHostProps["theme"];
@@ -20,9 +22,11 @@ interface ActionBtnProps {
 
 function BatchActionButton({
   icon,
+  trailingIcon,
   label,
   showLabel = true,
   color,
+  active,
   danger,
   disabled,
   theme,
@@ -30,7 +34,11 @@ function BatchActionButton({
 }: ActionBtnProps) {
   const [hovered, setHovered] = useState(false);
   const fontSizeSm = theme.fontSize?.sm ?? 12;
-  const fgColor = danger ? theme.colors.statusDanger : (color ?? theme.colors.foreground);
+  const fgColor = danger
+    ? theme.colors.statusDanger
+    : active
+      ? theme.colors.accent
+      : (color ?? theme.colors.foreground);
 
   return (
     <Pressable
@@ -44,12 +52,14 @@ function BatchActionButton({
         styles.actionBtn,
         {
           backgroundColor:
-            pressed || hovered ? theme.colors.surface2 : theme.colors.surface0,
+            pressed || hovered || active ? theme.colors.surface2 : theme.colors.surface0,
           borderColor: danger
             ? theme.colors.statusDanger
-            : hovered
-              ? theme.colors.foregroundMuted
-              : theme.colors.border,
+            : active
+              ? theme.colors.accent
+              : hovered
+                ? theme.colors.foregroundMuted
+                : theme.colors.border,
           opacity: disabled ? 0.5 : 1,
         },
       ]}
@@ -60,13 +70,14 @@ function BatchActionButton({
           numberOfLines={1}
           style={{
             fontSize: fontSizeSm - 1,
-            fontWeight: danger ? "600" : "500",
+            fontWeight: active || danger ? "600" : "500",
             color: fgColor,
           }}
         >
           {label}
         </Text>
       )}
+      {trailingIcon ? <Icon name={trailingIcon} size={11} color={fgColor} /> : null}
     </Pressable>
   );
 }
@@ -245,6 +256,8 @@ export interface SelectedMessagesPaneProps {
   onBatchMoveTrash: () => void;
   onBatchRestore: () => void;
   onBatchDeleteForever: () => void;
+  onBatchExport: (format: ExportFormat) => void;
+  exporting?: boolean;
 }
 
 export function SelectedMessagesPane({
@@ -267,9 +280,14 @@ export function SelectedMessagesPane({
   onBatchMoveTrash,
   onBatchRestore,
   onBatchDeleteForever,
+  onBatchExport,
+  exporting = false,
 }: SelectedMessagesPaneProps) {
   const { t, locale } = useEmailTranslation();
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [actionBarWidth, setActionBarWidth] = useState(0);
+  const [exportBtnX, setExportBtnX] = useState(0);
 
   const selectionSignature = useMemo(
     () => messages.map((m) => `${m.accountId}:${m.id}:${m.folder}`).join(","),
@@ -278,6 +296,7 @@ export function SelectedMessagesPane({
 
   useEffect(() => {
     setConfirmDelete(false);
+    setExportMenuOpen(false);
   }, [selectionSignature, folder]);
 
   const fontSizeSm = theme.fontSize?.sm ?? 12;
@@ -344,6 +363,7 @@ export function SelectedMessagesPane({
             borderBottomColor: theme.colors.border,
             paddingHorizontal: compact ? 12 : 16,
             paddingVertical: compact ? 10 : 12,
+            zIndex: exportMenuOpen ? 30 : 1,
           },
         ]}
       >
@@ -420,7 +440,10 @@ export function SelectedMessagesPane({
           </View>
         </View>
 
-        <View style={styles.actionBar}>
+        <View
+          onLayout={(e) => setActionBarWidth(e.nativeEvent.layout.width)}
+          style={[styles.actionBar, { zIndex: exportMenuOpen ? 30 : 1 }]}
+        >
           <BatchActionButton
             icon="Star"
             label={allStarred ? t("mail.unstar") : t("mail.star")}
@@ -452,6 +475,92 @@ export function SelectedMessagesPane({
               onPress={() => onBatchRead(false)}
             />
           )}
+
+          <View
+            onLayout={(e) => setExportBtnX(e.nativeEvent.layout.x)}
+            style={styles.exportWrap}
+          >
+            <BatchActionButton
+              icon="Download"
+              trailingIcon="ChevronDown"
+              label={exporting ? t("mail.exporting") : t("mail.export")}
+              showLabel={showActionLabels}
+              active={exportMenuOpen}
+              disabled={busy || exporting || messages.length === 0}
+              theme={theme}
+              onPress={() => setExportMenuOpen((v) => !v)}
+            />
+            {exportMenuOpen && (
+              <View
+                style={[
+                  styles.exportDropdown,
+                  actionBarWidth > 0 && exportBtnX + 180 > actionBarWidth
+                    ? styles.exportDropdownRight
+                    : styles.exportDropdownLeft,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.exportPdf")}
+                  onPress={() => {
+                    setExportMenuOpen(false);
+                    onBatchExport("pdf");
+                  }}
+                  style={({ pressed }) => [
+                    styles.exportMenuItem,
+                    pressed && { backgroundColor: theme.colors.surface2 },
+                  ]}
+                >
+                  <Icon name="FileText" size={14} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      fontSize: fontSizeSm,
+                      fontWeight: "500",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {t("mail.exportPdf")}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>.pdf</Text>
+                </Pressable>
+                <View
+                  style={[styles.exportMenuDivider, { backgroundColor: theme.colors.border }]}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.exportEml")}
+                  onPress={() => {
+                    setExportMenuOpen(false);
+                    onBatchExport("eml");
+                  }}
+                  style={({ pressed }) => [
+                    styles.exportMenuItem,
+                    pressed && { backgroundColor: theme.colors.surface2 },
+                  ]}
+                >
+                  <Icon name="FileCode2" size={14} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      fontSize: fontSizeSm,
+                      fontWeight: "500",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {t("mail.exportEml")}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>.eml</Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
 
           {isTrash ? (
             <>
@@ -558,6 +667,15 @@ export function SelectedMessagesPane({
         </View>
       </View>
 
+      {exportMenuOpen && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("app.cancel")}
+          onPress={() => setExportMenuOpen(false)}
+          style={styles.exportBackdrop}
+        />
+      )}
+
       <FlatList
         data={messages}
         extraData={listExtraData}
@@ -578,6 +696,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     minHeight: 0,
+    position: "relative",
   },
   headerPane: {
     borderBottomWidth: 1,
@@ -624,6 +743,45 @@ const styles = StyleSheet.create({
     height: 27,
     borderRadius: 4,
     borderWidth: 1,
+  },
+  exportWrap: {
+    position: "relative",
+    zIndex: 40,
+  },
+  exportBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 20,
+  },
+  exportDropdown: {
+    position: "absolute",
+    top: 31,
+    minWidth: 172,
+    borderRadius: 6,
+    borderWidth: 1,
+    paddingVertical: 4,
+    zIndex: 50,
+    shadowColor: "#000000",
+    shadowOpacity: 0.16,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 6,
+  },
+  exportDropdownLeft: {
+    left: 0,
+  },
+  exportDropdownRight: {
+    right: 0,
+  },
+  exportMenuItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  exportMenuDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginVertical: 2,
   },
   primaryDangerBtn: {
     flexDirection: "row",

@@ -1,4 +1,4 @@
-import type { EmailAddress } from "./contracts";
+import type { EmailAddress, ExportFormat } from "./contracts";
 
 export function formatAddressShort(addr: EmailAddress): string {
   const name = addr.name?.trim();
@@ -227,4 +227,44 @@ export function avatarColorForAddress(address: string): string {
     hash = (hash * 31 + address.charCodeAt(i)) | 0;
   }
   return palette[Math.abs(hash) % palette.length];
+}
+
+export function buildExportFilename(
+  subject: string,
+  dateIso: string | undefined,
+  format: ExportFormat,
+): string {
+  const ext = format === "pdf" ? ".pdf" : ".eml";
+  const cleaned = subject
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[/\\:*?"<>|]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
+
+  let stem = cleaned;
+  const maxStemLen = 80;
+  if (stem.length > maxStemLen) {
+    let end = maxStemLen;
+    const lastCode = stem.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+    stem = stem.slice(0, end).replace(/[\s.]+$/g, "");
+  }
+
+  if (!stem || stem === "." || stem === "..") {
+    const parsedDate = dateIso ? new Date(dateIso) : null;
+    if (parsedDate && !Number.isNaN(parsedDate.getTime())) {
+      const y = parsedDate.getFullYear();
+      const m = String(parsedDate.getMonth() + 1).padStart(2, "0");
+      const d = String(parsedDate.getDate()).padStart(2, "0");
+      stem = `email-${y}${m}${d}`;
+    } else {
+      stem = "email";
+    }
+  }
+
+  return `${stem}${ext}`;
 }

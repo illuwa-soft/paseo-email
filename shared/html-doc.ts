@@ -134,6 +134,8 @@ const LINK_INTERCEPT_SCRIPT = `<script>
 export interface BuildEmailHtmlOptions {
   showImages?: boolean;
   blockTrackers?: boolean;
+  includeLinkInterceptor?: boolean;
+  preserveImageAlt?: boolean;
 }
 
 export interface TrackerSanitizeResult {
@@ -143,6 +145,17 @@ export interface TrackerSanitizeResult {
   blockedTotal: number;
   hasRemainingImages: boolean;
   remainingExternalImageOrigins: string[];
+}
+
+export interface PreparedEmailHtmlBody {
+  headStyles: string[];
+  bodyHtml: string;
+  hasWrapperStyling: boolean;
+  blockedPixels: number;
+  cleanedLinks: number;
+  blockedTotal: number;
+  hasImages: boolean;
+  externalImageOrigins: string[];
 }
 
 export interface PreparedEmailHtmlDocument {
@@ -802,6 +815,7 @@ function processHtmlImages(
   html: string,
   strip: boolean,
   origins?: Set<string>,
+  preserveAlt = true,
 ): { html: string; hasImages: boolean } {
   const out: string[] = [];
   let hasImages = false;
@@ -876,6 +890,22 @@ function processHtmlImages(
       continue;
     }
 
+    // Handle <source> tags (e.g. inside <picture>) when stripping images
+    if (tagName === "source") {
+      const hasMediaSrc = attrs.some(
+        (attr) =>
+          (attr.name === "src" || attr.name === "srcset") && attr.hasValue && attr.value.trim().length > 0,
+      );
+      if (hasMediaSrc) {
+        hasImages = true;
+        if (!strip && !origins) return { html, hasImages: true };
+        if (strip) {
+          i = tagEnd;
+          continue;
+        }
+      }
+    }
+
     // Handle <img> tags (preserve alt text as a safe inline fallback when stripping)
     if (tagName === "img") {
       hasImages = true;
@@ -891,7 +921,7 @@ function processHtmlImages(
           }
         }
       }
-      if (strip) {
+      if (strip && preserveAlt) {
         const altAttr = attrs.find((attr) => attr.name === "alt" && attr.hasValue);
         const altText = altAttr ? altAttr.value.trim() : "";
         if (altText.length > 0) {
@@ -1190,33 +1220,14 @@ export function htmlContainsImages(bodyHtml: string): boolean {
   return processHtmlImages(bodyContent, false).hasImages;
 }
 
-export function prepareEmailHtmlDocument(
+export function prepareEmailHtmlBody(
   bodyHtml: string,
-  colors: EmailHtmlThemeColors,
-  options?: BuildEmailHtmlOptions,
-): PreparedEmailHtmlDocument {
+  options?: Pick<BuildEmailHtmlOptions, "showImages" | "blockTrackers" | "preserveImageAlt">,
+): PreparedEmailHtmlBody {
   const showImages = options?.showImages ?? true;
   const blockTrackers = options?.blockTrackers ?? false;
+  const preserveImageAlt = options?.preserveImageAlt ?? true;
   const { headStyles, bodyContent, hasWrapperStyling } = extractDocumentParts(bodyHtml);
-
-  const safeSurface0 = sanitizeCssColor(colors.surface0, "#ffffff");
-  const safeForeground = sanitizeCssColor(colors.foreground, "#1f2937");
-  const safeMuted = sanitizeCssColor(colors.foregroundMuted, "#6b7280");
-  const safeBorder = sanitizeCssColor(colors.border, "#e5e7eb");
-  const safeAccent = sanitizeCssColor(colors.accent, "#2563eb");
-
-  const dark = isHexDark(safeSurface0);
-  const hasExplicitStyling =
-    hasWrapperStyling ||
-    headStyles.length > 0 ||
-    /<(?:table|style)\b|bgcolor=|background(?:-color)?:/i.test(bodyContent);
-  const bg = hasExplicitStyling ? "#ffffff" : safeSurface0;
-  const fg = hasExplicitStyling ? "#1f2937" : safeForeground;
-  const muted = hasExplicitStyling ? "#6b7280" : safeMuted;
-  const border = hasExplicitStyling ? "#e5e7eb" : safeBorder;
-  const link = safeAccent;
-  const cardPadding = hasExplicitStyling && dark ? "16px" : "2px 0";
-  const cardRadius = hasExplicitStyling && dark ? "10px" : "0";
 
   let workingHeadStyles = headStyles;
   let workingBodyContent = bodyContent;
@@ -1264,12 +1275,61 @@ export function prepareEmailHtmlDocument(
       });
   const finalBodyContent = showImages
     ? workingBodyContent
-    : processHtmlImages(workingBodyContent, true).html;
-  const extraHeadStyles = finalHeadStyles.length > 0 ? `\n${finalHeadStyles.join("\n")}` : "";
+    : processHtmlImages(workingBodyContent, true, undefined, preserveImageAlt).html;
+
+  return {
+    headStyles: finalHeadStyles,
+    bodyHtml: finalBodyContent,
+    hasWrapperStyling,
+    blockedPixels,
+    cleanedLinks,
+    blockedTotal: blockedPixels + cleanedLinks,
+    hasImages,
+    externalImageOrigins: Array.from(origins),
+  };
+}
+
+export function prepareEmailHtmlDocument(
+  bodyHtml: string,
+  colors: EmailHtmlThemeColors,
+  options?: BuildEmailHtmlOptions,
+): PreparedEmailHtmlDocument {
+  const showImages = options?.showImages ?? true;
+  const blockTrackers = options?.blockTrackers ?? false;
+  const includeLinkInterceptor = options?.includeLinkInterceptor ?? true;
+  const preserveImageAlt = options?.preserveImageAlt ?? true;
+  const prepared = prepareEmailHtmlBody(bodyHtml, {
+    showImages,
+    blockTrackers,
+    preserveImageAlt,
+  });
+
+  const safeSurface0 = sanitizeCssColor(colors.surface0, "#ffffff");
+  const safeForeground = sanitizeCssColor(colors.foreground, "#1f2937");
+  const safeMuted = sanitizeCssColor(colors.foregroundMuted, "#6b7280");
+  const safeBorder = sanitizeCssColor(colors.border, "#e5e7eb");
+  const safeAccent = sanitizeCssColor(colors.accent, "#2563eb");
+
+  const dark = isHexDark(safeSurface0);
+  const hasExplicitStyling =
+    prepared.hasWrapperStyling ||
+    prepared.headStyles.length > 0 ||
+    /<(?:table|style)\b|bgcolor=|background(?:-color)?:/i.test(prepared.bodyHtml);
+  const bg = hasExplicitStyling ? "#ffffff" : safeSurface0;
+  const fg = hasExplicitStyling ? "#1f2937" : safeForeground;
+  const muted = hasExplicitStyling ? "#6b7280" : safeMuted;
+  const border = hasExplicitStyling ? "#e5e7eb" : safeBorder;
+  const link = safeAccent;
+  const cardPadding = hasExplicitStyling && dark ? "16px" : "2px 0";
+  const cardRadius = hasExplicitStyling && dark ? "10px" : "0";
+
+  const extraHeadStyles = prepared.headStyles.length > 0 ? `\n${prepared.headStyles.join("\n")}` : "";
   const referrerMeta = blockTrackers ? `\n<meta name="referrer" content="no-referrer" />` : "";
   const hideImagesStyle = showImages
     ? ""
     : `\n  img { display: none !important; }\n  .paseo-img-alt { color: ${muted}; font-size: 12px; }\n  a .paseo-img-alt { color: inherit; }`;
+
+  const scriptBlock = includeLinkInterceptor ? `\n${LINK_INTERCEPT_SCRIPT}` : "";
 
   const html = `<!doctype html>
 <html>
@@ -1313,18 +1373,17 @@ export function prepareEmailHtmlDocument(
 </style>${extraHeadStyles}
 </head>
 <body>
-<div class="paseo-mail-root">${finalBodyContent}</div>
-${LINK_INTERCEPT_SCRIPT}
+<div class="paseo-mail-root">${prepared.bodyHtml}</div>${scriptBlock}
 </body>
 </html>`;
 
   return {
     html,
-    blockedPixels,
-    cleanedLinks,
-    blockedTotal: blockedPixels + cleanedLinks,
-    hasImages,
-    externalImageOrigins: Array.from(origins),
+    blockedPixels: prepared.blockedPixels,
+    cleanedLinks: prepared.cleanedLinks,
+    blockedTotal: prepared.blockedTotal,
+    hasImages: prepared.hasImages,
+    externalImageOrigins: prepared.externalImageOrigins,
   };
 }
 

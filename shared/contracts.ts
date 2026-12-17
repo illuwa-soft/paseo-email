@@ -8,6 +8,7 @@ export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
 export const LayoutModeSchema = z.enum(["classic", "vertical"]);
 export const MessageListStyleSchema = z.enum(["table", "cards"]);
 export const MailFormatSchema = z.enum(["html", "txt", "eml"]);
+export const ExportFormatSchema = z.enum(["pdf", "eml"]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -22,6 +23,7 @@ export type StoredFolder = z.infer<typeof StoredFolderSchema>;
 export type LayoutMode = z.infer<typeof LayoutModeSchema>;
 export type MessageListStyle = z.infer<typeof MessageListStyleSchema>;
 export type MailFormat = z.infer<typeof MailFormatSchema>;
+export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 
 export const FolderCountsSchema = z.object({
   inboxUnread: z.number().int().nonnegative(),
@@ -331,6 +333,26 @@ export const getAttachmentRpc = defineRpc({
     messageId: z.string(),
     attachmentId: z.string(),
     saveToDownloads: z.boolean().optional(),
+  }),
+  output: z.object({
+    filename: z.string(),
+    contentType: z.string(),
+    size: z.number().int().nonnegative(),
+    savedPath: z.string().optional(),
+    contentBase64: z.string().optional(),
+  }),
+});
+
+export const exportMessageRpc = defineRpc({
+  name: "email.messages.export",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string(),
+    format: ExportFormatSchema,
+    saveToDownloads: z.boolean().optional(),
+    showImages: z.boolean().optional(),
+    blockTrackers: z.boolean().optional(),
+    locale: z.string().optional(),
   }),
   output: z.object({
     filename: z.string(),

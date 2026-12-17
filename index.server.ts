@@ -6,6 +6,7 @@ import {
   emailEventsSub,
   EmailSettings,
   emptyTrashRpc,
+  exportMessageRpc,
   getAttachmentRpc,
   getMessageRawRpc,
   getMessageRpc,
@@ -87,6 +88,8 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   server.handle(getAttachmentRpc, async (input) => service.getAttachment(input));
+
+  server.handle(exportMessageRpc, async (input) => service.exportMessage(input));
 
   server.handle(emailEventsSub, (_input, context) => {
     const unsubscribe = service.subscribe((event) => {

@@ -8,14 +8,16 @@ import type {
   AccountPublic,
   AttachmentMeta,
   EmailAddress,
+  ExportFormat,
   FolderId,
   MessageDetail,
   MessageSummary,
   OutgoingAttachment,
   StoredFolder,
 } from "../shared/contracts";
-import { formatAddressShort, makeSnippet } from "../shared/format";
+import { buildExportFilename, formatAddressShort, makeSnippet } from "../shared/format";
 import { ACCOUNT_COLORS, classifyMailError, detectConfigForEmail } from "../shared/presets";
+import { renderEmailPdfBuffer, synthesizeEmlBuffer, type ExportAttachmentInput } from "./export";
 import {
   deleteImapMessagePermanently,
   deleteImapMessagesBatch,
@@ -364,11 +366,10 @@ export class EmailService {
     });
   }
 
-  async getMessageRaw(
+  private async loadOrFetchRawMessage(
     accountId: string,
     id: string,
-    options?: { full?: boolean; maxBytes?: number },
-  ): Promise<{ raw: string; size: number; truncated: boolean; available: boolean }> {
+  ): Promise<{ summary: MessageSummary; rawBuf: Buffer | null }> {
     const idx = await this.storage.loadAccountIndex(accountId);
     const summary = idx.messages.find((m) => m.id === id);
     if (!summary) {
@@ -417,6 +418,16 @@ export class EmailService {
         }
       }
     }
+
+    return { summary, rawBuf };
+  }
+
+  async getMessageRaw(
+    accountId: string,
+    id: string,
+    options?: { full?: boolean; maxBytes?: number },
+  ): Promise<{ raw: string; size: number; truncated: boolean; available: boolean }> {
+    const { rawBuf } = await this.loadOrFetchRawMessage(accountId, id);
 
     if (!rawBuf) {
       return { raw: "", size: 0, truncated: false, available: false };
@@ -1440,6 +1451,100 @@ export class EmailService {
     return {
       filename: meta.filename,
       contentType: meta.contentType,
+      size: buffer.length,
+      contentBase64: buffer.toString("base64"),
+    };
+  }
+
+  async exportMessage(input: {
+    accountId: string;
+    id: string;
+    format: ExportFormat;
+    saveToDownloads?: boolean;
+    showImages?: boolean;
+    blockTrackers?: boolean;
+    locale?: string;
+  }): Promise<{
+    filename: string;
+    contentType: string;
+    size: number;
+    savedPath?: string;
+    contentBase64?: string;
+  }> {
+    let buffer: Buffer;
+    let contentType: string;
+    let subject: string;
+    let dateIso: string;
+
+    if (input.format === "eml") {
+      contentType = "message/rfc822";
+      const idx = await this.storage.loadAccountIndex(input.accountId);
+      const summary = idx.messages.find((m) => m.id === input.id);
+      if (!summary) {
+        throw new Error("Message not found");
+      }
+      subject = summary.subject;
+      dateIso = summary.date;
+
+      let rawBuf: Buffer | null = null;
+      try {
+        ({ rawBuf } = await this.loadOrFetchRawMessage(input.accountId, input.id));
+      } catch (err) {
+        if (err instanceof Error && err.message === "Message not found") {
+          throw err;
+        }
+        // Offline or remote message gone: fall back to synthesizing RFC 5322 EML from cached body
+        rawBuf = null;
+      }
+
+      if (rawBuf) {
+        buffer = rawBuf;
+      } else {
+        const detail = await this.getMessage(input.accountId, input.id);
+        const attachments: ExportAttachmentInput[] = [];
+        for (const att of detail.attachments) {
+          const content = await this.storage.loadAttachmentBuffer(
+            input.accountId,
+            input.id,
+            att.id,
+          );
+          if (content) {
+            attachments.push({
+              filename: att.filename,
+              contentType: att.contentType,
+              content,
+            });
+          }
+        }
+        buffer = await synthesizeEmlBuffer(detail, attachments);
+      }
+    } else {
+      contentType = "application/pdf";
+      const detail = await this.getMessage(input.accountId, input.id);
+      subject = detail.subject;
+      dateIso = detail.date;
+      buffer = await renderEmailPdfBuffer(detail, {
+        locale: input.locale,
+        showImages: input.showImages,
+        blockTrackers: input.blockTrackers,
+      });
+    }
+
+    const filename = buildExportFilename(subject, dateIso, input.format);
+
+    if (input.saveToDownloads) {
+      const savedPath = await writeUniqueDownloadFile(filename, buffer);
+      return {
+        filename: basename(savedPath),
+        contentType,
+        size: buffer.length,
+        savedPath,
+      };
+    }
+
+    return {
+      filename,
+      contentType,
       size: buffer.length,
       contentBase64: buffer.toString("base64"),
     };

@@ -7,18 +7,20 @@ import {
 import { FlatList, Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   deleteMessageRpc,
   emailEventsSub,
   EmailSettings,
   emptyTrashRpc,
+  exportMessageRpc,
   getMessageRpc,
   listMessagesRpc,
   listStateRpc,
   syncAccountsRpc,
   updateMessageRpc,
   type AccountPublic,
+  type ExportFormat,
   type FolderCounts,
   type FolderId,
   type LayoutMode,
@@ -56,6 +58,7 @@ import {
 } from "./MessageListRow";
 import { SelectedMessagesPane } from "./SelectedMessagesPane";
 import { EmailSettingsModal } from "./SettingsScreen";
+import { triggerWebDownload } from "./web";
 
 const STATE_KEY = ["email", "state"];
 const MESSAGES_KEY = ["email", "messages"];
@@ -132,6 +135,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const updateMessage = useRpc(updateMessageRpc);
   const deleteMessage = useRpc(deleteMessageRpc);
   const emptyTrash = useRpc(emptyTrashRpc);
+  const exportMessage = useRpc(exportMessageRpc);
 
   const settings = useSettings(EmailSettings);
   const autoLoadImages =
@@ -765,6 +769,79 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         } else {
           toast.error(errText || t("mail.batchActionFailed"));
         }
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const batchExportMutation = useMutation({
+    mutationFn: async (input: { messages: MessageSummary[]; format: ExportFormat }) => {
+      const saveToDownloads = Platform.OS !== "web";
+      let succeededCount = 0;
+      let failedCount = 0;
+      let firstError: string | null = null;
+      let lastFilename = "";
+
+      for (const msg of input.messages) {
+        try {
+          const res = await exportMessage({
+            accountId: msg.accountId,
+            id: msg.id,
+            format: input.format,
+            saveToDownloads,
+            showImages: autoLoadImages,
+            blockTrackers,
+            locale,
+          });
+          if (res.contentBase64 && Platform.OS === "web") {
+            triggerWebDownload(res.filename, res.contentType, res.contentBase64);
+            if (input.messages.length > 1) {
+              await new Promise((resolve) => setTimeout(resolve, 120));
+            }
+          }
+          succeededCount += 1;
+          lastFilename = res.filename;
+        } catch (err) {
+          failedCount += 1;
+          if (!firstError) {
+            firstError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      return { succeededCount, failedCount, firstError, lastFilename, saveToDownloads };
+    },
+    onSuccess: ({ succeededCount, failedCount, firstError, lastFilename, saveToDownloads }) => {
+      if (failedCount > 0) {
+        const errText = firstError ?? "";
+        if (succeededCount > 0) {
+          toast.error(
+            t("mail.batchPartialFailure", {
+              succeeded: succeededCount,
+              failed: failedCount,
+              error: errText,
+            }),
+          );
+        } else {
+          toast.error(errText || t("mail.batchActionFailed"));
+        }
+        return;
+      }
+      if (succeededCount === 1 && lastFilename) {
+        if (saveToDownloads) {
+          toast.show(`${t("mail.savedToHostDownloads")}: ${lastFilename}`, { variant: "success" });
+        } else {
+          toast.show(t("mail.exportSuccess", { filename: lastFilename }), { variant: "success" });
+        }
+      } else if (succeededCount > 1) {
+        toast.show(
+          saveToDownloads
+            ? t("mail.exportBatchSavedToHost", { count: succeededCount })
+            : t("mail.exportBatchSuccess", { count: succeededCount }),
+          { variant: "success" },
+        );
       }
     },
     onError: (err) => {
@@ -2867,7 +2944,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         folder={folder}
         showAccountDot={showAccountDot}
         accountColorMap={accountColorMap}
-        busy={batchMutation.isPending}
+        busy={batchMutation.isPending || batchExportMutation.isPending}
+        exporting={batchExportMutation.isPending}
         theme={theme}
         compact={layout.compact}
         onBack={layout.compact ? () => setCompactSelectionView(false) : undefined}
@@ -2889,6 +2967,9 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         }
         onBatchDeleteForever={() =>
           batchMutation.mutate({ kind: "deleteForever", messages: checkedMessages })
+        }
+        onBatchExport={(format) =>
+          batchExportMutation.mutate({ messages: checkedMessages, format })
         }
       />
     );
