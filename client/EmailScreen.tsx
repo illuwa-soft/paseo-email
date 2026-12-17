@@ -22,6 +22,7 @@ import {
   type FolderCounts,
   type FolderId,
   type LayoutMode,
+  type MailFormat,
   type MessageDetail,
   type MessageListStyle,
   type MessageSummary,
@@ -124,6 +125,10 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const settings = useSettings(EmailSettings);
   const autoLoadImages =
     settings.status === "ready" ? Boolean(settings.values.autoLoadImages) : false;
+  const defaultFormat: MailFormat =
+    settings.status === "ready" ? settings.values.defaultFormat : "html";
+  const blockTrackers =
+    settings.status === "ready" ? Boolean(settings.values.blockTrackers) : true;
 
   const [folder, setFolder] = useState<FolderId>("inbox");
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
@@ -2706,6 +2711,8 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
       theme={theme}
       compact={layout.compact}
       autoLoadImages={autoLoadImages}
+      defaultFormat={defaultFormat}
+      blockTrackers={blockTrackers}
       onBack={layout.compact ? () => setSelectedMessageRef(null) : undefined}
       onReply={handleReply}
       onForward={handleForward}

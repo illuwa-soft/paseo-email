@@ -7,6 +7,7 @@ export const FolderIdSchema = z.enum(["inbox", "starred", "sent", "drafts", "tra
 export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
 export const LayoutModeSchema = z.enum(["classic", "vertical"]);
 export const MessageListStyleSchema = z.enum(["table", "cards"]);
+export const MailFormatSchema = z.enum(["html", "txt"]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -20,6 +21,7 @@ export type FolderId = z.infer<typeof FolderIdSchema>;
 export type StoredFolder = z.infer<typeof StoredFolderSchema>;
 export type LayoutMode = z.infer<typeof LayoutModeSchema>;
 export type MessageListStyle = z.infer<typeof MessageListStyleSchema>;
+export type MailFormat = z.infer<typeof MailFormatSchema>;
 
 export const FolderCountsSchema = z.object({
   inboxUnread: z.number().int().nonnegative(),
@@ -136,6 +138,8 @@ export const EmailSettings = defineSettings({
     syncIntervalMinutes: z.number().int().min(0).max(120).default(5),
     notifyNewMail: z.boolean().default(true),
     autoLoadImages: z.boolean().default(false),
+    defaultFormat: MailFormatSchema.default("html"),
+    blockTrackers: z.boolean().default(true),
     layoutMode: LayoutModeSchema.default("vertical"),
     messageListStyle: MessageListStyleSchema.default("cards"),
   }),

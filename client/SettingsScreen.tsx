@@ -388,6 +388,34 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
 
       <SettingsSection title={t("settings.sectionReading")}>
         <SettingsCard>
+          <SettingsSelect
+            label={t("settings.defaultFormat")}
+            hint={t("settings.defaultFormatHint")}
+            value={values.defaultFormat}
+            options={[
+              { label: t("settings.formatHtml"), value: "html" },
+              { label: t("settings.formatTxt"), value: "txt" },
+            ]}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving) return;
+              if ((next === "html" || next === "txt") && next !== values.defaultFormat) {
+                void persist({ ...values, defaultFormat: next });
+              }
+            }}
+          />
+
+          <SettingsSwitch
+            label={t("settings.blockTrackers")}
+            hint={t("settings.blockTrackersHint")}
+            value={values.blockTrackers}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving) return;
+              void persist({ ...values, blockTrackers: next });
+            }}
+          />
+
           <SettingsSwitch
             label={t("settings.autoLoadImages")}
             hint={t("settings.autoLoadImagesHint")}

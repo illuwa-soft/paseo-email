@@ -18,7 +18,14 @@ import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
 import { EmailSettings } from "../shared/contracts";
 import { makeSnippet, parseRecipientInput } from "../shared/format";
-import { buildEmailHtmlDocument, htmlContainsImages } from "../shared/html-doc";
+import {
+  buildEmailHtmlDocument,
+  htmlContainsImages,
+  isTrackingResourceUrl,
+  prepareEmailHtmlDocument,
+  stripEmailTrackers,
+  stripTrackingParamsFromUrl,
+} from "../shared/html-doc";
 import {
   classifyMailError,
   detectConfigForEmail,
@@ -1508,6 +1515,8 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     syncIntervalMinutes: 5,
     notifyNewMail: true,
     autoLoadImages: false,
+    defaultFormat: "html",
+    blockTrackers: true,
     layoutMode: "vertical",
     messageListStyle: "cards",
   });
@@ -1516,12 +1525,16 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     syncIntervalMinutes: 0,
     notifyNewMail: false,
     autoLoadImages: true,
+    defaultFormat: "txt",
+    blockTrackers: false,
     layoutMode: "classic",
     messageListStyle: "table",
   });
   assert.equal(valid.syncIntervalMinutes, 0);
   assert.equal(valid.notifyNewMail, false);
   assert.equal(valid.autoLoadImages, true);
+  assert.equal(valid.defaultFormat, "txt");
+  assert.equal(valid.blockTrackers, false);
   assert.equal(valid.layoutMode, "classic");
   assert.equal(valid.messageListStyle, "table");
 
@@ -1529,6 +1542,8 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: -1 }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 121 }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 2.5 }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ defaultFormat: "markdown" }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ blockTrackers: "yes" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ layoutMode: "grid" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ messageListStyle: "compact" }).success, false);
 });
@@ -2045,5 +2060,321 @@ test("MailDetail HtmlFrame capability gate treats forwardRef host components as 
   assert.ok(
     !/typeof\s+HtmlFrame\s*={2,3}\s*["']function["']/.test(source),
     'MailDetail must not gate HtmlFrame behind typeof === "function": forwardRef host components are objects, so the gate can never open',
+  );
+});
+
+test("tracker blocking strips tracking pixels, beacons, CSS trackers, and link params without harming real content", () => {
+  const colors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#eeeeee",
+    accent: "#2563eb",
+  };
+
+  // URL tracker detection
+  assert.equal(isTrackingResourceUrl("https://www.google-analytics.com/collect?v=1"), true);
+  assert.equal(isTrackingResourceUrl("https://u123.ct.sendgrid.net/wf/open?upn=abc"), true);
+  assert.equal(isTrackingResourceUrl("https://example.us1.list-manage.com/track/open.php?u=1"), true);
+  assert.equal(isTrackingResourceUrl("https://r.awstrack.me/I0/0100018a/1"), true);
+  assert.equal(isTrackingResourceUrl("https://github.com/notifications/beacon/abc.gif"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/open.gif?id=42"), true);
+  assert.equal(isTrackingResourceUrl("https://cdn.example.org/photos/hero.jpg"), false);
+  assert.equal(isTrackingResourceUrl("data:image/png;base64,AAAA"), false);
+
+  // Link query parameter cleaning
+  const cleanedLink = stripTrackingParamsFromUrl(
+    "https://example.org/article?id=99&utm_source=newsletter&utm_medium=email&fbclid=xyz&token=keepme",
+  );
+  assert.equal(cleanedLink.strippedCount, 3);
+  assert.equal(cleanedLink.url, "https://example.org/article?id=99&token=keepme");
+
+  const untouchedLink = stripTrackingParamsFromUrl("https://example.org/reset?token=abc&next=/home");
+  assert.equal(untouchedLink.strippedCount, 0);
+  assert.equal(untouchedLink.url, "https://example.org/reset?token=abc&next=/home");
+
+  assert.equal(stripTrackingParamsFromUrl("mailto:alice@example.org").strippedCount, 0);
+
+  // Full HTML document with mixed trackers & legitimate media
+  const mixedHtml = [
+    "<!doctype html><html><head>",
+    "<style>.spy { background-image: url('https://track.hubspot.com/open.png'); } .hero { background-image: url('https://cdn.example.org/hero.png'); }</style>",
+    "</head><body>",
+    '<p>Hello <a href="https://example.org/go?page=2&amp;utm_campaign=launch&amp;mc_eid=12345" ping="https://track.example.org/ping">Read more</a></p>',
+    '<img src="https://example.org/pixel-by-size.png" width="1" height="1" alt="spy">',
+    '<img src="https://example.org/hidden.png" style="display: none;">',
+    '<img src="https://u1.ct.sendgrid.net/wf/open?upn=secret">',
+    '<img src="https://cdn.example.org/divider.png" width="600" height="1">',
+    '<img src="https://cdn.example.org/photo.jpg" width="400" height="300" alt="Photo">',
+    '<img src="data:image/png;base64,AAAA" width="1" height="1">',
+    '<div style="background: url(\'https://mailtrack.io/trace/mail/123.png\'); color: #222;">Card</div>',
+    "</body></html>",
+  ].join("");
+
+  const stripped = stripEmailTrackers(mixedHtml);
+  assert.equal(stripped.blockedPixels, 6); // 1 head CSS + 3 pixel imgs + 1 ping attr + 1 inline CSS
+  assert.equal(stripped.cleanedLinks, 1);
+  assert.equal(stripped.blockedTotal, 7);
+  assert.equal(stripped.hasRemainingImages, true);
+  assert.deepEqual(stripped.remainingExternalImageOrigins, ["https://cdn.example.org/"]);
+
+  // Blocked HTML document (with images shown): real images stay, trackers gone, referrer meta added
+  const preparedBlocked = prepareEmailHtmlDocument(mixedHtml, colors, {
+    showImages: true,
+    blockTrackers: true,
+  });
+  assert.equal(preparedBlocked.blockedTotal, 7);
+  assert.equal(preparedBlocked.hasImages, true);
+  assert.deepEqual(preparedBlocked.externalImageOrigins, ["https://cdn.example.org/"]);
+  assert.ok(preparedBlocked.html.includes('<meta name="referrer" content="no-referrer" />'));
+  assert.ok(preparedBlocked.html.includes("https://cdn.example.org/photo.jpg"));
+  assert.ok(preparedBlocked.html.includes("https://cdn.example.org/divider.png"));
+  assert.ok(preparedBlocked.html.includes("https://cdn.example.org/hero.png"));
+  assert.ok(preparedBlocked.html.includes("data:image/png;base64,AAAA"));
+  assert.ok(preparedBlocked.html.includes('href="https://example.org/go?page=2"'));
+  assert.ok(!preparedBlocked.html.includes("utm_campaign"));
+  assert.ok(!preparedBlocked.html.includes("mc_eid"));
+  assert.ok(!preparedBlocked.html.includes("ping="));
+  assert.ok(!preparedBlocked.html.includes("pixel-by-size.png"));
+  assert.ok(!preparedBlocked.html.includes("hidden.png"));
+  assert.ok(!preparedBlocked.html.includes("sendgrid.net"));
+  assert.ok(!preparedBlocked.html.includes("track.hubspot.com"));
+  assert.ok(!preparedBlocked.html.includes("mailtrack.io"));
+  assert.ok(!preparedBlocked.html.includes("paseo-img-alt"));
+
+  // Tracker-only HTML: when blockTrackers is enabled, hasImages becomes false (no false hidden-image banner)
+  const trackerOnlyHtml =
+    '<p>Plain message</p><img src="https://example.org/beacon.png" width="1" height="1">';
+  const preparedTrackerOnly = prepareEmailHtmlDocument(trackerOnlyHtml, colors, {
+    showImages: false,
+    blockTrackers: true,
+  });
+  assert.equal(preparedTrackerOnly.blockedPixels, 1);
+  assert.equal(preparedTrackerOnly.hasImages, false);
+  assert.deepEqual(preparedTrackerOnly.externalImageOrigins, []);
+
+  // With blockTrackers: false, trackers and UTM params remain untouched and externalImageOrigins is populated
+  const preparedUnblocked = prepareEmailHtmlDocument(mixedHtml, colors, {
+    showImages: true,
+    blockTrackers: false,
+  });
+  assert.equal(preparedUnblocked.blockedTotal, 0);
+  assert.equal(preparedUnblocked.hasImages, true);
+  assert.ok(!preparedUnblocked.html.includes('name="referrer"'));
+  assert.ok(preparedUnblocked.html.includes("utm_campaign=launch"));
+  assert.ok(preparedUnblocked.html.includes("sendgrid.net/wf/open"));
+  assert.deepEqual(
+    [...preparedUnblocked.externalImageOrigins].sort(),
+    [
+      "https://cdn.example.org/",
+      "https://example.org/",
+      "https://mailtrack.io/",
+      "https://track.hubspot.com/",
+      "https://u1.ct.sendgrid.net/",
+    ],
+  );
+});
+
+test("tracker blocking avoids false positives on responsive hidden images, logistics hosts, and normal PNG icons", () => {
+  const colors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#eeeeee",
+    accent: "#2563eb",
+  };
+
+  // Logistics and normal subdomains must not be falsely flagged as trackers
+  assert.equal(isTrackingResourceUrl("https://track.dhl.com/assets/logo.png"), false);
+  assert.equal(isTrackingResourceUrl("https://tracking.sf-express.com/static/banner.png"), false);
+  assert.equal(isTrackingResourceUrl("https://tracker.company.com/badge.png"), false);
+  assert.equal(isTrackingResourceUrl("https://trk.company.com/logo.png"), false);
+  assert.equal(isTrackingResourceUrl("https://beacon.company.com/icon.png"), false);
+
+  // High-confidence tracking domains remain blocked
+  assert.equal(isTrackingResourceUrl("https://track.hubspot.com/open.png"), true);
+  assert.equal(isTrackingResourceUrl("https://mailtrack.company.com/p.png"), true);
+  assert.equal(isTrackingResourceUrl("https://email-open.company.com/p.png"), true);
+
+  // Normal .png UI icons / product images must not be falsely flagged
+  assert.equal(isTrackingResourceUrl("https://cdn.example.org/icons/open.png"), false);
+  assert.equal(isTrackingResourceUrl("https://cdn.example.org/products/pixel.png"), false);
+  assert.equal(isTrackingResourceUrl("https://cdn.example.org/icons/track.png"), false);
+  assert.equal(isTrackingResourceUrl("https://cdn.example.org/icons/beacon.png"), false);
+
+  // High-confidence tracker filenames remain blocked
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/open.gif?id=42"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/pixel.gif"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/beacon.gif"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/1x1.png"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/1x1.gif"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/email_open.png"), true);
+  assert.equal(isTrackingResourceUrl("https://mail.company.com/mail-open.png"), true);
+
+  // Responsive hidden images with explicit normal dimensions are preserved; hidden pixels without normal size are blocked
+  const responsiveHtml = [
+    '<img src="https://cdn.example.org/mobile-hero.jpg" width="600" height="300" style="display: none;">',
+    '<img src="https://cdn.example.org/mobile-pct.jpg" width="100%" style="display: none; max-height: 0; max-width: 0;">',
+    '<img src="https://cdn.example.org/mobile-css-pct.jpg" style="width: 100%; visibility: hidden; opacity: 0;">',
+    '<img src="https://cdn.example.org/mobile-maxh.jpg" width="600" style="max-height: 0; overflow: hidden;">',
+    // Known tracker URL must still be blocked even with large dimensions
+    '<img src="https://track.hubspot.com/open.png" width="600" height="300" style="display: none;">',
+    // Hidden images without explicit normal dimensions or 0px/<=2px remain blocked
+    '<img src="https://example.org/hidden-none.png" style="display: none;">',
+    '<img src="https://example.org/hidden-vis.png" style="visibility: hidden;">',
+    '<img src="https://example.org/hidden-op.png" style="opacity: 0;">',
+    '<img src="https://example.org/hidden-maxh.png" style="max-height: 0;">',
+    '<img src="https://example.org/hidden-maxw.png" style="max-width: 0;">',
+    '<img src="https://example.org/zero.png" width="0" height="0">',
+    '<img src="https://example.org/tiny.png" width="2" height="2">',
+  ].join("");
+
+  const prepared = prepareEmailHtmlDocument(responsiveHtml, colors, {
+    showImages: true,
+    blockTrackers: true,
+  });
+
+  assert.equal(prepared.blockedPixels, 8);
+  assert.equal(prepared.hasImages, true);
+  assert.deepEqual(prepared.externalImageOrigins, ["https://cdn.example.org/"]);
+  assert.ok(prepared.html.includes("mobile-hero.jpg"));
+  assert.ok(prepared.html.includes("mobile-pct.jpg"));
+  assert.ok(prepared.html.includes("mobile-css-pct.jpg"));
+  assert.ok(prepared.html.includes("mobile-maxh.jpg"));
+  assert.ok(!prepared.html.includes("track.hubspot.com"));
+  assert.ok(!prepared.html.includes("hidden-none.png"));
+  assert.ok(!prepared.html.includes("hidden-vis.png"));
+  assert.ok(!prepared.html.includes("hidden-op.png"));
+  assert.ok(!prepared.html.includes("hidden-maxh.png"));
+  assert.ok(!prepared.html.includes("hidden-maxw.png"));
+  assert.ok(!prepared.html.includes("zero.png"));
+  assert.ok(!prepared.html.includes("tiny.png"));
+});
+
+test("inline CSS HTML-entity-escaped url()/image-set() parses trackers, records origins, and re-escapes safely", () => {
+  const colors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#eeeeee",
+    accent: "#2563eb",
+  };
+
+  const entityCssHtml = [
+    '<div style="background-image: url(&quot;https://track.hubspot.com/open.png&quot;); font-family: &quot;Inter&quot;, sans-serif; color: #222;">Tracker</div>',
+    '<div style="background-image: image-set(&quot;https://mailtrack.io/trace/1.png&quot; 1x); color: #333;">TrackerSet</div>',
+    '<div style="background-image: url(&#39;https://cdn.example.org/bg.jpg&#39;);">LegitSingle</div>',
+    '<div style="background-image: image-set(&quot;https://assets.example.org/bg2.jpg&quot; 1x);">LegitSet</div>',
+    '<div style="background-image: url(&quot;https://track.hubspot.com/open.png&quot;), url(&quot;https://media.example.org/card.png?a=1&amp;b=2&quot;);">Mixed</div>',
+  ].join("");
+
+  const blocked = prepareEmailHtmlDocument(entityCssHtml, colors, {
+    showImages: true,
+    blockTrackers: true,
+  });
+
+  assert.equal(blocked.blockedPixels, 3);
+  assert.equal(blocked.hasImages, true);
+  assert.deepEqual(
+    [...blocked.externalImageOrigins].sort(),
+    [
+      "https://assets.example.org/",
+      "https://cdn.example.org/",
+      "https://media.example.org/",
+    ],
+  );
+  assert.ok(!blocked.html.includes("track.hubspot.com"));
+  assert.ok(!blocked.html.includes("mailtrack.io"));
+  assert.ok(blocked.html.includes("https://cdn.example.org/bg.jpg"));
+  assert.ok(blocked.html.includes("https://assets.example.org/bg2.jpg"));
+  assert.ok(
+    blocked.html.includes(
+      'style="background-image: none; font-family: &quot;Inter&quot;, sans-serif; color: #222;"',
+    ),
+  );
+  assert.ok(
+    blocked.html.includes(
+      'style="background-image: none, url(&quot;https://media.example.org/card.png?a=1&amp;b=2&quot;);"',
+    ),
+  );
+
+  // Hiding images also strips entity-escaped URLs and preserves escaped style attributes
+  const hidden = prepareEmailHtmlDocument(entityCssHtml, colors, {
+    showImages: false,
+    blockTrackers: false,
+  });
+  assert.equal(hidden.hasImages, true);
+  assert.deepEqual(
+    [...hidden.externalImageOrigins].sort(),
+    [
+      "https://assets.example.org/",
+      "https://cdn.example.org/",
+      "https://mailtrack.io/",
+      "https://media.example.org/",
+      "https://track.hubspot.com/",
+    ],
+  );
+  assert.ok(!hidden.html.includes("https://cdn.example.org/bg.jpg"));
+  assert.ok(
+    hidden.html.includes(
+      'style="background-image: none; font-family: &quot;Inter&quot;, sans-serif; color: #222;"',
+    ),
+  );
+});
+
+test("empty CSS url() and image-set() functions do not falsely report images", () => {
+  const colors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#eeeeee",
+    accent: "#2563eb",
+  };
+
+  const emptyUrlHtml = [
+    '<html><head><style>.a { background-image: url(); } .b { background-image: url(""); }</style></head>',
+    '<body><div style="background: url(\'\'); color: #222;">No img 1</div>',
+    '<div style="background-image: url(&quot;&quot;);">No img 2</div>',
+    '<div style="background-image: image-set(url(&quot;&quot;) 1x);">No img 3</div></body></html>',
+  ].join("");
+
+  assert.equal(htmlContainsImages(emptyUrlHtml), false);
+
+  const stripped = stripEmailTrackers(emptyUrlHtml);
+  assert.equal(stripped.hasRemainingImages, false);
+  assert.equal(stripped.blockedTotal, 0);
+  assert.deepEqual(stripped.remainingExternalImageOrigins, []);
+
+  const preparedBlocked = prepareEmailHtmlDocument(emptyUrlHtml, colors, {
+    showImages: false,
+    blockTrackers: true,
+  });
+  assert.equal(preparedBlocked.hasImages, false);
+  assert.deepEqual(preparedBlocked.externalImageOrigins, []);
+
+  const preparedUnblocked = prepareEmailHtmlDocument(emptyUrlHtml, colors, {
+    showImages: false,
+    blockTrackers: false,
+  });
+  assert.equal(preparedUnblocked.hasImages, false);
+  assert.deepEqual(preparedUnblocked.externalImageOrigins, []);
+});
+
+test("MailDetail places HTML/TXT format switcher at bottom of metaGrid above body", async () => {
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const source = await readFile(mailDetailPath, "utf8");
+
+  const actionBarIdx = source.indexOf("styles.actionBar");
+  const metaGridIdx = source.indexOf("styles.metaGrid");
+  const sizeLabelIdx = source.indexOf('t("mail.size")');
+  const formatSegmentIdx = source.indexOf("styles.formatSegment");
+  const scrollBodyIdx = source.indexOf("styles.scroll");
+
+  assert.ok(actionBarIdx > 0);
+  assert.ok(metaGridIdx > actionBarIdx);
+  assert.ok(sizeLabelIdx > metaGridIdx);
+  assert.ok(
+    formatSegmentIdx > sizeLabelIdx && formatSegmentIdx < scrollBodyIdx,
+    "HTML/TXT format switcher should sit at the bottom of metaGrid, right above the email body",
   );
 });

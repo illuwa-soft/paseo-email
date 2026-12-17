@@ -6,6 +6,7 @@ import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   getAttachmentRpc,
   type AttachmentMeta,
+  type MailFormat,
   type MessageDetail,
 } from "../shared/contracts";
 import {
@@ -14,7 +15,7 @@ import {
   formatFileSize,
   formatFullDate,
 } from "../shared/format";
-import { buildEmailHtmlDocument, htmlContainsImages } from "../shared/html-doc";
+import { prepareEmailHtmlDocument } from "../shared/html-doc";
 import { useEmailTranslation } from "./i18n";
 import { openExternal, triggerWebDownload } from "./web";
 
@@ -93,6 +94,8 @@ interface MailDetailProps {
   theme: PluginHostProps["theme"];
   compact: boolean;
   autoLoadImages: boolean;
+  defaultFormat: MailFormat;
+  blockTrackers: boolean;
   onBack?: () => void;
   onReply: (message: MessageDetail, all: boolean) => void;
   onForward: (message: MessageDetail) => void;
@@ -113,6 +116,8 @@ export function MailDetail({
   theme,
   compact,
   autoLoadImages,
+  defaultFormat,
+  blockTrackers,
   onBack,
   onReply,
   onForward,
@@ -128,7 +133,7 @@ export function MailDetail({
   const getAttachment = useRpc(getAttachmentRpc);
 
   const [allowImages, setAllowImages] = useState(autoLoadImages);
-  const [preferPlain, setPreferPlain] = useState(false);
+  const [preferPlain, setPreferPlain] = useState(defaultFormat === "txt");
   const [confirmDeleteForever, setConfirmDeleteForever] = useState(false);
   const [attachmentsExpanded, setAttachmentsExpanded] = useState(true);
   const [recipientsExpanded, setRecipientsExpanded] = useState(false);
@@ -136,11 +141,14 @@ export function MailDetail({
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
 
   useEffect(() => {
-    setPreferPlain(false);
     setConfirmDeleteForever(false);
     setAttachmentsExpanded(true);
     setRecipientsExpanded(false);
   }, [messageKey]);
+
+  useEffect(() => {
+    setPreferPlain(defaultFormat === "txt");
+  }, [messageKey, defaultFormat]);
 
   useEffect(() => {
     setAllowImages(autoLoadImages);
@@ -184,15 +192,18 @@ export function MailDetail({
     },
   });
 
-  const htmlDocument = useMemo(() => {
+  const preparedHtml = useMemo(() => {
     if (!message?.html) return null;
-    return buildEmailHtmlDocument(message.html, theme.colors, { showImages: allowImages });
-  }, [message?.html, theme.colors, allowImages]);
+    return prepareEmailHtmlDocument(message.html, theme.colors, {
+      showImages: allowImages,
+      blockTrackers,
+    });
+  }, [message?.html, theme.colors, allowImages, blockTrackers]);
 
-  const hasAnyImages = useMemo(() => {
-    if (!message?.html) return false;
-    return message.hasExternalImages || htmlContainsImages(message.html);
-  }, [message?.html, message?.hasExternalImages]);
+  const htmlDocument = preparedHtml?.html ?? null;
+  const blockedTrackerCount = preparedHtml?.blockedTotal ?? 0;
+  const hasAnyImages = preparedHtml?.hasImages ?? false;
+  const effectiveExternalImageOrigins = preparedHtml?.externalImageOrigins ?? [];
 
   const totalAttachmentSize = useMemo(() => {
     if (!message || message.attachments.length === 0) return 0;
@@ -411,65 +422,6 @@ export function MailDetail({
                 onPress={() => onToggleRead(message)}
               />
             )}
-
-            {/* Mail format switcher: HTML (default) / TXT */}
-            <View
-              style={[
-                styles.formatSegment,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("mail.formatHtml")}
-                disabled={!hasHtml}
-                onPress={() => setPreferPlain(false)}
-                style={[
-                  styles.formatSegmentBtn,
-                  !effectivePlain && { backgroundColor: theme.colors.surface2 },
-                  !hasHtml && { opacity: 0.45 },
-                ]}
-              >
-                <Text
-                  style={{
-                    fontSize: fontSizeSm - 1,
-                    fontWeight: !effectivePlain ? "600" : "500",
-                    color: !effectivePlain
-                      ? theme.colors.accent
-                      : theme.colors.foregroundMuted,
-                  }}
-                >
-                  {t("mail.formatHtml")}
-                </Text>
-              </Pressable>
-              <View
-                style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
-              />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("mail.formatTxt")}
-                onPress={() => setPreferPlain(true)}
-                style={[
-                  styles.formatSegmentBtn,
-                  effectivePlain && { backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Text
-                  style={{
-                    fontSize: fontSizeSm - 1,
-                    fontWeight: effectivePlain ? "600" : "500",
-                    color: effectivePlain
-                      ? theme.colors.accent
-                      : theme.colors.foregroundMuted,
-                  }}
-                >
-                  {t("mail.formatTxt")}
-                </Text>
-              </Pressable>
-            </View>
 
             {isTrash ? (
               <>
@@ -702,6 +654,98 @@ export function MailDetail({
               {sizeText}
             </Text>
           </View>
+
+          {/* Mail format switcher at the bottom of meta (right above message body) */}
+          <View style={styles.metaRow}>
+            <Text
+              style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
+            >
+              {t("mail.format")}
+            </Text>
+            <View style={styles.metaValueRow}>
+              <View
+                style={[
+                  styles.formatSegment,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.formatHtml")}
+                  disabled={!hasHtml}
+                  onPress={() => setPreferPlain(false)}
+                  style={[
+                    styles.formatSegmentBtn,
+                    !effectivePlain && { backgroundColor: theme.colors.surface2 },
+                    !hasHtml && { opacity: 0.45 },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: !effectivePlain ? "600" : "500",
+                      color: !effectivePlain
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("mail.formatHtml")}
+                  </Text>
+                </Pressable>
+                <View
+                  style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.formatTxt")}
+                  onPress={() => setPreferPlain(true)}
+                  style={[
+                    styles.formatSegmentBtn,
+                    effectivePlain && { backgroundColor: theme.colors.surface2 },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: effectivePlain ? "600" : "500",
+                      color: effectivePlain
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("mail.formatTxt")}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {!effectivePlain && blockTrackers && blockedTrackerCount > 0 && (
+                <View
+                  style={[
+                    styles.trackerBadge,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="ShieldCheck" size={12} color={theme.colors.accent} />
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: fontSizeSm - 1,
+                    }}
+                  >
+                    {blockedTrackerCount === 1
+                      ? t("mail.trackerBlockedSingle")
+                      : t("mail.trackersBlocked", { count: blockedTrackerCount })}
+                  </Text>
+                </View>
+              )}
+            </View>
+          </View>
         </View>
       </View>
 
@@ -757,11 +801,11 @@ export function MailDetail({
       >
         {!effectivePlain && htmlDocument ? (
           <HtmlFrame
-            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}`}
+            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}`}
             html={htmlDocument}
             csp={
-              allowImages && message.externalImageOrigins.length > 0
-                ? { resourceDomains: message.externalImageOrigins }
+              allowImages && effectiveExternalImageOrigins.length > 0
+                ? { resourceDomains: effectiveExternalImageOrigins }
                 : undefined
             }
             autoHeight={{ min: 120, max: 4000 }}
@@ -904,7 +948,7 @@ const styles = StyleSheet.create({
   formatSegment: {
     flexDirection: "row",
     alignItems: "center",
-    height: 26,
+    height: 24,
     borderRadius: 4,
     borderWidth: 1,
     overflow: "hidden",
@@ -918,6 +962,15 @@ const styles = StyleSheet.create({
   formatSegmentDivider: {
     width: StyleSheet.hairlineWidth,
     height: "100%",
+  },
+  trackerBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 24,
+    paddingHorizontal: 7,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   primaryAction: {
     flexDirection: "row",
