@@ -10,14 +10,20 @@ import type {
   PluginNotifications,
   PluginNotificationSendInput,
 } from "@getpaseo/plugin/server";
+import {
+  buildSelectionNeighborSnapshot,
+  getMessageKey,
+  pickNextMessageAfterDelete,
+} from "../client/messageSelection";
 import { SecretBox } from "../server/crypto";
+import { extractEnvelopeReplyTo } from "../server/imap";
 import { parseRawEmail, sanitizeEmailHtml } from "../server/mime";
 import { Pop3Client } from "../server/pop3";
-import { EmailService, type EmailEvent } from "../server/service";
+import { EmailService, sliceUtf8Buffer, type EmailEvent } from "../server/service";
 import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
-import { EmailSettings } from "../shared/contracts";
-import { makeSnippet, parseRecipientInput } from "../shared/format";
+import { EmailSettings, type MessageSummary } from "../shared/contracts";
+import { makeSnippet, parseRecipientInput, resolveReplyRecipients } from "../shared/format";
 import {
   buildEmailHtmlDocument,
   htmlContainsImages,
@@ -1542,6 +1548,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: -1 }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 121 }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ syncIntervalMinutes: 2.5 }).success, false);
+  assert.equal(EmailSettings.schema.parse({ defaultFormat: "eml" }).defaultFormat, "eml");
   assert.equal(EmailSettings.schema.safeParse({ defaultFormat: "markdown" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ blockTrackers: "yes" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ layoutMode: "grid" }).success, false);
@@ -2376,5 +2383,534 @@ test("MailDetail places HTML/TXT format switcher at bottom of metaGrid above bod
   assert.ok(
     formatSegmentIdx > sizeLabelIdx && formatSegmentIdx < scrollBodyIdx,
     "HTML/TXT format switcher should sit at the bottom of metaGrid, right above the email body",
+  );
+});
+
+test("pickNextMessageAfterDelete selects next message, falls back to previous, skips drafts and excluded keys, and isolates accounts", () => {
+  const makeMsg = (
+    accountId: string,
+    id: string,
+    overrides: Partial<MessageSummary> = {},
+  ): MessageSummary => ({
+    id,
+    accountId,
+    folder: "inbox",
+    subject: `Subject ${id}`,
+    from: { address: "sender@example.com" },
+    to: [{ address: "me@example.com" }],
+    date: "2026-12-16T00:00:00.000Z",
+    snippet: `Snippet ${id}`,
+    read: false,
+    starred: false,
+    hasAttachments: false,
+    attachmentCount: 0,
+    ...overrides,
+  });
+
+  const m1 = makeMsg("acc1", "1");
+  const m2 = makeMsg("acc1", "2");
+  const m3 = makeMsg("acc1", "3");
+  const list = [m1, m2, m3];
+
+  // Deleting first opens second; deleting middle opens third
+  assert.equal(pickNextMessageAfterDelete({ visibleMessages: list, deleted: m1 })?.id, "2");
+  assert.equal(pickNextMessageAfterDelete({ visibleMessages: list, deleted: m2 })?.id, "3");
+
+  // Deleting last falls back to previous; deleting sole remaining returns null
+  assert.equal(pickNextMessageAfterDelete({ visibleMessages: list, deleted: m3 })?.id, "2");
+  assert.equal(pickNextMessageAfterDelete({ visibleMessages: [m1], deleted: m1 }), null);
+
+  // Skips drafts (e.g. starred draft in Starred folder)
+  const draft = makeMsg("acc1", "draft-1", { folder: "drafts", starred: true });
+  assert.equal(
+    pickNextMessageAfterDelete({ visibleMessages: [m1, draft, m3], deleted: m1 })?.id,
+    "3",
+  );
+  assert.equal(pickNextMessageAfterDelete({ visibleMessages: [m1, draft], deleted: m1 }), null);
+
+  // Skips excluded keys (rapid consecutive deletes before list refetch finishes)
+  assert.equal(
+    pickNextMessageAfterDelete({
+      visibleMessages: [m1, m2, m3],
+      deleted: m1,
+      excludedKeys: new Set([getMessageKey(m2)]),
+    })?.id,
+    "3",
+  );
+  assert.equal(
+    pickNextMessageAfterDelete({
+      visibleMessages: [m1, m2],
+      deleted: m2,
+      excludedKeys: new Set([getMessageKey(m1)]),
+    }),
+    null,
+  );
+
+  // Multi-account isolation when two accounts share identical message IDs
+  const acc1Uid42 = makeMsg("acc1", "42");
+  const acc2Uid42 = makeMsg("acc2", "42");
+  const acc2Uid43 = makeMsg("acc2", "43");
+  const nextAfterAcc1 = pickNextMessageAfterDelete({
+    visibleMessages: [acc1Uid42, acc2Uid42, acc2Uid43],
+    deleted: { accountId: "acc1", id: "42" },
+  });
+  assert.equal(nextAfterAcc1?.accountId, "acc2");
+  assert.equal(nextAfterAcc1?.id, "42");
+});
+
+test("pickNextMessageAfterDelete uses neighbor snapshot when deleted message already left visibleMessages", () => {
+  const makeMsg = (id: string, read = false): MessageSummary => ({
+    id,
+    accountId: "acc1",
+    folder: "inbox",
+    subject: `Subject ${id}`,
+    from: { address: "sender@example.com" },
+    to: [{ address: "me@example.com" }],
+    date: "2026-12-16T00:00:00.000Z",
+    snippet: `Snippet ${id}`,
+    read,
+    starred: false,
+    hasAttachments: false,
+    attachmentCount: 0,
+  });
+
+  const u0 = makeMsg("u0");
+  const u1 = makeMsg("u1");
+  const u2 = makeMsg("u2");
+  const u3 = makeMsg("u3");
+
+  // Snapshot captured while u1 is visible in [u0, u1, u2, u3]
+  const snapshot = buildSelectionNeighborSnapshot([u0, u1, u2, u3], u1);
+  assert.ok(snapshot);
+
+  // After u1 is marked read under filterUnread (or removed by a subscription refetch), u1 is gone
+  const nextFromSnapshot = pickNextMessageAfterDelete({
+    visibleMessages: [u0, u2, u3],
+    deleted: u1,
+    neighborSnapshot: snapshot,
+  });
+  assert.equal(nextFromSnapshot?.id, "u2");
+
+  // If u2 was also deleted/excluded, advances to u3
+  const nextSkippingU2 = pickNextMessageAfterDelete({
+    visibleMessages: [u0, u2, u3],
+    deleted: u1,
+    excludedKeys: new Set([getMessageKey(u2)]),
+    neighborSnapshot: snapshot,
+  });
+  assert.equal(nextSkippingU2?.id, "u3");
+
+  // If no after-neighbors remain visible, falls back to closest before-neighbor (u0)
+  const fallbackBefore = pickNextMessageAfterDelete({
+    visibleMessages: [u0],
+    deleted: u1,
+    neighborSnapshot: snapshot,
+  });
+  assert.equal(fallbackBefore?.id, "u0");
+
+  // Unrelated snapshot key is ignored
+  const wrongSnapshot = buildSelectionNeighborSnapshot([u0, u2], u0);
+  assert.equal(
+    pickNextMessageAfterDelete({
+      visibleMessages: [u0, u2],
+      deleted: u1,
+      neighborSnapshot: wrongSnapshot,
+    }),
+    null,
+  );
+});
+
+test("EmailScreen auto-advances selection and marks next unread message read after delete", async () => {
+  const emailScreenPath = fileURLToPath(new URL("../client/EmailScreen.tsx", import.meta.url));
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const [emailScreenSource, mailDetailSource] = await Promise.all([
+    readFile(emailScreenPath, "utf8"),
+    readFile(mailDetailPath, "utf8"),
+  ]);
+
+  assert.ok(emailScreenSource.includes("pickNextMessageAfterDelete("));
+  assert.ok(emailScreenSource.includes('onMoveTrash={(msg) => handleDeleteMessage(msg, { permanent: false })}'));
+  assert.ok(emailScreenSource.includes('onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}'));
+  assert.ok(emailScreenSource.includes("if (!nextMsg.read && nextMsg.folder !== \"drafts\")"));
+  assert.ok(mailDetailSource.includes("disabled={deleting}"));
+});
+
+test("parseRawEmail and extractEnvelopeReplyTo extract Reply-To accurately", async () => {
+  const withReplyTo = [
+    "From: Notifications <no-reply@example.com>",
+    "Reply-To: Support Team <support@example.com>, billing@example.com",
+    "To: Alice <alice@example.com>",
+    "Subject: Ticket Update",
+    "Date: Thu, 17 Dec 2026 08:00:00 +0800",
+    "",
+    "Please reply to our support team.",
+  ].join("\r\n");
+
+  const parsedWith = await parseRawEmail(withReplyTo);
+  assert.deepEqual(parsedWith.replyTo, [
+    { name: "Support Team", address: "support@example.com" },
+    { name: undefined, address: "billing@example.com" },
+  ]);
+
+  const withoutReplyTo = [
+    "From: Alice <alice@example.com>",
+    "To: Bob <bob@example.com>",
+    "Subject: Plain message",
+    "Date: Thu, 17 Dec 2026 08:05:00 +0800",
+    "",
+    "No Reply-To header here.",
+  ].join("\r\n");
+
+  const parsedWithout = await parseRawEmail(withoutReplyTo);
+  assert.deepEqual(parsedWithout.replyTo, []);
+
+  // IMAP ENVELOPE defaults replyTo to from when Reply-To header is absent (RFC 3501)
+  assert.equal(
+    extractEnvelopeReplyTo({
+      from: [{ name: "Alice", address: "alice@example.com" }],
+      replyTo: [{ name: "Alice", address: "ALICE@example.com" }],
+    }),
+    undefined,
+  );
+  assert.deepEqual(
+    extractEnvelopeReplyTo({
+      from: [{ name: "Notifications", address: "no-reply@example.com" }],
+      replyTo: [{ name: "Support", address: "support@example.com" }],
+    }),
+    [{ name: "Support", address: "support@example.com" }],
+  );
+  assert.deepEqual(
+    extractEnvelopeReplyTo({
+      from: [{ name: "Alice", address: "alice@example.com" }],
+      replyTo: [
+        { name: "Alice", address: "alice@example.com" },
+        { name: "Team", address: "team@example.com" },
+      ],
+    }),
+    [
+      { name: "Alice", address: "alice@example.com" },
+      { name: "Team", address: "team@example.com" },
+    ],
+  );
+});
+
+test("EmailService syncs, persists, searches, and returns Reply-To metadata", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-replyto-"));
+  const rawWithReplyTo = [
+    "From: GitHub <notifications@github.com>",
+    "Reply-To: Paseo Repo <reply+123@reply.github.com>",
+    "To: User <user@example.com>",
+    "Subject: New comment on PR",
+    "Date: Thu, 17 Dec 2026 08:10:00 +0800",
+    "",
+    "Looks good to me.",
+  ].join("\r\n");
+  const rawWithoutReplyTo = [
+    "From: Direct Sender <direct@example.com>",
+    "To: User <user@example.com>",
+    "Subject: Direct note",
+    "Date: Thu, 17 Dec 2026 08:09:00 +0800",
+    "",
+    "Hello!",
+  ].join("\r\n");
+
+  const pop3 = await startMockPop3Server([
+    { uid: "rt-1", raw: rawWithoutReplyTo },
+    { uid: "rt-2", raw: rawWithReplyTo },
+  ]);
+  const smtp = await startMockSmtpServer();
+
+  const service = new EmailService({ dataDir });
+  try {
+    const account = await service.saveAccount({
+      name: "User",
+      email: "user@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    await service.syncAccounts({ accountId: account.id });
+
+    const inbox = await service.listMessages({ folder: "inbox", accountId: account.id });
+    assert.equal(inbox.messages.length, 2);
+
+    const withRtSummary = inbox.messages.find((m) => m.remoteUid === "rt-2");
+    const withoutRtSummary = inbox.messages.find((m) => m.remoteUid === "rt-1");
+    assert.ok(withRtSummary);
+    assert.ok(withoutRtSummary);
+    assert.deepEqual(withRtSummary.replyTo, [
+      { name: "Paseo Repo", address: "reply+123@reply.github.com" },
+    ]);
+    assert.equal(withoutRtSummary.replyTo, undefined);
+
+    const detail = await service.getMessage(account.id, withRtSummary.id);
+    assert.deepEqual(detail.replyTo, [
+      { name: "Paseo Repo", address: "reply+123@reply.github.com" },
+    ]);
+
+    // Searching by Reply-To address finds the message
+    const searchRes = await service.listMessages({
+      folder: "inbox",
+      accountId: account.id,
+      query: "reply+123@reply.github.com",
+    });
+    assert.equal(searchRes.messages.length, 1);
+    assert.equal(searchRes.messages[0].id, withRtSummary.id);
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveReplyRecipients honors Reply-To and MailDetail displays Reply-To in metaGrid", async () => {
+  const incoming = {
+    folder: "inbox",
+    from: { name: "Notifications", address: "no-reply@example.com" },
+    replyTo: [
+      { name: "Support", address: "support@example.com" },
+      { name: "Team", address: "team@example.com" },
+    ],
+    to: [
+      { name: "Me", address: "me@example.com" },
+      { name: "Colleague", address: "colleague@example.com" },
+    ],
+    cc: [
+      { name: "Team", address: "TEAM@example.com" },
+      { name: "Manager", address: "manager@example.com" },
+    ],
+  };
+
+  assert.deepEqual(resolveReplyRecipients(incoming, { selfAddress: "me@example.com", all: false }), {
+    to: ["support@example.com", "team@example.com"],
+    cc: [],
+  });
+
+  assert.deepEqual(resolveReplyRecipients(incoming, { selfAddress: "me@example.com", all: true }), {
+    to: ["support@example.com", "team@example.com"],
+    cc: ["colleague@example.com", "manager@example.com"],
+  });
+
+  // Falls back to From when Reply-To is absent
+  assert.deepEqual(
+    resolveReplyRecipients(
+      { ...incoming, replyTo: undefined },
+      { selfAddress: "me@example.com", all: false },
+    ),
+    { to: ["no-reply@example.com"], cc: [] },
+  );
+
+  // Replying to own sent message still targets original To recipients
+  assert.deepEqual(
+    resolveReplyRecipients(
+      {
+        folder: "sent",
+        from: { name: "Me", address: "me@example.com" },
+        replyTo: [{ address: "alt-me@example.com" }],
+        to: [{ address: "recipient@example.com" }],
+      },
+      { selfAddress: "me@example.com", all: false },
+    ),
+    { to: ["recipient@example.com"], cc: [] },
+  );
+
+  // MailDetail places Reply-To inside metaGrid between From and To
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const source = await readFile(mailDetailPath, "utf8");
+  const fromIdx = source.indexOf('t("mail.from")');
+  const replyToIdx = source.indexOf('t("mail.replyTo")');
+  const toIdx = source.indexOf('t("mail.to")');
+  assert.ok(fromIdx > 0);
+  assert.ok(replyToIdx > fromIdx && replyToIdx < toIdx);
+  assert.ok(source.includes("message.replyTo && message.replyTo.length > 0"));
+});
+
+test("sliceUtf8Buffer truncates on valid UTF-8 code-point boundaries", () => {
+  const sample = Buffer.from("Hello 世界😀!", "utf8");
+  // "Hello " = 6 bytes, "世" = 3 bytes (6..8), "界" = 3 bytes (9..11), "😀" = 4 bytes (12..15), "!" = 1 byte (16)
+  assert.equal(sliceUtf8Buffer(sample, 6).toString("utf8"), "Hello ");
+  assert.equal(sliceUtf8Buffer(sample, 7).toString("utf8"), "Hello ");
+  assert.equal(sliceUtf8Buffer(sample, 8).toString("utf8"), "Hello ");
+  assert.equal(sliceUtf8Buffer(sample, 9).toString("utf8"), "Hello 世");
+  assert.equal(sliceUtf8Buffer(sample, 13).toString("utf8"), "Hello 世界");
+  assert.equal(sliceUtf8Buffer(sample, 15).toString("utf8"), "Hello 世界");
+  assert.equal(sliceUtf8Buffer(sample, 16).toString("utf8"), "Hello 世界😀");
+  assert.equal(sliceUtf8Buffer(sample, 100).toString("utf8"), "Hello 世界😀!");
+  assert.ok(!sliceUtf8Buffer(sample, 14).toString("utf8").includes("\uFFFD"));
+});
+
+test("EmailService stores, retrieves, backfills, truncates, and cleans up raw EML source", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-raw-"));
+  const rawPop3 = [
+    "From: Alice <alice@example.com>",
+    "To: Bob <bob@example.com>",
+    "Subject: Raw EML Test",
+    "Message-ID: <raw-test-1@example.com>",
+    "Date: Thu, 17 Dec 2026 08:25:00 +0800",
+    "MIME-Version: 1.0",
+    'Content-Type: text/plain; charset="utf-8"',
+    "",
+    "Hello 原始邮件内容!",
+  ].join("\r\n");
+
+  const pop3 = await startMockPop3Server([{ uid: "eml-uid-1", raw: rawPop3 }]);
+  const smtp = await startMockSmtpServer();
+
+  const service = new EmailService({ dataDir });
+  try {
+    const account = await service.saveAccount({
+      name: "Bob",
+      email: "bob@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    await service.syncAccounts({ accountId: account.id });
+    const inbox = await service.listMessages({ folder: "inbox", accountId: account.id });
+    assert.equal(inbox.messages.length, 1);
+    const msgId = inbox.messages[0].id;
+
+    // 1. Cached raw EML from POP3 sync matches exact raw wire data
+    const cachedRaw = await service.getMessageRaw(account.id, msgId);
+    assert.equal(cachedRaw.available, true);
+    assert.equal(cachedRaw.truncated, false);
+    assert.equal(cachedRaw.size, Buffer.byteLength(rawPop3, "utf8"));
+    assert.equal(cachedRaw.raw, rawPop3);
+
+    // 2. Truncation works cleanly without splitting UTF-8 characters
+    const preview = await service.getMessageRaw(account.id, msgId, { maxBytes: 40 });
+    assert.equal(preview.available, true);
+    assert.equal(preview.truncated, true);
+    assert.equal(preview.size, Buffer.byteLength(rawPop3, "utf8"));
+    assert.ok(preview.raw.startsWith("From: Alice <alice@example.com>"));
+    assert.ok(preview.raw.length < rawPop3.length);
+
+    // 3. Legacy cache missing raw/.eml backfills on demand from POP3 and caches it
+    const rawDir = join(dataDir, "accounts", account.id, "raw");
+    const rawFilesBefore = await readdir(rawDir);
+    assert.equal(rawFilesBefore.length, 1);
+    await rm(join(rawDir, rawFilesBefore[0]), { force: true });
+    assert.equal(await service.storage.loadMessageRaw(account.id, msgId), null);
+
+    const backfilled = await service.getMessageRaw(account.id, msgId);
+    assert.equal(backfilled.available, true);
+    assert.equal(backfilled.raw, rawPop3);
+    assert.ok((await service.storage.loadMessageRaw(account.id, msgId)) !== null);
+
+    // 4. Sent email persists compiled RFC 5322 raw EML
+    const sent = await service.sendEmail({
+      accountId: account.id,
+      to: ["alice@example.com"],
+      subject: "Sent Raw Check",
+      text: "Outgoing body text",
+    });
+    const sentRaw = await service.getMessageRaw(account.id, sent.id);
+    assert.equal(sentRaw.available, true);
+    assert.equal(sentRaw.truncated, false);
+    assert.ok(sentRaw.raw.includes("Subject: Sent Raw Check"));
+    assert.ok(sentRaw.raw.includes("To: alice@example.com"));
+    assert.ok(sentRaw.raw.includes("Outgoing body text"));
+
+    // 5. Draft has no transmitted EML source
+    const draft = await service.saveDraft({
+      accountId: account.id,
+      to: ["alice@example.com"],
+      subject: "Draft Note",
+      text: "Unsent draft",
+    });
+    const draftRaw = await service.getMessageRaw(account.id, draft.id);
+    assert.deepEqual(draftRaw, {
+      raw: "",
+      size: 0,
+      truncated: false,
+      available: false,
+    });
+
+    // 6. Deleting message permanently removes its raw .eml artifact from disk
+    await service.deleteMessagePermanently(account.id, msgId);
+    assert.equal(await service.storage.loadMessageRaw(account.id, msgId), null);
+  } finally {
+    service.dispose();
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("MailDetail and SettingsScreen expose HTML, TXT, and EML display formats", async () => {
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const settingsPath = fileURLToPath(new URL("../client/SettingsScreen.tsx", import.meta.url));
+  const [mailDetailSource, settingsSource] = await Promise.all([
+    readFile(mailDetailPath, "utf8"),
+    readFile(settingsPath, "utf8"),
+  ]);
+
+  const htmlIdx = mailDetailSource.indexOf('t("mail.formatHtml")');
+  const txtIdx = mailDetailSource.indexOf('t("mail.formatTxt")');
+  const emlIdx = mailDetailSource.indexOf('t("mail.formatEml")');
+  assert.ok(htmlIdx > 0);
+  assert.ok(txtIdx > htmlIdx);
+  assert.ok(emlIdx > txtIdx);
+  assert.ok(mailDetailSource.includes("getMessageRawRpc"));
+  assert.ok(settingsSource.includes('t("settings.formatEml")'));
+});
+
+test("EmailScreen uses mutateAsync for concurrent row actions and cleans up raw EML cache on delete", async () => {
+  const emailScreenPath = fileURLToPath(new URL("../client/EmailScreen.tsx", import.meta.url));
+  const source = await readFile(emailScreenPath, "utf8");
+
+  assert.ok(
+    source.includes("mutateUpdateMessageAsync("),
+    "Row star/trash actions must use mutateAsync so concurrent calls never drop per-call callbacks",
+  );
+  assert.ok(
+    source.includes("mutateDeleteMessageAsync("),
+    "Permanent delete action must use mutateAsync for guaranteed per-call cleanup",
+  );
+  assert.ok(
+    source.includes('queryKey: ["email", "raw", vars.accountId, vars.id]'),
+    "Permanent delete must remove cached raw EML queries for the deleted message",
+  );
+  // Regression guard: handleDeleteMessage must not rely on TanStack Query per-call mutate(..., { onSuccess/onSettled })
+  const handleDeleteIdx = source.indexOf("const handleDeleteMessage = useCallback(");
+  const handleRowDeleteIdx = source.indexOf("const handleRowDelete = useCallback(");
+  assert.ok(handleDeleteIdx > 0 && handleRowDeleteIdx > handleDeleteIdx);
+  const handleDeleteBlock = source.slice(handleDeleteIdx, handleRowDeleteIdx);
+  assert.ok(!handleDeleteBlock.includes("mutateUpdateMessage("));
+  assert.ok(!handleDeleteBlock.includes("mutateDeleteMessage("));
+});
+
+test("MailDetail derives messageKey-scoped format and loadFullEml synchronously before rawEmlQuery", async () => {
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const source = await readFile(mailDetailPath, "utf8");
+
+  const formatOverrideIdx = source.indexOf("formatOverride.messageKey === messageKey");
+  const fullEmlIdx = source.indexOf("fullEmlMessageKey === messageKey");
+  const rawQueryIdx = source.indexOf("const rawEmlQuery = useQuery(");
+
+  assert.ok(formatOverrideIdx > 0, "selectedFormat must be scoped synchronously by messageKey");
+  assert.ok(fullEmlIdx > 0, "loadFullEml must be scoped synchronously by messageKey");
+  assert.ok(
+    rawQueryIdx > formatOverrideIdx && rawQueryIdx > fullEmlIdx,
+    "messageKey-scoped format and loadFullEml must be derived before rawEmlQuery runs",
+  );
+  assert.ok(
+    !source.includes("setLoadFullEml(false)"),
+    "MailDetail must not rely on useEffect setLoadFullEml(false) to clear stale state after render",
   );
 });

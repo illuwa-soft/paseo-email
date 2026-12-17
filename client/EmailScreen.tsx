@@ -34,11 +34,20 @@ import {
   formatAddressFull,
   formatAddressShort,
   formatShortDate,
+  resolveReplyRecipients,
 } from "../shared/format";
 import { AccountModal } from "./AccountModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
 import { useEmailTranslation } from "./i18n";
 import { MailDetail } from "./MailDetail";
+import {
+  buildSelectionNeighborSnapshot,
+  getMessageKey,
+  isSameMessageRef,
+  pickNextMessageAfterDelete,
+  type MessageRef,
+  type SelectionNeighborSnapshot,
+} from "./messageSelection";
 import {
   MessageCardRow,
   MessageTableRow,
@@ -62,9 +71,7 @@ type BatchActionInput =
   | { kind: "restore"; messages: MessageSummary[] }
   | { kind: "deleteForever"; messages: MessageSummary[] };
 
-function messageKey(ref: { accountId: string; id: string }): string {
-  return `${ref.accountId}:${ref.id}`;
-}
+const messageKey = getMessageKey;
 
 function parseDateMs(iso: string): number {
   const ms = Date.parse(iso);
@@ -136,10 +143,22 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [pageLimit, setPageLimit] = useState(100);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
-  const [selectedMessageRef, setSelectedMessageRef] = useState<{
-    accountId: string;
-    id: string;
-  } | null>(null);
+  const [selectedMessageRef, setSelectedMessageRef] = useState<MessageRef | null>(null);
+  const selectedMessageRefRef = useRef<MessageRef | null>(null);
+  selectedMessageRefRef.current = selectedMessageRef;
+  const selectionNeighborsRef = useRef<SelectionNeighborSnapshot | null>(null);
+  const inFlightDeleteKeysRef = useRef<Set<string>>(new Set());
+  const recentlyRemovedKeysRef = useRef<Set<string>>(new Set());
+  const rawMessagesRef = useRef<MessageSummary[]>([]);
+  const visibleMessagesRef = useRef<MessageSummary[]>([]);
+  const viewScopeKey = `${folder}\0${selectedAccountId ?? ""}\0${debouncedSearch}`;
+  const viewScopeKeyRef = useRef(viewScopeKey);
+  viewScopeKeyRef.current = viewScopeKey;
+
+  const updateSelectedMessageRef = useCallback((next: MessageRef | null) => {
+    selectedMessageRefRef.current = next;
+    setSelectedMessageRef(next);
+  }, []);
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
   const [compactSelectionView, setCompactSelectionView] = useState(false);
   const [pendingRowKeys, setPendingRowKeys] = useState<Set<string>>(() => new Set());
@@ -329,6 +348,8 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     setCheckedKeys((prev) => (prev.size > 0 ? new Set() : prev));
     setCompactSelectionView(false);
     setSwipedRowKey(null);
+    recentlyRemovedKeysRef.current.clear();
+    selectionNeighborsRef.current = null;
   }, [folder, selectedAccountId, debouncedSearch]);
 
   useEffect(() => {
@@ -424,7 +445,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     },
   });
 
-  const { mutate: mutateUpdateMessage } = updateMutation;
+  const { mutate: mutateUpdateMessage, mutateAsync: mutateUpdateMessageAsync } = updateMutation;
 
   const lastDeepLinkKeyRef = useRef<string | null>(null);
 
@@ -466,7 +487,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
       setCheckedKeys(new Set());
       setCompactSelectionView(false);
       setSwipedRowKey(null);
-      setSelectedMessageRef({ accountId: params.accountId, id: params.messageId });
+      updateSelectedMessageRef({ accountId: params.accountId, id: params.messageId });
       mutateUpdateMessage({ accountId: params.accountId, id: params.messageId, read: true });
     }
   }, [
@@ -479,14 +500,12 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     stateQuery.data,
     selectedAccountId,
     mutateUpdateMessage,
+    updateSelectedMessageRef,
   ]);
 
   const deleteMutation = useMutation({
     mutationFn: deleteMessage,
     onSuccess: (_res, vars) => {
-      setSelectedMessageRef((curr) =>
-        curr && curr.id === vars.id && curr.accountId === vars.accountId ? null : curr,
-      );
       const key = messageKey(vars);
       setSwipedRowKey((curr) => (curr === key ? null : curr));
       setCheckedKeys((prev) => {
@@ -495,7 +514,14 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         next.delete(key);
         return next;
       });
-      invalidateAll();
+      void queryClient.removeQueries({
+        queryKey: [...DETAIL_KEY, vars.accountId, vars.id],
+      });
+      void queryClient.removeQueries({
+        queryKey: ["email", "raw", vars.accountId, vars.id],
+      });
+      void queryClient.invalidateQueries({ queryKey: STATE_KEY });
+      void queryClient.invalidateQueries({ queryKey: MESSAGES_KEY });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -505,6 +531,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const batchMutation = useMutation({
     mutationFn: async (input: BatchActionInput) => {
       const sourceFolder = folder;
+      const originScopeKey = viewScopeKeyRef.current;
       const removedKeys: string[] = [];
       let succeededCount = 0;
       let failedCount = 0;
@@ -564,12 +591,20 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         }
       }
 
-      return { removedKeys, succeededCount, failedCount, firstError };
+      return { originScopeKey, removedKeys, succeededCount, failedCount, firstError };
     },
-    onSuccess: ({ removedKeys, succeededCount, failedCount, firstError }) => {
+    onSuccess: ({ originScopeKey, removedKeys, succeededCount, failedCount, firstError }) => {
       setSwipedRowKey(null);
       if (removedKeys.length > 0) {
         const removedSet = new Set(removedKeys);
+        if (viewScopeKeyRef.current === originScopeKey) {
+          const rawKeys = new Set(rawMessagesRef.current.map((msg) => messageKey(msg)));
+          for (const key of removedKeys) {
+            if (rawKeys.has(key)) {
+              recentlyRemovedKeysRef.current.add(key);
+            }
+          }
+        }
         setCheckedKeys((prev) => {
           let changed = false;
           const next = new Set<string>();
@@ -582,9 +617,10 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
           }
           return changed ? next : prev;
         });
-        setSelectedMessageRef((curr) =>
-          curr && removedSet.has(messageKey(curr)) ? null : curr,
-        );
+        if (selectedMessageRefRef.current && removedSet.has(messageKey(selectedMessageRefRef.current))) {
+          selectionNeighborsRef.current = null;
+          updateSelectedMessageRef(null);
+        }
       }
       invalidateAll();
       if (failedCount > 0) {
@@ -626,6 +662,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
   const endRowAction = useCallback((key: string) => {
     if (!pendingRowKeysRef.current.has(key)) return;
     pendingRowKeysRef.current.delete(key);
+    if (!mountedRef.current) return;
     setPendingRowKeys((prev) => {
       if (!prev.has(key)) return prev;
       const next = new Set(prev);
@@ -638,7 +675,9 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     mutationFn: () => emptyTrash({ accountId: selectedAccountId }),
     onSuccess: () => {
       setConfirmEmptyTrash(false);
-      setSelectedMessageRef(null);
+      selectionNeighborsRef.current = null;
+      recentlyRemovedKeysRef.current.clear();
+      updateSelectedMessageRef(null);
       setCheckedKeys(new Set());
       setCompactSelectionView(false);
       setSwipedRowKey(null);
@@ -671,6 +710,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     globalCounts,
   ]);
   const rawMessages = messagesQuery.data?.messages ?? [];
+  rawMessagesRef.current = rawMessages;
   const totalInFolder = messagesQuery.data?.total ?? rawMessages.length;
   const isSyncing =
     syncMutation.isPending || (stateQuery.data?.syncingAccountIds.length ?? 0) > 0;
@@ -713,6 +753,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
             msg.snippet,
             msg.from.name ?? "",
             msg.from.address,
+            ...(msg.replyTo ?? []).map((r) => `${r.name ?? ""} ${r.address}`),
             ...msg.to.map((r) => `${r.name ?? ""} ${r.address}`),
           ]
             .join(" ")
@@ -761,6 +802,32 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     sortDir,
     getCorrespondentText,
   ]);
+  visibleMessagesRef.current = visibleMessages;
+
+  useEffect(() => {
+    if (messagesQuery.isPlaceholderData || !messagesQuery.data) return;
+    if (recentlyRemovedKeysRef.current.size === 0) return;
+    const rawKeySet = new Set(rawMessages.map((msg) => messageKey(msg)));
+    for (const key of [...recentlyRemovedKeysRef.current]) {
+      if (!rawKeySet.has(key)) {
+        recentlyRemovedKeysRef.current.delete(key);
+      }
+    }
+  }, [rawMessages, messagesQuery.data, messagesQuery.isPlaceholderData]);
+
+  useEffect(() => {
+    if (!selectedMessageRef) {
+      selectionNeighborsRef.current = null;
+      return;
+    }
+    if (messagesQuery.isPlaceholderData) return;
+    const snapshot = buildSelectionNeighborSnapshot(visibleMessages, selectedMessageRef);
+    if (snapshot) {
+      selectionNeighborsRef.current = snapshot;
+    } else if (selectionNeighborsRef.current?.key !== messageKey(selectedMessageRef)) {
+      selectionNeighborsRef.current = null;
+    }
+  }, [selectedMessageRef, visibleMessages, messagesQuery.isPlaceholderData]);
 
   const toggleSort = useCallback((field: SortField) => {
     setSort((prev) => {
@@ -891,7 +958,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     setCompactSelectionView(false);
   }, []);
 
-  const { mutate: mutateDeleteMessage } = deleteMutation;
+  const { mutateAsync: mutateDeleteMessageAsync } = deleteMutation;
 
   const handleRowToggleStar = useCallback(
     (msg: MessageSummary) => {
@@ -900,72 +967,163 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
       if (!beginRowAction(key)) return;
       setSwipedRowKey((curr) => (curr === key ? null : curr));
       const nextStarred = !msg.starred;
-      mutateUpdateMessage(
-        {
-          accountId: msg.accountId,
-          id: msg.id,
-          starred: nextStarred,
-        },
-        {
-          onSuccess: () => {
-            if (folder === "starred" && !nextStarred) {
-              setCheckedKeys((prev) => {
-                if (!prev.has(key)) return prev;
-                const next = new Set(prev);
-                next.delete(key);
-                return next;
-              });
-            }
-          },
-          onSettled: () => {
-            endRowAction(key);
-          },
-        },
-      );
-    },
-    [beginRowAction, endRowAction, folder, mutateUpdateMessage],
-  );
-
-  const handleRowDelete = useCallback(
-    (msg: MessageSummary) => {
-      if (batchPendingRef.current) return;
-      const key = messageKey(msg);
-      const isPermanent = msg.folder === "trash" || msg.folder === "drafts";
-      if (isPermanent && deletePendingRef.current) return;
-      if (!beginRowAction(key)) return;
-      setSwipedRowKey((curr) => (curr === key ? null : curr));
-      if (isPermanent) {
-        mutateDeleteMessage(
-          { accountId: msg.accountId, id: msg.id },
-          {
-            onSettled: () => {
-              endRowAction(key);
-            },
-          },
-        );
-        return;
-      }
-      mutateUpdateMessage(
-        { accountId: msg.accountId, id: msg.id, folder: "trash" },
-        {
-          onSuccess: () => {
+      void mutateUpdateMessageAsync({
+        accountId: msg.accountId,
+        id: msg.id,
+        starred: nextStarred,
+      })
+        .then(() => {
+          if (!mountedRef.current) return;
+          if (folder === "starred" && !nextStarred) {
             setCheckedKeys((prev) => {
               if (!prev.has(key)) return prev;
               const next = new Set(prev);
               next.delete(key);
               return next;
             });
-            setSelectedMessageRef((curr) =>
-              curr && curr.accountId === msg.accountId && curr.id === msg.id ? null : curr,
-            );
-          },
-          onSettled: () => {
-            endRowAction(key);
-          },
-        },
-      );
+          }
+        })
+        .catch(() => {
+          // Error toast is already handled by updateMutation.onError.
+        })
+        .finally(() => {
+          endRowAction(key);
+        });
     },
-    [beginRowAction, endRowAction, mutateDeleteMessage, mutateUpdateMessage],
+    [beginRowAction, endRowAction, folder, mutateUpdateMessageAsync],
+  );
+
+  const advanceSelectionAfterDelete = useCallback(
+    (
+      deleted: MessageRef,
+      originScopeKey: string,
+      clickSnapshot: SelectionNeighborSnapshot | null,
+    ) => {
+      if (!isSameMessageRef(selectedMessageRefRef.current, deleted)) {
+        return;
+      }
+      if (viewScopeKeyRef.current !== originScopeKey) {
+        selectionNeighborsRef.current = null;
+        updateSelectedMessageRef(null);
+        return;
+      }
+
+      const excludedKeys = new Set<string>([
+        ...inFlightDeleteKeysRef.current,
+        ...recentlyRemovedKeysRef.current,
+      ]);
+      const neighborSnapshot =
+        clickSnapshot ??
+        (selectionNeighborsRef.current?.key === messageKey(deleted)
+          ? selectionNeighborsRef.current
+          : null);
+      const nextMsg = pickNextMessageAfterDelete({
+        visibleMessages: visibleMessagesRef.current,
+        deleted,
+        excludedKeys,
+        neighborSnapshot,
+      });
+
+      if (!nextMsg) {
+        selectionNeighborsRef.current = null;
+        updateSelectedMessageRef(null);
+        return;
+      }
+
+      const nextRef: MessageRef = { accountId: nextMsg.accountId, id: nextMsg.id };
+      selectionNeighborsRef.current = buildSelectionNeighborSnapshot(
+        visibleMessagesRef.current,
+        nextRef,
+      );
+      updateSelectedMessageRef(nextRef);
+      if (!nextMsg.read && nextMsg.folder !== "drafts") {
+        mutateUpdateMessage({ accountId: nextMsg.accountId, id: nextMsg.id, read: true });
+      }
+    },
+    [mutateUpdateMessage, updateSelectedMessageRef],
+  );
+
+  const handleDeleteMessage = useCallback(
+    (msg: Pick<MessageSummary, "accountId" | "id" | "folder">, options?: { permanent?: boolean }) => {
+      if (batchPendingRef.current) return;
+      const key = messageKey(msg);
+      const isPermanent =
+        options?.permanent ?? (msg.folder === "trash" || msg.folder === "drafts");
+      if (isPermanent && deletePendingRef.current) return;
+      if (!beginRowAction(key)) return;
+      setSwipedRowKey((curr) => (curr === key ? null : curr));
+
+      const deletedRef: MessageRef = { accountId: msg.accountId, id: msg.id };
+      const originScopeKey = viewScopeKeyRef.current;
+      const clickSnapshot =
+        buildSelectionNeighborSnapshot(visibleMessagesRef.current, deletedRef) ??
+        (selectionNeighborsRef.current?.key === key ? selectionNeighborsRef.current : null);
+      inFlightDeleteKeysRef.current.add(key);
+
+      const finalizeSuccess = () => {
+        inFlightDeleteKeysRef.current.delete(key);
+        if (
+          viewScopeKeyRef.current === originScopeKey &&
+          rawMessagesRef.current.some((item) => messageKey(item) === key)
+        ) {
+          recentlyRemovedKeysRef.current.add(key);
+        }
+        if (!mountedRef.current) return;
+        advanceSelectionAfterDelete(deletedRef, originScopeKey, clickSnapshot);
+      };
+
+      const finalizeError = () => {
+        inFlightDeleteKeysRef.current.delete(key);
+        recentlyRemovedKeysRef.current.delete(key);
+      };
+
+      if (isPermanent) {
+        void mutateDeleteMessageAsync(deletedRef)
+          .then(() => {
+            finalizeSuccess();
+          })
+          .catch(() => {
+            finalizeError();
+          })
+          .finally(() => {
+            endRowAction(key);
+          });
+        return;
+      }
+
+      void mutateUpdateMessageAsync({ accountId: msg.accountId, id: msg.id, folder: "trash" })
+        .then(() => {
+          if (mountedRef.current) {
+            setCheckedKeys((prev) => {
+              if (!prev.has(key)) return prev;
+              const next = new Set(prev);
+              next.delete(key);
+              return next;
+            });
+          }
+          finalizeSuccess();
+        })
+        .catch(() => {
+          finalizeError();
+        })
+        .finally(() => {
+          endRowAction(key);
+        });
+    },
+    [
+      advanceSelectionAfterDelete,
+      beginRowAction,
+      endRowAction,
+      mutateDeleteMessageAsync,
+      mutateUpdateMessageAsync,
+    ],
+  );
+
+  const handleRowDelete = useCallback(
+    (msg: MessageSummary) => {
+      handleDeleteMessage(msg);
+    },
+    [handleDeleteMessage],
   );
 
   const openDraftInComposer = useCallback(
@@ -1005,49 +1163,26 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         void openDraftInComposer(msg);
         return;
       }
-      setSelectedMessageRef({ accountId: msg.accountId, id: msg.id });
+      const nextRef: MessageRef = { accountId: msg.accountId, id: msg.id };
+      selectionNeighborsRef.current = buildSelectionNeighborSnapshot(
+        visibleMessagesRef.current,
+        nextRef,
+      );
+      updateSelectedMessageRef(nextRef);
       if (!msg.read) {
         mutateUpdateMessage({ accountId: msg.accountId, id: msg.id, read: true });
       }
     },
-    [openDraftInComposer, mutateUpdateMessage],
+    [openDraftInComposer, mutateUpdateMessage, updateSelectedMessageRef],
   );
 
   const handleReply = useCallback(
     (msg: MessageDetail, all: boolean) => {
       const account = accounts.find((a) => a.id === msg.accountId);
-      const selfAddr = account?.email.toLowerCase();
-      const isFromSelf =
-        msg.folder === "sent" ||
-        (Boolean(selfAddr) && msg.from.address.toLowerCase() === selfAddr);
-      const rawTo =
-        isFromSelf && msg.to.length > 0
-          ? msg.to.map((r) => r.address)
-          : [msg.from.address];
-      const toSeen = new Set<string>();
-      const toList: string[] = [];
-      for (const addr of rawTo) {
-        const lower = addr.toLowerCase();
-        if (!toSeen.has(lower)) {
-          toSeen.add(lower);
-          toList.push(addr);
-        }
-      }
-      const ccList: string[] = [];
-
-      if (all) {
-        const seen = new Set<string>(toSeen);
-        if (selfAddr) {
-          seen.add(selfAddr);
-        }
-        for (const recipient of [...msg.to, ...(msg.cc ?? [])]) {
-          const lower = recipient.address.toLowerCase();
-          if (!seen.has(lower)) {
-            seen.add(lower);
-            ccList.push(recipient.address);
-          }
-        }
-      }
+      const { to: toList, cc: ccList } = resolveReplyRecipients(msg, {
+        selfAddress: account?.email,
+        all,
+      });
 
       const refs = [...(msg.references ?? [])];
       if (msg.messageId && !refs.includes(msg.messageId)) {
@@ -1071,13 +1206,19 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
 
   const handleForward = useCallback(
     (msg: MessageDetail) => {
-      const header = [
+      const headerLines = [
         "----------",
         `${t("mail.from")}: ${formatAddressFull(msg.from)}`,
+      ];
+      if (msg.replyTo && msg.replyTo.length > 0) {
+        headerLines.push(`${t("mail.replyTo")}: ${msg.replyTo.map(formatAddressFull).join(", ")}`);
+      }
+      headerLines.push(
         `${t("mail.to")}: ${msg.to.map(formatAddressFull).join(", ")}`,
         "",
         msg.text,
-      ].join("\n");
+      );
+      const header = headerLines.join("\n");
 
       setComposeSeed({
         mode: "forward",
@@ -1603,7 +1744,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         onPress={() => {
           setFolder(item.id);
           setSelectedAccountId(accounts.length === 1 ? null : targetAccountId);
-          setSelectedMessageRef(null);
+          updateSelectedMessageRef(null);
         }}
         style={[
           styles.treeRow,
@@ -2122,7 +2263,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
                     accessibilityRole="button"
                     onPress={() => {
                       setFolder(item.id);
-                      setSelectedMessageRef(null);
+                      updateSelectedMessageRef(null);
                     }}
                     style={[
                       styles.compactTab,
@@ -2159,7 +2300,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
                     accessibilityRole="button"
                     onPress={() => {
                       setSelectedAccountId(active ? null : acc.id);
-                      setSelectedMessageRef(null);
+                      updateSelectedMessageRef(null);
                     }}
                     onLongPress={() => {
                       setEditingAccount(acc);
@@ -2695,6 +2836,11 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
     />
   );
 
+  const isSelectedMessageDeleting =
+    batchMutation.isPending ||
+    deleteMutation.isPending ||
+    Boolean(selectedMessageRef && pendingRowKeys.has(messageKey(selectedMessageRef)));
+
   const detailView = (
     <MailDetail
       message={detailQuery.data?.message ?? null}
@@ -2707,13 +2853,13 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
             : null
       }
       onRetry={() => void detailQuery.refetch()}
-      deleting={deleteMutation.isPending}
+      deleting={isSelectedMessageDeleting}
       theme={theme}
       compact={layout.compact}
       autoLoadImages={autoLoadImages}
       defaultFormat={defaultFormat}
       blockTrackers={blockTrackers}
-      onBack={layout.compact ? () => setSelectedMessageRef(null) : undefined}
+      onBack={layout.compact ? () => updateSelectedMessageRef(null) : undefined}
       onReply={handleReply}
       onForward={handleForward}
       onEditDraft={handleEditDraft}
@@ -2723,17 +2869,12 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
       onToggleRead={(msg) =>
         updateMutation.mutate({ accountId: msg.accountId, id: msg.id, read: !msg.read })
       }
-      onMoveTrash={(msg) => {
-        updateMutation.mutate({ accountId: msg.accountId, id: msg.id, folder: "trash" });
-        setSelectedMessageRef(null);
-      }}
+      onMoveTrash={(msg) => handleDeleteMessage(msg, { permanent: false })}
       onRestore={(msg) => {
         updateMutation.mutate({ accountId: msg.accountId, id: msg.id, folder: "inbox" });
-        setSelectedMessageRef(null);
+        updateSelectedMessageRef(null);
       }}
-      onDeleteForever={(msg) =>
-        deleteMutation.mutate({ accountId: msg.accountId, id: msg.id })
-      }
+      onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}
     />
   );
 
@@ -2781,7 +2922,7 @@ export function EmailScreen({ theme, layout, params, openScreen }: PluginScreenP
         onDeleted={(removedId) => {
           setSwipedRowKey(null);
           if (selectedAccountId === removedId) setSelectedAccountId(null);
-          if (selectedMessageRef?.accountId === removedId) setSelectedMessageRef(null);
+          if (selectedMessageRef?.accountId === removedId) updateSelectedMessageRef(null);
           setCheckedKeys((prev) => {
             if (prev.size === 0) return prev;
             const prefix = `${removedId}:`;

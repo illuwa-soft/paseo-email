@@ -1,10 +1,11 @@
 import { type PluginHostProps, useRpc } from "@getpaseo/plugin/client";
-import { HtmlFrame, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useMutation } from "@tanstack/react-query";
+import { copyText, HtmlFrame, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   getAttachmentRpc,
+  getMessageRawRpc,
   type AttachmentMeta,
   type MailFormat,
   type MessageDetail,
@@ -131,28 +132,119 @@ export function MailDetail({
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
   const getAttachment = useRpc(getAttachmentRpc);
-
-  const [allowImages, setAllowImages] = useState(autoLoadImages);
-  const [preferPlain, setPreferPlain] = useState(defaultFormat === "txt");
-  const [confirmDeleteForever, setConfirmDeleteForever] = useState(false);
-  const [attachmentsExpanded, setAttachmentsExpanded] = useState(true);
-  const [recipientsExpanded, setRecipientsExpanded] = useState(false);
+  const getMessageRaw = useRpc(getMessageRawRpc);
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
 
+  const [imagesOverride, setImagesOverride] = useState<{
+    messageKey: string;
+    baseAutoLoad: boolean;
+    allow: boolean;
+  } | null>(null);
+  const [formatOverride, setFormatOverride] = useState<{
+    messageKey: string;
+    baseDefault: MailFormat;
+    format: MailFormat;
+  } | null>(null);
+  const [fullEmlMessageKey, setFullEmlMessageKey] = useState<string | null>(null);
+  const [confirmDeleteMessageKey, setConfirmDeleteMessageKey] = useState<string | null>(null);
+  const [attachmentsOverride, setAttachmentsOverride] = useState<{
+    messageKey: string;
+    expanded: boolean;
+  } | null>(null);
+  const [recipientsOverride, setRecipientsOverride] = useState<{
+    messageKey: string;
+    expanded: boolean;
+  } | null>(null);
+
+  // Derive per-message UI state synchronously by messageKey (and base settings)
+  // so queries and child frames never observe stale values from the previous message.
+  const allowImages =
+    messageKey !== null &&
+    imagesOverride !== null &&
+    imagesOverride.messageKey === messageKey &&
+    imagesOverride.baseAutoLoad === autoLoadImages
+      ? imagesOverride.allow
+      : autoLoadImages;
+
+  const selectedFormat: MailFormat =
+    messageKey !== null &&
+    formatOverride !== null &&
+    formatOverride.messageKey === messageKey &&
+    formatOverride.baseDefault === defaultFormat
+      ? formatOverride.format
+      : defaultFormat;
+
+  const loadFullEml = messageKey !== null && fullEmlMessageKey === messageKey;
+  const confirmDeleteForever = messageKey !== null && confirmDeleteMessageKey === messageKey;
+  const attachmentsExpanded =
+    messageKey !== null && attachmentsOverride?.messageKey === messageKey
+      ? attachmentsOverride.expanded
+      : true;
+  const recipientsExpanded =
+    messageKey !== null && recipientsOverride?.messageKey === messageKey
+      ? recipientsOverride.expanded
+      : false;
+
+  // Garbage-collect stale overrides after navigation or setting changes so
+  // returning to a previously viewed message starts fresh.
   useEffect(() => {
-    setConfirmDeleteForever(false);
-    setAttachmentsExpanded(true);
-    setRecipientsExpanded(false);
+    setFullEmlMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
+    setConfirmDeleteMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
+    setAttachmentsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
+    setRecipientsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
   }, [messageKey]);
 
   useEffect(() => {
-    setPreferPlain(defaultFormat === "txt");
+    setFormatOverride((prev) =>
+      prev && (prev.messageKey !== messageKey || prev.baseDefault !== defaultFormat) ? null : prev,
+    );
   }, [messageKey, defaultFormat]);
 
   useEffect(() => {
-    setAllowImages(autoLoadImages);
+    setImagesOverride((prev) =>
+      prev && (prev.messageKey !== messageKey || prev.baseAutoLoad !== autoLoadImages) ? null : prev,
+    );
   }, [messageKey, autoLoadImages]);
+
+  const handleSelectFormat = useCallback(
+    (format: MailFormat) => {
+      if (!messageKey) return;
+      setFormatOverride({ messageKey, baseDefault: defaultFormat, format });
+    },
+    [messageKey, defaultFormat],
+  );
+
+  const handleAllowImages = useCallback(() => {
+    if (!messageKey) return;
+    setImagesOverride({ messageKey, baseAutoLoad: autoLoadImages, allow: true });
+  }, [messageKey, autoLoadImages]);
+
+  const handleLoadFullEml = useCallback(() => {
+    if (!messageKey) return;
+    setFullEmlMessageKey(messageKey);
+  }, [messageKey]);
+
+  const handleArmDeleteForever = useCallback(() => {
+    if (!messageKey) return;
+    setConfirmDeleteMessageKey(messageKey);
+  }, [messageKey]);
+
+  const handleToggleAttachments = useCallback(() => {
+    if (!messageKey) return;
+    setAttachmentsOverride((prev) => ({
+      messageKey,
+      expanded: prev?.messageKey === messageKey ? !prev.expanded : false,
+    }));
+  }, [messageKey]);
+
+  const handleToggleRecipients = useCallback(() => {
+    if (!messageKey) return;
+    setRecipientsOverride((prev) => ({
+      messageKey,
+      expanded: prev?.messageKey === messageKey ? !prev.expanded : true,
+    }));
+  }, [messageKey]);
 
   const handleFrameMessage = useCallback((payload: unknown) => {
     if (
@@ -204,6 +296,37 @@ export function MailDetail({
   const blockedTrackerCount = preparedHtml?.blockedTotal ?? 0;
   const hasAnyImages = preparedHtml?.hasImages ?? false;
   const effectiveExternalImageOrigins = preparedHtml?.externalImageOrigins ?? [];
+  const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
+  const effectiveFormat: MailFormat =
+    selectedFormat === "eml" ? "eml" : selectedFormat === "html" && hasHtml ? "html" : "txt";
+
+  const rawEmlQuery = useQuery({
+    queryKey: ["email", "raw", message?.accountId, message?.id, loadFullEml],
+    queryFn: () =>
+      getMessageRaw({
+        accountId: message!.accountId,
+        id: message!.id,
+        full: loadFullEml || undefined,
+      }),
+    enabled: Boolean(message) && effectiveFormat === "eml",
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === message?.accountId && prevQuery?.queryKey[3] === message?.id
+        ? prev
+        : undefined,
+    staleTime: 5 * 60_000,
+  });
+
+  const handleCopyEml = useCallback(() => {
+    const raw = rawEmlQuery.data?.raw;
+    if (!raw) return;
+    void copyText(raw)
+      .then(() => {
+        toast.show(t("mail.emlCopied"), { variant: "success" });
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : String(err));
+      });
+  }, [rawEmlQuery.data?.raw, t, toast]);
 
   const totalAttachmentSize = useMemo(() => {
     if (!message || message.attachments.length === 0) return 0;
@@ -308,15 +431,17 @@ export function MailDetail({
 
   const isTrash = message.folder === "trash";
   const isDraft = message.folder === "drafts";
-  const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
-  const effectivePlain = !hasHtml || preferPlain;
   const showActionLabels = !compact;
+  const replyToText = message.replyTo ? message.replyTo.map(formatAddressFull).join(", ") : "";
   const toText = message.to.map(formatAddressFull).join(", ");
   const ccText = message.cc ? message.cc.map(formatAddressFull).join(", ") : "";
   const sizeText =
     typeof message.size === "number" && Number.isFinite(message.size) && message.size >= 0
       ? formatFileSize(message.size)
       : "—";
+  const replyToExpandable = Boolean(
+    message.replyTo && (message.replyTo.length > 2 || replyToText.length > 60),
+  );
   const toExpandable = message.to.length > 2 || toText.length > 60;
   const ccExpandable = Boolean(message.cc && (message.cc.length > 2 || ccText.length > 60));
 
@@ -465,7 +590,7 @@ export function MailDetail({
                     danger
                     disabled={deleting}
                     theme={theme}
-                    onPress={() => setConfirmDeleteForever(true)}
+                    onPress={handleArmDeleteForever}
                   />
                 )}
               </>
@@ -475,7 +600,7 @@ export function MailDetail({
                 label={t("mail.trash")}
                 showLabel={showActionLabels}
                 danger={isDraft}
-                disabled={isDraft && deleting}
+                disabled={deleting}
                 theme={theme}
                 onPress={() => (isDraft ? onDeleteForever(message) : onMoveTrash(message))}
               />
@@ -499,7 +624,7 @@ export function MailDetail({
           </Text>
         </View>
 
-        {/* Structured Header Metadata Grid (From / To / Cc / Date / Size) */}
+        {/* Structured Header Metadata Grid (From / Reply-To / To / Cc / Date / Size) */}
         <View style={[styles.metaGrid, { borderTopColor: theme.colors.border }]}>
           <View style={styles.metaRow}>
             <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
@@ -545,11 +670,47 @@ export function MailDetail({
             </View>
           </View>
 
+          {message.replyTo && message.replyTo.length > 0 && (
+            <Pressable
+              accessibilityRole={replyToExpandable ? "button" : undefined}
+              disabled={!replyToExpandable}
+              onPress={handleToggleRecipients}
+              style={[styles.metaRow, styles.metaRowTop]}
+            >
+              <Text
+                style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
+              >
+                {t("mail.replyTo")}
+              </Text>
+              <Text
+                selectable
+                numberOfLines={recipientsExpanded ? undefined : 2}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeSm,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {replyToText}
+              </Text>
+              {replyToExpandable && (
+                <View style={styles.metaChevron}>
+                  <Icon
+                    name={recipientsExpanded ? "ChevronDown" : "ChevronRight"}
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
+              )}
+            </Pressable>
+          )}
+
           {message.to.length > 0 && (
             <Pressable
               accessibilityRole={toExpandable ? "button" : undefined}
               disabled={!toExpandable}
-              onPress={() => setRecipientsExpanded((v) => !v)}
+              onPress={handleToggleRecipients}
               style={[styles.metaRow, styles.metaRowTop]}
             >
               <Text
@@ -585,7 +746,7 @@ export function MailDetail({
             <Pressable
               accessibilityRole={ccExpandable ? "button" : undefined}
               disabled={!ccExpandable}
-              onPress={() => setRecipientsExpanded((v) => !v)}
+              onPress={handleToggleRecipients}
               style={[styles.metaRow, styles.metaRowTop]}
             >
               <Text
@@ -676,20 +837,21 @@ export function MailDetail({
                   accessibilityRole="button"
                   accessibilityLabel={t("mail.formatHtml")}
                   disabled={!hasHtml}
-                  onPress={() => setPreferPlain(false)}
+                  onPress={() => handleSelectFormat("html")}
                   style={[
                     styles.formatSegmentBtn,
-                    !effectivePlain && { backgroundColor: theme.colors.surface2 },
+                    effectiveFormat === "html" && { backgroundColor: theme.colors.surface2 },
                     !hasHtml && { opacity: 0.45 },
                   ]}
                 >
                   <Text
                     style={{
                       fontSize: fontSizeSm - 1,
-                      fontWeight: !effectivePlain ? "600" : "500",
-                      color: !effectivePlain
-                        ? theme.colors.accent
-                        : theme.colors.foregroundMuted,
+                      fontWeight: effectiveFormat === "html" ? "600" : "500",
+                      color:
+                        effectiveFormat === "html"
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted,
                     }}
                   >
                     {t("mail.formatHtml")}
@@ -701,27 +863,53 @@ export function MailDetail({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("mail.formatTxt")}
-                  onPress={() => setPreferPlain(true)}
+                  onPress={() => handleSelectFormat("txt")}
                   style={[
                     styles.formatSegmentBtn,
-                    effectivePlain && { backgroundColor: theme.colors.surface2 },
+                    effectiveFormat === "txt" && { backgroundColor: theme.colors.surface2 },
                   ]}
                 >
                   <Text
                     style={{
                       fontSize: fontSizeSm - 1,
-                      fontWeight: effectivePlain ? "600" : "500",
-                      color: effectivePlain
-                        ? theme.colors.accent
-                        : theme.colors.foregroundMuted,
+                      fontWeight: effectiveFormat === "txt" ? "600" : "500",
+                      color:
+                        effectiveFormat === "txt"
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted,
                     }}
                   >
                     {t("mail.formatTxt")}
                   </Text>
                 </Pressable>
+                <View
+                  style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.formatEml")}
+                  onPress={() => handleSelectFormat("eml")}
+                  style={[
+                    styles.formatSegmentBtn,
+                    effectiveFormat === "eml" && { backgroundColor: theme.colors.surface2 },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: effectiveFormat === "eml" ? "600" : "500",
+                      color:
+                        effectiveFormat === "eml"
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("mail.formatEml")}
+                  </Text>
+                </Pressable>
               </View>
 
-              {!effectivePlain && blockTrackers && blockedTrackerCount > 0 && (
+              {effectiveFormat === "html" && blockTrackers && blockedTrackerCount > 0 && (
                 <View
                   style={[
                     styles.trackerBadge,
@@ -744,13 +932,41 @@ export function MailDetail({
                   </Text>
                 </View>
               )}
+
+              {effectiveFormat === "eml" &&
+                rawEmlQuery.data?.available &&
+                rawEmlQuery.data.raw.length > 0 && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("mail.emlCopy")}
+                    onPress={handleCopyEml}
+                    style={({ pressed }) => [
+                      styles.trackerBadge,
+                      {
+                        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: fontSizeSm - 1,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {t("mail.emlCopy")}
+                    </Text>
+                  </Pressable>
+                )}
             </View>
           </View>
         </View>
       </View>
 
       {/* HTML Hidden Images Notice Bar */}
-      {!effectivePlain && hasAnyImages && !allowImages && (
+      {effectiveFormat === "html" && hasAnyImages && !allowImages && (
         <View
           style={[
             styles.remoteBar,
@@ -775,7 +991,7 @@ export function MailDetail({
             accessibilityRole="button"
             accessibilityLabel={t("mail.loadImages")}
             hitSlop={6}
-            onPress={() => setAllowImages(true)}
+            onPress={handleAllowImages}
             style={({ pressed }) => [
               styles.remoteImagesLink,
               { opacity: pressed ? 0.55 : 1 },
@@ -794,12 +1010,62 @@ export function MailDetail({
         </View>
       )}
 
+      {/* Raw EML Truncation Notice Bar */}
+      {effectiveFormat === "eml" &&
+        rawEmlQuery.data?.available &&
+        rawEmlQuery.data.truncated && (
+          <View
+            style={[
+              styles.remoteBar,
+              {
+                backgroundColor: theme.colors.surface2,
+                borderBottomColor: theme.colors.border,
+                borderLeftColor: theme.colors.accent,
+              },
+            ]}
+          >
+            <Icon name="FileCode2" size={15} color={theme.colors.accent} />
+            <Text
+              style={{
+                flexShrink: 1,
+                color: theme.colors.foreground,
+                fontSize: fontSizeSm,
+              }}
+            >
+              {t("mail.emlTruncated", { total: formatFileSize(rawEmlQuery.data.size) })}
+            </Text>
+            {!loadFullEml && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("mail.emlLoadFull")}
+                hitSlop={6}
+                disabled={rawEmlQuery.isFetching}
+                onPress={handleLoadFullEml}
+                style={({ pressed }) => [
+                  styles.remoteImagesLink,
+                  { opacity: pressed || rawEmlQuery.isFetching ? 0.55 : 1 },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: theme.colors.accent,
+                    fontSize: fontSizeSm,
+                    textDecorationLine: "underline",
+                  }}
+                >
+                  {t("mail.emlLoadFull")}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+
       {/* Scrollable Email Body Canvas */}
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {!effectivePlain && htmlDocument ? (
+        {effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
             key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}`}
             html={htmlDocument}
@@ -811,6 +1077,91 @@ export function MailDetail({
             autoHeight={{ min: 120, max: 4000 }}
             onMessage={handleFrameMessage}
           />
+        ) : effectiveFormat === "eml" ? (
+          rawEmlQuery.isPending && !rawEmlQuery.data ? (
+            <View style={styles.emlStateWrap}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                {t("app.loading")}
+              </Text>
+            </View>
+          ) : rawEmlQuery.isError && !rawEmlQuery.data ? (
+            <View style={styles.emlStateWrap}>
+              <Icon name="AlertCircle" size={22} color={theme.colors.statusDanger} />
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeSm,
+                  fontWeight: "600",
+                  textAlign: "center",
+                }}
+              >
+                {t("mail.emlLoadError")}
+              </Text>
+              {rawEmlQuery.error instanceof Error && rawEmlQuery.error.message ? (
+                <Text
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: fontSizeSm,
+                    textAlign: "center",
+                  }}
+                >
+                  {rawEmlQuery.error.message}
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void rawEmlQuery.refetch()}
+                style={[styles.primaryAction, { backgroundColor: theme.colors.accent, marginTop: 4 }]}
+              >
+                <Icon name="RefreshCw" size={13} color={theme.colors.accentForeground} />
+                <Text
+                  style={{
+                    color: theme.colors.accentForeground,
+                    fontSize: fontSizeSm,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("app.retry")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : rawEmlQuery.data && !rawEmlQuery.data.available ? (
+            <View style={styles.emlStateWrap}>
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fontSizeSm,
+                  textAlign: "center",
+                }}
+              >
+                {t("mail.emlUnavailable")}
+              </Text>
+            </View>
+          ) : (
+            <View
+              style={[
+                styles.emlBlock,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <Text
+                selectable
+                style={[
+                  styles.emlText,
+                  {
+                    color: theme.colors.foreground,
+                    fontSize: fontSizeSm,
+                    lineHeight: Math.round(fontSizeSm * 1.55),
+                  },
+                ]}
+              >
+                {rawEmlQuery.data?.raw ?? ""}
+              </Text>
+            </View>
+          )
         ) : (
           <Text
             selectable
@@ -835,7 +1186,7 @@ export function MailDetail({
         >
           <Pressable
             accessibilityRole="button"
-            onPress={() => setAttachmentsExpanded((v) => !v)}
+            onPress={handleToggleAttachments}
             style={styles.attachmentHeader}
           >
             <Icon
@@ -997,7 +1348,7 @@ const styles = StyleSheet.create({
     paddingTop: 2,
   },
   metaLabel: {
-    width: 52,
+    width: 58,
     textAlign: "right",
     fontWeight: "600",
   },
@@ -1036,6 +1387,24 @@ const styles = StyleSheet.create({
   },
   scroll: {
     flex: 1,
+  },
+  emlStateWrap: {
+    paddingVertical: 32,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  emlBlock: {
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 12,
+  },
+  emlText: {
+    fontFamily: Platform.select({
+      ios: "Menlo",
+      android: "monospace",
+      default: "monospace",
+    }),
   },
   attachmentPane: {
     borderTopWidth: 1,

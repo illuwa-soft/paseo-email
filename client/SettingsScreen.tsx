@@ -395,11 +395,15 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
             options={[
               { label: t("settings.formatHtml"), value: "html" },
               { label: t("settings.formatTxt"), value: "txt" },
+              { label: t("settings.formatEml"), value: "eml" },
             ]}
             disabled={settings.saving}
             onValueChange={(next) => {
               if (settings.saving) return;
-              if ((next === "html" || next === "txt") && next !== values.defaultFormat) {
+              if (
+                (next === "html" || next === "txt" || next === "eml") &&
+                next !== values.defaultFormat
+              ) {
                 void persist({ ...values, defaultFormat: next });
               }
             }}
