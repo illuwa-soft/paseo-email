@@ -337,12 +337,39 @@ export function MailDetail({
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const fontSizeLg = theme.fontSize?.lg ?? 16;
 
+  const compactBackBar =
+    compact && onBack ? (
+      <View
+        style={[
+          styles.compactTopBar,
+          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+        ]}
+      >
+        <Pressable
+          accessibilityRole="button"
+          onPress={onBack}
+          style={[
+            styles.headerActionBtn,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <Icon name="ChevronLeft" size={14} color={theme.colors.accent} />
+          <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}>
+            {t("app.back")}
+          </Text>
+        </Pressable>
+      </View>
+    ) : null;
+
   if (loading && !message) {
     return (
-      <View style={[styles.emptyWrap, { backgroundColor: theme.colors.surface0 }]}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-          {t("app.loading")}
-        </Text>
+      <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
+        {compactBackBar}
+        <View style={styles.emptyWrap}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+            {t("app.loading")}
+          </Text>
+        </View>
       </View>
     );
   }
@@ -350,28 +377,7 @@ export function MailDetail({
   if (error && !message) {
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-        {compact && onBack ? (
-          <View
-            style={[
-              styles.compactTopBar,
-              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <Pressable
-              accessibilityRole="button"
-              onPress={onBack}
-              style={[
-                styles.headerActionBtn,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Icon name="ChevronLeft" size={14} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "500" }}>
-                {t("app.back")}
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
+        {compactBackBar}
         <View style={styles.emptyWrap}>
           <Icon name="AlertCircle" size={26} color={theme.colors.statusDanger} />
           <Text
@@ -420,11 +426,14 @@ export function MailDetail({
 
   if (!message) {
     return (
-      <View style={[styles.emptyWrap, { backgroundColor: theme.colors.surface0 }]}>
-        <Icon name="MailOpen" size={32} color={theme.colors.border} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-          {t("app.selectMessagePrompt")}
-        </Text>
+      <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
+        {compactBackBar}
+        <View style={styles.emptyWrap}>
+          <Icon name="MailOpen" size={32} color={theme.colors.border} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+            {t("app.selectMessagePrompt")}
+          </Text>
+        </View>
       </View>
     );
   }

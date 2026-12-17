@@ -2915,24 +2915,31 @@ test("MailDetail derives messageKey-scoped format and loadFullEml synchronously 
   );
 });
 
-test("Email settings use a modal and the toolbar omits the account setup icon", async () => {
+test("Email settings and compact accounts drawer use host Modal and the toolbar omits account setup icon", async () => {
   const emailScreenPath = fileURLToPath(new URL("../client/EmailScreen.tsx", import.meta.url));
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
   const settingsPath = fileURLToPath(new URL("../client/SettingsScreen.tsx", import.meta.url));
   const indexPath = fileURLToPath(new URL("../index.client.tsx", import.meta.url));
   const i18nPath = fileURLToPath(new URL("../client/i18n.ts", import.meta.url));
-  const [emailSource, settingsSource, indexSource, i18nSource] = await Promise.all([
-    readFile(emailScreenPath, "utf8"),
-    readFile(settingsPath, "utf8"),
-    readFile(indexPath, "utf8"),
-    readFile(i18nPath, "utf8"),
-  ]);
+  const [emailSource, mailDetailSource, settingsSource, indexSource, i18nSource] =
+    await Promise.all([
+      readFile(emailScreenPath, "utf8"),
+      readFile(mailDetailPath, "utf8"),
+      readFile(settingsPath, "utf8"),
+      readFile(indexPath, "utf8"),
+      readFile(i18nPath, "utf8"),
+    ]);
 
   const toolbarStart = emailSource.indexOf("const renderUnifiedToolbar");
-  const toolbarEnd = emailSource.indexOf("const renderFolderTreeRow");
+  const toolbarEnd = emailSource.indexOf("const showAccountDot");
   assert.ok(toolbarStart >= 0 && toolbarEnd > toolbarStart);
   const toolbarSource = emailSource.slice(toolbarStart, toolbarEnd);
   assert.ok(!toolbarSource.includes('name="UserPlus"'));
   assert.ok(!toolbarSource.includes('t("app.addAccount")'));
+  assert.ok(
+    !toolbarSource.includes('name="Settings"'),
+    "Compact toolbar should not duplicate the settings button already present in the drawer footer",
+  );
   const menuIdx = toolbarSource.indexOf('name="Menu"');
   const getMessagesIdx = toolbarSource.indexOf('t("app.getMessages")');
   assert.ok(
@@ -2942,20 +2949,88 @@ test("Email settings use a modal and the toolbar omits the account setup icon", 
   assert.ok(toolbarSource.includes("setCompactDrawerOpen((v) => !v)"));
 
   const folderPaneStart = emailSource.indexOf("const renderFolderPane");
-  assert.ok(folderPaneStart > toolbarEnd);
-  const folderPaneSource = emailSource.slice(folderPaneStart, emailSource.indexOf("const showAccountDot"));
+  const screenBodyStart = emailSource.indexOf("const renderScreenBody");
+  assert.ok(folderPaneStart >= 0 && screenBodyStart > folderPaneStart);
+  const folderPaneSource = emailSource.slice(folderPaneStart, screenBodyStart);
   assert.ok(folderPaneSource.includes('t("app.addAccount")'));
-  assert.ok(folderPaneSource.includes('t("app.close")'));
+  assert.ok(folderPaneSource.includes('t("app.settings")'));
+  assert.ok(
+    folderPaneSource.includes("{!inDrawer && ("),
+    "Compact Accounts modal should omit the duplicate sub-header already owned by host Modal",
+  );
 
-  assert.ok(emailSource.includes("styles.compactDrawerOverlay"));
+  const listActionsStart = emailSource.indexOf("styles.listActions");
+  const compactSearchStart = emailSource.indexOf("styles.compactSearchBar");
+  assert.ok(listActionsStart >= 0 && compactSearchStart > listActionsStart);
+  const listActionsSource = emailSource.slice(listActionsStart, compactSearchStart);
+  assert.ok(
+    listActionsSource.includes("{!layout.compact && ("),
+    "Quick Filter button should hide its label text in compact mode to prevent header crowding",
+  );
+
+  // Compact Accounts drawer must use Paseo's host Modal (never inline absolute overlay that can render below viewport)
+  assert.ok(
+    !emailSource.includes("styles.compactDrawerOverlay"),
+    "Compact Accounts drawer should not use an inline absolute overlay",
+  );
+  assert.ok(
+    !emailSource.includes("StyleSheet.absoluteFillObject"),
+    "EmailScreen should not rely on StyleSheet.absoluteFillObject for modal overlays",
+  );
+  assert.ok(emailSource.includes("open={compactAccountsModalOpen}"));
+  assert.ok(emailSource.includes("onOpenChange={setCompactDrawerOpen}"));
+  assert.ok(emailSource.includes("scrollable={false}"));
   assert.ok(emailSource.includes("renderFolderPane({ inDrawer: true })"));
+  assert.ok(emailSource.includes("style={styles.messageList}"));
   assert.ok(!emailSource.includes("styles.compactStrip"));
   assert.ok(emailSource.includes("<EmailSettingsModal"));
-  assert.ok(
-    (emailSource.match(/<EmailSettingsModal/g) ?? []).length >= 4,
-    "EmailSettingsModal should be mounted in loading, error, empty, and main states",
+  assert.equal(
+    (emailSource.match(/<EmailSettingsModal/g) ?? []).length,
+    1,
+    "EmailSettingsModal should be mounted once at the stable root container across loading/error/empty/main states",
   );
+  assert.ok(emailSource.includes("const openSettingsModal = useCallback("));
+  assert.ok(emailSource.includes("const openAccountModal = useCallback("));
+  assert.ok(emailSource.includes("const openComposeModal = useCallback("));
+  assert.ok(emailSource.includes("const closeAllOverlays = useCallback("));
   assert.ok(emailSource.includes("setSettingsModalOpen(true)"));
+
+  // Modal-to-modal handoff defers presenting the next host Modal and cleans up timers
+  assert.ok(emailSource.includes("MODAL_TRANSITION_DELAY_MS"));
+  assert.ok(emailSource.includes("modalTransitionTimerRef"));
+  assert.ok(emailSource.includes("const scheduleOverlayOpen = useCallback("));
+  assert.ok(emailSource.includes("const clearModalTransitionTimer = useCallback("));
+  const closeAllStart = emailSource.indexOf("const closeAllOverlays = useCallback(");
+  const openSettingsStart = emailSource.indexOf("const openSettingsModal = useCallback(");
+  assert.ok(closeAllStart >= 0 && openSettingsStart > closeAllStart);
+  assert.ok(
+    emailSource.slice(closeAllStart, openSettingsStart).includes("clearModalTransitionTimer()"),
+    "closeAllOverlays must cancel any pending modal transition timer",
+  );
+  const unmountEffectStart = emailSource.indexOf("mountedRef.current = true;");
+  const persistPrefStart = emailSource.indexOf("const persistDisplayPreference = useCallback(");
+  assert.ok(unmountEffectStart >= 0 && persistPrefStart > unmountEffectStart);
+  assert.ok(
+    emailSource.slice(unmountEffectStart, persistPrefStart).includes("clearModalTransitionTimer()"),
+    "EmailScreen unmount cleanup must clear any pending modal transition timer",
+  );
+
+  // Compose modal closes and cancels pending transitions when all accounts are removed
+  const accountCountEffectStart = emailSource.indexOf("if (accountCount === 0)");
+  assert.ok(accountCountEffectStart >= 0);
+  const accountCountEffectBlock = emailSource.slice(
+    accountCountEffectStart,
+    accountCountEffectStart + 240,
+  );
+  assert.ok(
+    accountCountEffectBlock.includes("setComposeOpen(false)"),
+    "EmailScreen must close composeOpen when accountCount === 0",
+  );
+  assert.ok(
+    accountCountEffectBlock.includes("clearModalTransitionTimer()"),
+    "EmailScreen must cancel pending compose transitions when accountCount === 0",
+  );
+
   assert.ok(!emailSource.includes('openScreen({ screenId: "settings" })'));
   assert.ok(settingsSource.includes("<Modal"));
   assert.ok(settingsSource.includes("export function EmailSettingsModal"));
@@ -2964,6 +3039,34 @@ test("Email settings use a modal and the toolbar omits the account setup icon", 
   assert.ok(indexSource.includes('params: { settings: "1", nonce: String(Date.now()) }'));
   assert.ok(i18nSource.includes('folderPaneTitle: "Accounts"'));
   assert.ok(i18nSource.includes('folderPaneTitle: "账户"'));
-  assert.ok(i18nSource.includes('close: "Close"'));
-  assert.ok(i18nSource.includes('close: "关闭"'));
+
+  // Compact MailDetail loading, error, and empty fallback states must all keep the back bar accessible
+  const compactBackBarStart = mailDetailSource.indexOf("const compactBackBar =");
+  const loadingStart = mailDetailSource.indexOf("if (loading && !message)");
+  const errorStart = mailDetailSource.indexOf("if (error && !message)");
+  const emptyStart = mailDetailSource.indexOf("if (!message)", errorStart);
+  const isTrashStart = mailDetailSource.indexOf('const isTrash = message.folder === "trash";');
+  assert.ok(
+    compactBackBarStart >= 0 &&
+      loadingStart > compactBackBarStart &&
+      errorStart > loadingStart &&
+      emptyStart > errorStart &&
+      isTrashStart > emptyStart,
+  );
+  assert.ok(
+    mailDetailSource.slice(compactBackBarStart, loadingStart).includes("compact && onBack"),
+    "Shared compactBackBar must be gated by compact && onBack",
+  );
+  assert.ok(
+    mailDetailSource.slice(loadingStart, errorStart).includes("{compactBackBar}"),
+    "Compact MailDetail loading state must keep the back button accessible",
+  );
+  assert.ok(
+    mailDetailSource.slice(errorStart, emptyStart).includes("{compactBackBar}"),
+    "Compact MailDetail error state must keep the back button accessible",
+  );
+  assert.ok(
+    mailDetailSource.slice(emptyStart, isTrashStart).includes("{compactBackBar}"),
+    "Compact MailDetail empty (!message) fallback state must keep the back button accessible",
+  );
 });

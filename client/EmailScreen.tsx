@@ -4,9 +4,9 @@ import {
   useSettings,
   useSubscription,
 } from "@getpaseo/plugin/client";
-import { FlatList, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { FlatList, Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   deleteMessageRpc,
@@ -61,6 +61,9 @@ const STATE_KEY = ["email", "state"];
 const MESSAGES_KEY = ["email", "messages"];
 const DETAIL_KEY = ["email", "detail"];
 const MAX_PAGE_LIMIT = 2000;
+const MODAL_TRANSITION_DELAY_MS = 200;
+
+type OverlayModalKind = "drawer" | "account" | "settings" | "compose";
 
 type SortField = "date" | "subject" | "correspondent" | "starred" | "unread";
 type SortDir = "asc" | "desc";
@@ -175,6 +178,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const savingPrefRef = useRef(false);
   const awaitingSaveRef = useRef<{ revision: string; patch: DisplayPrefPatch } | null>(null);
   const mountedRef = useRef(true);
+  const accountCountRef = useRef(0);
   const [quickFilterOpen, setQuickFilterOpen] = useState(false);
   const [quickFilterText, setQuickFilterText] = useState("");
   const [filterUnread, setFilterUnread] = useState(false);
@@ -195,6 +199,90 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeSeed, setComposeSeed] = useState<ComposeSeed | null>(null);
+  const modalTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingOverlayTargetRef = useRef<OverlayModalKind | null>(null);
+  const openOverlaysRef = useRef({
+    drawer: false,
+    account: false,
+    settings: false,
+    compose: false,
+  });
+
+  const clearModalTransitionTimer = useCallback(() => {
+    if (modalTransitionTimerRef.current !== null) {
+      clearTimeout(modalTransitionTimerRef.current);
+      modalTransitionTimerRef.current = null;
+    }
+    pendingOverlayTargetRef.current = null;
+  }, []);
+
+  const scheduleOverlayOpen = useCallback(
+    (target: OverlayModalKind, openTarget: () => void) => {
+      const hadPendingTransition = modalTransitionTimerRef.current !== null;
+      clearModalTransitionTimer();
+
+      const openState = openOverlaysRef.current;
+      const hasOtherOpenModal =
+        (target !== "drawer" && openState.drawer) ||
+        (target !== "account" && openState.account) ||
+        (target !== "settings" && openState.settings) ||
+        (target !== "compose" && openState.compose);
+
+      if (target !== "drawer") setCompactDrawerOpen(false);
+      if (target !== "account") setAccountModalOpen(false);
+      if (target !== "settings") setSettingsModalOpen(false);
+      if (target !== "compose") setComposeOpen(false);
+
+      if (hasOtherOpenModal || hadPendingTransition) {
+        pendingOverlayTargetRef.current = target;
+        modalTransitionTimerRef.current = setTimeout(() => {
+          modalTransitionTimerRef.current = null;
+          pendingOverlayTargetRef.current = null;
+          if (!mountedRef.current) return;
+          if (target === "compose" && accountCountRef.current === 0) return;
+          openTarget();
+        }, MODAL_TRANSITION_DELAY_MS);
+        return;
+      }
+
+      openTarget();
+    },
+    [clearModalTransitionTimer],
+  );
+
+  const closeAllOverlays = useCallback(() => {
+    clearModalTransitionTimer();
+    setCompactDrawerOpen(false);
+    setAccountModalOpen(false);
+    setSettingsModalOpen(false);
+    setComposeOpen(false);
+  }, [clearModalTransitionTimer]);
+
+  const openSettingsModal = useCallback(() => {
+    scheduleOverlayOpen("settings", () => {
+      setSettingsModalOpen(true);
+    });
+  }, [scheduleOverlayOpen]);
+
+  const openAccountModal = useCallback(
+    (account: AccountPublic | null) => {
+      scheduleOverlayOpen("account", () => {
+        setEditingAccount(account);
+        setAccountModalOpen(true);
+      });
+    },
+    [scheduleOverlayOpen],
+  );
+
+  const openComposeModal = useCallback(
+    (seed: ComposeSeed) => {
+      scheduleOverlayOpen("compose", () => {
+        setComposeSeed(seed);
+        setComposeOpen(true);
+      });
+    },
+    [scheduleOverlayOpen],
+  );
 
   const persistedLayoutMode = settings.status === "ready" ? settings.values.layoutMode : null;
   const persistedListStyle = settings.status === "ready" ? settings.values.messageListStyle : null;
@@ -206,8 +294,9 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearModalTransitionTimer();
     };
-  }, []);
+  }, [clearModalTransitionTimer]);
 
   const persistDisplayPreference = useCallback(
     (patch: DisplayPrefPatch) => {
@@ -453,11 +542,28 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const lastDeepLinkKeyRef = useRef<string | null>(null);
   const lastSettingsDeepLinkKeyRef = useRef<string | null>(null);
 
+  const accountCount = stateQuery.data?.accounts.length ?? 0;
+  accountCountRef.current = accountCount;
+
   useEffect(() => {
-    if (!layout.compact || Boolean(selectedMessageRef) || (compactSelectionView && checkedKeys.size > 0)) {
+    if (accountCount === 0) {
+      if (pendingOverlayTargetRef.current === "compose") {
+        clearModalTransitionTimer();
+      }
+      setComposeOpen(false);
+    }
+  }, [accountCount, clearModalTransitionTimer]);
+
+  useEffect(() => {
+    if (
+      !layout.compact ||
+      accountCount === 0 ||
+      Boolean(selectedMessageRef) ||
+      (compactSelectionView && checkedKeys.size > 0)
+    ) {
       setCompactDrawerOpen(false);
     }
-  }, [layout.compact, selectedMessageRef, compactSelectionView, checkedKeys.size]);
+  }, [layout.compact, accountCount, selectedMessageRef, compactSelectionView, checkedKeys.size]);
 
   useEffect(() => {
     if (params.settings !== "1") {
@@ -467,9 +573,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     const settingsDeepLinkKey = params.nonce ?? "open";
     if (lastSettingsDeepLinkKeyRef.current === settingsDeepLinkKey) return;
     lastSettingsDeepLinkKeyRef.current = settingsDeepLinkKey;
-    setCompactDrawerOpen(false);
-    setSettingsModalOpen(true);
-  }, [params.settings, params.nonce]);
+    openSettingsModal();
+  }, [params.settings, params.nonce, openSettingsModal]);
 
   // Handle deep-link screen params (compose / notification tap)
   useEffect(() => {
@@ -494,18 +599,16 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
     if (isCompose) {
       if (stateQuery.data.accounts.length === 0) return;
-      setCompactDrawerOpen(false);
-      setComposeSeed({
+      openComposeModal({
         mode: "new",
         accountId: selectedAccountId ?? undefined,
         to: params.to ?? "",
         subject: params.subject ?? "",
       });
-      setComposeOpen(true);
     } else if (params.accountId && params.messageId) {
       const accountExists = stateQuery.data.accounts.some((a) => a.id === params.accountId);
       if (!accountExists) return;
-      setCompactDrawerOpen(false);
+      closeAllOverlays();
       setFolder("inbox");
       setSelectedAccountId((prev) => (prev && prev !== params.accountId ? null : prev));
       setCheckedKeys(new Set());
@@ -523,6 +626,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     params.nonce,
     stateQuery.data,
     selectedAccountId,
+    closeAllOverlays,
+    openComposeModal,
     mutateUpdateMessage,
     updateSelectedMessageRef,
   ]);
@@ -1157,7 +1262,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           accountId: summary.accountId,
           id: summary.id,
         });
-        setComposeSeed({
+        openComposeModal({
           mode: "draft",
           accountId: message.accountId,
           draftId: message.id,
@@ -1170,12 +1275,11 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           references: message.references,
           existingAttachments: message.attachments,
         });
-        setComposeOpen(true);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
     },
-    [fetchMessageDetail, toast],
+    [fetchMessageDetail, openComposeModal, toast],
   );
 
   const handleSelectMessage = useCallback(
@@ -1213,7 +1317,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         refs.push(msg.messageId);
       }
 
-      setComposeSeed({
+      openComposeModal({
         mode: all ? "replyAll" : "reply",
         accountId: msg.accountId,
         to: toList.join(", "),
@@ -1223,9 +1327,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         inReplyTo: msg.messageId,
         references: refs.length > 0 ? refs : undefined,
       });
-      setComposeOpen(true);
     },
-    [accounts, locale],
+    [accounts, locale, openComposeModal],
   );
 
   const handleForward = useCallback(
@@ -1244,33 +1347,34 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       );
       const header = headerLines.join("\n");
 
-      setComposeSeed({
+      openComposeModal({
         mode: "forward",
         accountId: msg.accountId,
         subject: buildForwardSubject(msg.subject),
         text: `\n\n${header}`,
       });
-      setComposeOpen(true);
     },
-    [t],
+    [openComposeModal, t],
   );
 
-  const handleEditDraft = useCallback((msg: MessageDetail) => {
-    setComposeSeed({
-      mode: "draft",
-      accountId: msg.accountId,
-      draftId: msg.id,
-      to: msg.to.map((a) => a.address).join(", "),
-      cc: (msg.cc ?? []).map((a) => a.address).join(", "),
-      bcc: (msg.bcc ?? []).map((a) => a.address).join(", "),
-      subject: msg.subject,
-      text: msg.text,
-      inReplyTo: msg.inReplyTo,
-      references: msg.references,
-      existingAttachments: msg.attachments,
-    });
-    setComposeOpen(true);
-  }, []);
+  const handleEditDraft = useCallback(
+    (msg: MessageDetail) => {
+      openComposeModal({
+        mode: "draft",
+        accountId: msg.accountId,
+        draftId: msg.id,
+        to: msg.to.map((a) => a.address).join(", "),
+        cc: (msg.cc ?? []).map((a) => a.address).join(", "),
+        bcc: (msg.bcc ?? []).map((a) => a.address).join(", "),
+        subject: msg.subject,
+        text: msg.text,
+        inReplyTo: msg.inReplyTo,
+        references: msg.references,
+        existingAttachments: msg.attachments,
+      });
+    },
+    [openComposeModal],
+  );
 
   const folderLabel = (id: FolderId): string => {
     switch (id) {
@@ -1327,123 +1431,367 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     ],
   );
 
-  // Initial loading state
-  if (stateQuery.isLoading && !stateQuery.data) {
+  const hasMultiSelection = checkedMessages.length > 0;
+  const compactShowingSecondary =
+    layout.compact && ((compactSelectionView && hasMultiSelection) || Boolean(selectedMessageRef));
+  const compactAccountsModalOpen =
+    layout.compact && compactDrawerOpen && !compactShowingSecondary && accounts.length > 0;
+  openOverlaysRef.current = {
+    drawer: compactAccountsModalOpen,
+    account: accountModalOpen,
+    settings: settingsModalOpen,
+    compose: composeOpen,
+  };
+
+  const renderFolderTreeRow = (
+    item: FolderDef,
+    targetAccountId: string | null,
+    badge: number,
+    indented: boolean,
+    inDrawer = false,
+  ) => {
+    const isUnifiedScope = targetAccountId === null;
+    const active =
+      folder === item.id &&
+      (accounts.length === 1
+        ? true
+        : isUnifiedScope
+          ? selectedAccountId === null
+          : selectedAccountId === targetAccountId);
+    const hasUnread = item.id === "inbox" && badge > 0;
+
     return (
-      <View style={[styles.onboardingWrap, { backgroundColor: theme.colors.surface0 }]}>
-        <Icon name="Mail" size={28} color={theme.colors.foregroundMuted} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeBase }}>
-          {t("app.loading")}
+      <Pressable
+        key={`${targetAccountId ?? "unified"}:${item.id}`}
+        accessibilityRole="button"
+        onPress={() => {
+          setFolder(item.id);
+          setSelectedAccountId(accounts.length === 1 ? null : targetAccountId);
+          updateSelectedMessageRef(null);
+          if (layout.compact) setCompactDrawerOpen(false);
+        }}
+        style={[
+          styles.treeRow,
+          inDrawer && styles.treeRowDrawer,
+          indented && styles.treeRowIndented,
+          active && {
+            backgroundColor: theme.colors.surface2,
+            borderLeftColor: theme.colors.accent,
+          },
+        ]}
+      >
+        <Icon
+          name={item.icon}
+          size={14}
+          color={
+            active
+              ? theme.colors.accent
+              : item.id === "trash"
+                ? theme.colors.foregroundMuted
+                : item.color
+          }
+        />
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            fontSize: fontSizeSm + 1,
+            fontWeight: hasUnread || active ? "700" : "400",
+            color: theme.colors.foreground,
+          }}
+        >
+          {folderLabel(item.id)}
         </Text>
-        <EmailSettingsModal
-          open={settingsModalOpen}
-          onOpenChange={setSettingsModalOpen}
-          theme={theme}
-          compact={layout.compact}
-        />
-      </View>
-    );
-  }
-
-  // Initial error state
-  if (stateQuery.isError && !stateQuery.data) {
-    return (
-      <View style={[styles.onboardingWrap, { backgroundColor: theme.colors.surface0 }]}>
-        <View
-          style={[
-            styles.onboardingCard,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="AlertCircle" size={30} color={theme.colors.statusDanger} />
-          <Text
-            style={{
-              color: theme.colors.foreground,
-              fontSize: fontSizeBase,
-              fontWeight: "600",
-              textAlign: "center",
-            }}
-          >
-            {stateQuery.error instanceof Error
-              ? stateQuery.error.message
-              : String(stateQuery.error)}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void stateQuery.refetch()}
-            style={[styles.tbPrimaryBtn, { backgroundColor: theme.colors.accent }]}
-          >
-            <Icon name="RefreshCw" size={14} color={theme.colors.accentForeground} />
-            <Text
-              style={{
-                color: theme.colors.accentForeground,
-                fontSize: fontSizeSm + 1,
-                fontWeight: "600",
-              }}
-            >
-              {t("app.retry")}
-            </Text>
-          </Pressable>
-        </View>
-        <EmailSettingsModal
-          open={settingsModalOpen}
-          onOpenChange={setSettingsModalOpen}
-          theme={theme}
-          compact={layout.compact}
-        />
-      </View>
-    );
-  }
-
-  // First-time empty state: Thunderbird Account Hub card
-  if (accounts.length === 0) {
-    return (
-      <View style={[styles.onboardingWrap, { backgroundColor: theme.colors.surface0 }]}>
-        <View
-          style={[
-            styles.onboardingCard,
-            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-          ]}
-        >
+        {badge > 0 && (
           <View
             style={[
-              styles.onboardingIcon,
-              { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
+              styles.countBadge,
+              {
+                backgroundColor: hasUnread ? theme.colors.accent : theme.colors.surface2,
+              },
             ]}
           >
-            <Icon name="Mail" size={28} color={theme.colors.accent} />
+            <Text
+              style={{
+                fontSize: 10,
+                fontWeight: "700",
+                color: hasUnread ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+              }}
+            >
+              {badge}
+            </Text>
           </View>
-          <Text
-            style={{
-              color: theme.colors.foreground,
-              fontSize: theme.fontSize?.xl ?? 20,
-              fontWeight: "700",
-              textAlign: "center",
-            }}
-          >
-            {t("app.title")}
-          </Text>
-          <Text
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: fontSizeSm + 1,
-              textAlign: "center",
-              lineHeight: (fontSizeSm + 1) * 1.45,
-            }}
-          >
-            {t("app.welcomeSubtitle")}
-          </Text>
+        )}
+      </Pressable>
+    );
+  };
 
-          <View style={styles.onboardingActions}>
+  const renderFolderPane = ({ inDrawer = false }: { inDrawer?: boolean } = {}) => (
+    <View
+      style={[
+        inDrawer ? styles.folderPaneDrawer : styles.folderPane,
+        { backgroundColor: theme.colors.surface1 },
+        !inDrawer && { borderRightColor: theme.colors.border },
+      ]}
+    >
+      {/* Folder Pane Header (wide sidebar; compact modal uses host Modal header) */}
+      {!inDrawer && (
+        <View style={[styles.paneSubHeader, { borderBottomColor: theme.colors.border }]}>
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: "700",
+              letterSpacing: 0.4,
+              textTransform: "uppercase",
+              color: theme.colors.foregroundMuted,
+              flex: 1,
+            }}
+          >
+            {t("app.folderPaneTitle")}
+          </Text>
+          <View style={styles.paneSubHeaderActions}>
             <Pressable
               accessibilityRole="button"
-              onPress={() => {
-                setEditingAccount(null);
-                setAccountModalOpen(true);
+              accessibilityLabel={t("app.addAccount")}
+              hitSlop={6}
+              onPress={() => openAccountModal(null)}
+            >
+              <Icon name="Plus" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      <ScrollView style={styles.railScroll} contentContainerStyle={{ paddingVertical: 6 }}>
+        {/* Unified Folders node when multiple accounts exist */}
+        {accounts.length > 1 && (
+          <View style={styles.treeSection}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setUnifiedExpanded((v) => !v)}
+              style={[styles.treeHeaderRow, inDrawer && styles.treeHeaderRowDrawer]}
+            >
+              <Icon
+                name={unifiedExpanded ? "ChevronDown" : "ChevronRight"}
+                size={13}
+                color={theme.colors.foregroundMuted}
+              />
+              <Icon name="Layers" size={14} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  flex: 1,
+                  fontSize: fontSizeSm + 1,
+                  fontWeight: "700",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {t("app.allAccounts")}
+              </Text>
+              {!unifiedExpanded && globalCounts.inboxUnread > 0 && (
+                <View style={[styles.countBadge, { backgroundColor: theme.colors.accent }]}>
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "700",
+                      color: theme.colors.accentForeground,
+                    }}
+                  >
+                    {globalCounts.inboxUnread}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
+
+            {unifiedExpanded &&
+              FOLDERS.map((item) =>
+                renderFolderTreeRow(item, null, badgeForFolder(globalCounts, item.id), true, inDrawer),
+              )}
+          </View>
+        )}
+
+        {/* Account Folder Trees */}
+        {accounts.map((acc) => {
+          const isCollapsed = Boolean(collapsedAccountIds[acc.id]);
+          const accCounts = acc.folderCounts ?? {
+            ...EMPTY_COUNTS,
+            inboxUnread: acc.unreadCount,
+          };
+
+          return (
+            <View key={acc.id} style={styles.treeSection}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() =>
+                  setCollapsedAccountIds((prev) => ({
+                    ...prev,
+                    [acc.id]: !prev[acc.id],
+                  }))
+                }
+                style={[styles.treeHeaderRow, inDrawer && styles.treeHeaderRowDrawer]}
+              >
+                <Icon
+                  name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                  size={13}
+                  color={theme.colors.foregroundMuted}
+                />
+                <View style={[styles.accountDot, { backgroundColor: acc.color }]} />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flex: 1,
+                    fontSize: fontSizeSm + 1,
+                    fontWeight: "700",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {acc.name || acc.email}
+                </Text>
+
+                {acc.lastError ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("account.syncError")}
+                    hitSlop={6}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      openAccountModal(acc);
+                    }}
+                  >
+                    <Icon name="AlertCircle" size={13} color={theme.colors.statusWarning} />
+                  </Pressable>
+                ) : isCollapsed && accCounts.inboxUnread > 0 ? (
+                  <View style={[styles.countBadge, { backgroundColor: theme.colors.accent }]}>
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        fontWeight: "700",
+                        color: theme.colors.accentForeground,
+                      }}
+                    >
+                      {accCounts.inboxUnread}
+                    </Text>
+                  </View>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("account.editTitle")}
+                  hitSlop={6}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    openAccountModal(acc);
+                  }}
+                >
+                  <Icon name="SlidersHorizontal" size={12} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              </Pressable>
+
+              {!isCollapsed &&
+                FOLDERS.map((item) =>
+                  renderFolderTreeRow(item, acc.id, badgeForFolder(accCounts, item.id), true, inDrawer),
+                )}
+            </View>
+          );
+        })}
+      </ScrollView>
+
+      {/* Folder Pane Footer */}
+      <View style={[styles.folderPaneFooter, { borderTopColor: theme.colors.border }]}>
+        {inDrawer && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.addAccount")}
+            onPress={() => openAccountModal(null)}
+            style={({ pressed }) => [
+              styles.folderFooterBtn,
+              inDrawer && styles.folderFooterBtnDrawer,
+              pressed && { backgroundColor: theme.colors.surface2 },
+            ]}
+          >
+            <Icon name="Plus" size={14} color={theme.colors.accent} />
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                fontSize: fontSizeSm + 1,
+                fontWeight: "600",
+                color: theme.colors.foreground,
               }}
+            >
+              {t("app.addAccount")}
+            </Text>
+          </Pressable>
+        )}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("app.settings")}
+          onPress={openSettingsModal}
+          style={({ pressed }) => [
+            styles.folderFooterBtn,
+            inDrawer && styles.folderFooterBtnDrawer,
+            pressed && { backgroundColor: theme.colors.surface2 },
+          ]}
+        >
+          <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              fontSize: fontSizeSm + 1,
+              fontWeight: "500",
+              color: theme.colors.foreground,
+            }}
+          >
+            {t("app.settings")}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+
+  const renderScreenBody = (): ReactNode => {
+    // Initial loading state
+    if (stateQuery.isLoading && !stateQuery.data) {
+      return (
+        <View style={[styles.onboardingWrap, { backgroundColor: theme.colors.surface0 }]}>
+          <Icon name="Mail" size={28} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeBase }}>
+            {t("app.loading")}
+          </Text>
+        </View>
+      );
+    }
+
+    // Initial error state
+    if (stateQuery.isError && !stateQuery.data) {
+      return (
+        <View style={[styles.onboardingWrap, { backgroundColor: theme.colors.surface0 }]}>
+          <View
+            style={[
+              styles.onboardingCard,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="AlertCircle" size={30} color={theme.colors.statusDanger} />
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: fontSizeBase,
+                fontWeight: "600",
+                textAlign: "center",
+              }}
+            >
+              {stateQuery.error instanceof Error
+                ? stateQuery.error.message
+                : String(stateQuery.error)}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => void stateQuery.refetch()}
               style={[styles.tbPrimaryBtn, { backgroundColor: theme.colors.accent }]}
             >
-              <Icon name="Plus" size={15} color={theme.colors.accentForeground} />
+              <Icon name="RefreshCw" size={14} color={theme.colors.accentForeground} />
               <Text
                 style={{
                   color: theme.colors.accentForeground,
@@ -1451,172 +1799,215 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                   fontWeight: "600",
                 }}
               >
-                {t("app.addAccount")}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setSettingsModalOpen(true)}
-              style={[
-                styles.tbBtn,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
-              <Text
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: fontSizeSm + 1,
-                  fontWeight: "500",
-                }}
-              >
-                {t("app.settings")}
+                {t("app.retry")}
               </Text>
             </Pressable>
           </View>
         </View>
+      );
+    }
 
-        <AccountModal
-          open={accountModalOpen}
-          onOpenChange={setAccountModalOpen}
-          editingAccount={editingAccount}
-          theme={theme}
-          compact={layout.compact}
-          onSaved={() => invalidateAll()}
-          onDeleted={() => invalidateAll()}
-        />
+    // First-time empty state: Thunderbird Account Hub card
+    if (accounts.length === 0) {
+      return (
+        <View style={[styles.onboardingWrap, { backgroundColor: theme.colors.surface0 }]}>
+          <View
+            style={[
+              styles.onboardingCard,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            ]}
+          >
+            <View
+              style={[
+                styles.onboardingIcon,
+                { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Mail" size={28} color={theme.colors.accent} />
+            </View>
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: theme.fontSize?.xl ?? 20,
+                fontWeight: "700",
+                textAlign: "center",
+              }}
+            >
+              {t("app.title")}
+            </Text>
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fontSizeSm + 1,
+                textAlign: "center",
+                lineHeight: (fontSizeSm + 1) * 1.45,
+              }}
+            >
+              {t("app.welcomeSubtitle")}
+            </Text>
 
-        <EmailSettingsModal
-          open={settingsModalOpen}
-          onOpenChange={setSettingsModalOpen}
-          theme={theme}
-          compact={layout.compact}
-        />
-      </View>
-    );
-  }
+            <View style={styles.onboardingActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => openAccountModal(null)}
+                style={[styles.tbPrimaryBtn, { backgroundColor: theme.colors.accent }]}
+              >
+                <Icon name="Plus" size={15} color={theme.colors.accentForeground} />
+                <Text
+                  style={{
+                    color: theme.colors.accentForeground,
+                    fontSize: fontSizeSm + 1,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("app.addAccount")}
+                </Text>
+              </Pressable>
 
-  const isClassic = !layout.compact && layoutMode === "classic";
-  const useTableRows = !layout.compact && listStyle === "table";
-  const showCorrespondentCol = isClassic;
-  const displayPrefsReady = settings.status === "ready";
+              <Pressable
+                accessibilityRole="button"
+                onPress={openSettingsModal}
+                style={[
+                  styles.tbBtn,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: fontSizeSm + 1,
+                    fontWeight: "500",
+                  }}
+                >
+                  {t("app.settings")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      );
+    }
 
-  const renderUnifiedToolbar = () => (
-    <View
-      style={[
-        styles.unifiedToolbar,
-        {
-          backgroundColor: theme.colors.surface1,
-          borderBottomColor: theme.colors.border,
-          paddingHorizontal: layout.compact ? 10 : 12,
-        },
-      ]}
-    >
-      {/* Left primary Thunderbird actions */}
-      <View style={styles.toolbarGroup}>
-        {layout.compact && (
+    const isClassic = !layout.compact && layoutMode === "classic";
+    const useTableRows = !layout.compact && listStyle === "table";
+    const showCorrespondentCol = isClassic;
+    const displayPrefsReady = settings.status === "ready";
+
+    const renderUnifiedToolbar = () => (
+      <View
+        style={[
+          styles.unifiedToolbar,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderBottomColor: theme.colors.border,
+            paddingHorizontal: layout.compact ? 10 : 12,
+          },
+        ]}
+      >
+        {/* Left primary Thunderbird actions */}
+        <View style={styles.toolbarGroup}>
+          {layout.compact && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("app.folderPaneTitle")}
+              hitSlop={4}
+              onPress={() => setCompactDrawerOpen((v) => !v)}
+              style={({ pressed }) => [
+                styles.tbIconBtn,
+                {
+                  backgroundColor:
+                    compactDrawerOpen || pressed ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor: compactDrawerOpen ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon
+                name="Menu"
+                size={15}
+                color={compactDrawerOpen ? theme.colors.accent : theme.colors.foreground}
+              />
+            </Pressable>
+          )}
+
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={t("app.folderPaneTitle")}
-            onPress={() => setCompactDrawerOpen((v) => !v)}
+            accessibilityLabel={t("app.getMessages")}
+            disabled={isSyncing}
+            onPress={() => syncMutation.mutate()}
             style={({ pressed }) => [
-              styles.tbIconBtn,
+              styles.tbBtn,
               {
-                backgroundColor:
-                  compactDrawerOpen || pressed ? theme.colors.surface2 : theme.colors.surface0,
-                borderColor: compactDrawerOpen ? theme.colors.accent : theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                borderColor: theme.colors.border,
+                opacity: isSyncing ? 0.55 : 1,
               },
             ]}
           >
-            <Icon
-              name="Menu"
-              size={15}
-              color={compactDrawerOpen ? theme.colors.accent : theme.colors.foreground}
-            />
+            <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
+            {!layout.compact && (
+              <Text style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.foreground }}>
+                {t("app.getMessages")}
+              </Text>
+            )}
           </Pressable>
-        )}
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.getMessages")}
-          disabled={isSyncing}
-          onPress={() => syncMutation.mutate()}
-          style={({ pressed }) => [
-            styles.tbBtn,
-            {
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor: theme.colors.border,
-              opacity: isSyncing ? 0.55 : 1,
-            },
-          ]}
-        >
-          <Icon name="RefreshCw" size={14} color={theme.colors.accent} />
-          {!layout.compact && (
-            <Text style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.foreground }}>
-              {t("app.getMessages")}
-            </Text>
-          )}
-        </Pressable>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.compose")}
-          onPress={() => {
-            setComposeSeed({ mode: "new", accountId: selectedAccountId ?? accounts[0]?.id });
-            setComposeOpen(true);
-          }}
-          style={({ pressed }) => [
-            styles.tbPrimaryBtn,
-            {
-              backgroundColor: theme.colors.accent,
-              opacity: pressed ? 0.9 : 1,
-            },
-          ]}
-        >
-          <Icon name="SquarePen" size={14} color={theme.colors.accentForeground} />
-          <Text
-            style={{
-              fontSize: fontSizeSm,
-              fontWeight: "600",
-              color: theme.colors.accentForeground,
-            }}
-          >
-            {t("app.compose")}
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* Center global search bar */}
-      {!layout.compact && (
-        <View style={styles.toolbarSearchWrap}>
-          <View
-            style={[
-              styles.tbSearchBox,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.compose")}
+            onPress={() =>
+              openComposeModal({ mode: "new", accountId: selectedAccountId ?? accounts[0]?.id })
+            }
+            style={({ pressed }) => [
+              styles.tbPrimaryBtn,
+              {
+                backgroundColor: theme.colors.accent,
+                opacity: pressed ? 0.9 : 1,
+              },
             ]}
           >
-            <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
-            <TextInput
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder={t("app.search")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[styles.searchInput, { color: theme.colors.foreground, fontSize: fontSizeSm }]}
-            />
-            {searchQuery.length > 0 && (
-              <Pressable accessibilityRole="button" onPress={() => setSearchQuery("")}>
-                <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            )}
-          </View>
+            <Icon name="SquarePen" size={14} color={theme.colors.accentForeground} />
+            <Text
+              style={{
+                fontSize: fontSizeSm,
+                fontWeight: "600",
+                color: theme.colors.accentForeground,
+              }}
+            >
+              {t("app.compose")}
+            </Text>
+          </Pressable>
         </View>
-      )}
 
-      {/* Right view controls & tools */}
-      <View style={styles.toolbarGroup}>
+        {/* Center global search bar */}
         {!layout.compact && (
-          <>
+          <View style={styles.toolbarSearchWrap}>
+            <View
+              style={[
+                styles.tbSearchBox,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+              <TextInput
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder={t("app.search")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[styles.searchInput, { color: theme.colors.foreground, fontSize: fontSizeSm }]}
+              />
+              {searchQuery.length > 0 && (
+                <Pressable accessibilityRole="button" onPress={() => setSearchQuery("")}>
+                  <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              )}
+            </View>
+          </View>
+        )}
+
+        {/* Right view controls & tools */}
+        {!layout.compact && (
+          <View style={styles.toolbarGroup}>
             {/* Classic vs Vertical layout switcher */}
             <View
               style={[
@@ -1712,873 +2103,547 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                 />
               </Pressable>
             </View>
-          </>
-        )}
-
-        {layout.compact && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("app.settings")}
-            onPress={() => setSettingsModalOpen(true)}
-            style={[
-              styles.tbIconBtn,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
-          </Pressable>
+          </View>
         )}
       </View>
-    </View>
-  );
+    );
 
-  const renderFolderTreeRow = (
-    item: FolderDef,
-    targetAccountId: string | null,
-    badge: number,
-    indented: boolean,
-  ) => {
-    const isUnifiedScope = targetAccountId === null;
-    const active =
-      folder === item.id &&
-      (accounts.length === 1
-        ? true
-        : isUnifiedScope
-          ? selectedAccountId === null
-          : selectedAccountId === targetAccountId);
-    const hasUnread = item.id === "inbox" && badge > 0;
+    const showAccountDot = accounts.length > 1 && !selectedAccountId;
 
-    return (
-      <Pressable
-        key={`${targetAccountId ?? "unified"}:${item.id}`}
-        accessibilityRole="button"
-        onPress={() => {
-          setFolder(item.id);
-          setSelectedAccountId(accounts.length === 1 ? null : targetAccountId);
-          updateSelectedMessageRef(null);
-          if (layout.compact) setCompactDrawerOpen(false);
-        }}
-        style={[
-          styles.treeRow,
-          indented && styles.treeRowIndented,
-          active && {
-            backgroundColor: theme.colors.surface2,
-            borderLeftColor: theme.colors.accent,
-          },
-        ]}
-      >
-        <Icon
-          name={item.icon}
-          size={14}
-          color={
-            active
-              ? theme.colors.accent
-              : item.id === "trash"
-                ? theme.colors.foregroundMuted
-                : item.color
-          }
+    const renderTableRow = ({ item, index }: { item: MessageSummary; index: number }) => {
+      const key = messageKey(item);
+      const selected =
+        selectedMessageRef?.id === item.id && selectedMessageRef?.accountId === item.accountId;
+      const checked = checkedKeys.has(key);
+      const rowPending = pendingRowKeys.has(key);
+      const correspondent = showCorrespondentCol ? getCorrespondentText(item) : "";
+
+      return (
+        <MessageTableRow
+          item={item}
+          index={index}
+          correspondent={correspondent}
+          showCorrespondentCol={showCorrespondentCol}
+          selected={selected}
+          checked={checked}
+          showAccountDot={showAccountDot}
+          accountColor={accountColorMap.get(item.accountId)}
+          locale={locale}
+          actionsDisabled={batchMutation.isPending || rowPending}
+          deleteDisabled={batchMutation.isPending || deleteMutation.isPending || rowPending}
+          swipeEnabled={layout.compact}
+          swipeOpen={swipedRowKey === key}
+          onSwipeOpenChange={handleSwipeOpenChange}
+          theme={theme}
+          onSelect={handleSelectMessage}
+          onToggleCheck={toggleCheckMessage}
+          onToggleStar={handleRowToggleStar}
+          onDelete={handleRowDelete}
         />
-        <Text
-          numberOfLines={1}
-          style={{
-            flex: 1,
-            fontSize: fontSizeSm + 1,
-            fontWeight: hasUnread || active ? "700" : "400",
-            color: theme.colors.foreground,
-          }}
+      );
+    };
+
+    const renderCardRow = ({ item }: { item: MessageSummary }) => {
+      const key = messageKey(item);
+      const selected =
+        selectedMessageRef?.id === item.id && selectedMessageRef?.accountId === item.accountId;
+      const checked = checkedKeys.has(key);
+      const rowPending = pendingRowKeys.has(key);
+      const correspondent = getCorrespondentText(item);
+
+      return (
+        <MessageCardRow
+          item={item}
+          correspondent={correspondent}
+          selected={selected}
+          checked={checked}
+          showAccountDot={showAccountDot}
+          accountColor={accountColorMap.get(item.accountId)}
+          locale={locale}
+          actionsDisabled={batchMutation.isPending || rowPending}
+          deleteDisabled={batchMutation.isPending || deleteMutation.isPending || rowPending}
+          swipeEnabled={layout.compact}
+          swipeOpen={swipedRowKey === key}
+          onSwipeOpenChange={handleSwipeOpenChange}
+          theme={theme}
+          onSelect={handleSelectMessage}
+          onToggleCheck={toggleCheckMessage}
+          onToggleStar={handleRowToggleStar}
+          onDelete={handleRowDelete}
+        />
+      );
+    };
+
+    const renderSortIcon = (field: SortField) => {
+      if (sortField !== field) return null;
+      return (
+        <Icon
+          name={sortDir === "asc" ? "ChevronUp" : "ChevronDown"}
+          size={12}
+          color={theme.colors.accent}
+        />
+      );
+    };
+
+    const renderMessageListPane = () => {
+      const showInboxUnread = folder === "inbox" && !debouncedSearch;
+      const folderSummary =
+        showInboxUnread && activeCounts.inboxUnread > 0
+          ? `${totalInFolder} ${t("app.messagesCount")} · ${activeCounts.inboxUnread} ${t("app.unreadCountLabel")}`
+          : `${totalInFolder} ${t("app.messagesCount")}`;
+      const activeSortHiddenInTable =
+        useTableRows &&
+        ((!showCorrespondentCol && sortField === "correspondent") ||
+          sortField === "starred" ||
+          sortField === "unread");
+      const canLoadMore = pageLimit < MAX_PAGE_LIMIT && rawMessages.length < totalInFolder;
+
+      return (
+        <View
+          style={[
+            styles.listPane,
+            !layout.compact &&
+              (isClassic
+                ? {
+                    flex: 0.44,
+                    minHeight: 190,
+                    borderBottomWidth: 1,
+                    borderBottomColor: theme.colors.border,
+                  }
+                : {
+                    width: useTableRows ? 420 : 370,
+                    borderRightWidth: 1,
+                    borderRightColor: theme.colors.border,
+                  }),
+            layout.compact && { flex: 1 },
+            { backgroundColor: theme.colors.surface0 },
+          ]}
         >
-          {folderLabel(item.id)}
-        </Text>
-        {badge > 0 && (
+          {/* Folder Context Header Bar */}
           <View
             style={[
-              styles.countBadge,
-              {
-                backgroundColor: hasUnread ? theme.colors.accent : theme.colors.surface2,
-              },
+              styles.listHeaderBar,
+              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
             ]}
           >
-            <Text
-              style={{
-                fontSize: 10,
-                fontWeight: "700",
-                color: hasUnread ? theme.colors.accentForeground : theme.colors.foregroundMuted,
-              }}
-            >
-              {badge}
-            </Text>
-          </View>
-        )}
-      </Pressable>
-    );
-  };
-
-  const renderFolderPane = ({ inDrawer = false }: { inDrawer?: boolean } = {}) => (
-    <View
-      style={[
-        inDrawer ? styles.folderPaneDrawer : styles.folderPane,
-        { backgroundColor: theme.colors.surface1, borderRightColor: theme.colors.border },
-      ]}
-    >
-      {/* Folder Pane Header */}
-      <View
-        style={[
-          styles.paneSubHeader,
-          inDrawer && styles.paneSubHeaderDrawer,
-          { borderBottomColor: theme.colors.border },
-        ]}
-      >
-        <Text
-          style={{
-            fontSize: 11,
-            fontWeight: "700",
-            letterSpacing: 0.4,
-            textTransform: "uppercase",
-            color: theme.colors.foregroundMuted,
-            flex: 1,
-          }}
-        >
-          {t("app.folderPaneTitle")}
-        </Text>
-        <View style={styles.paneSubHeaderActions}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("app.addAccount")}
-            hitSlop={6}
-            onPress={() => {
-              if (inDrawer) setCompactDrawerOpen(false);
-              setEditingAccount(null);
-              setAccountModalOpen(true);
-            }}
-          >
-            <Icon name="Plus" size={14} color={theme.colors.foregroundMuted} />
-          </Pressable>
-          {inDrawer && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("app.close")}
-              hitSlop={6}
-              onPress={() => setCompactDrawerOpen(false)}
-            >
-              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          )}
-        </View>
-      </View>
-
-      <ScrollView style={styles.railScroll} contentContainerStyle={{ paddingVertical: 6 }}>
-        {/* Unified Folders node when multiple accounts exist */}
-        {accounts.length > 1 && (
-          <View style={styles.treeSection}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setUnifiedExpanded((v) => !v)}
-              style={styles.treeHeaderRow}
-            >
+            <View style={styles.listTitleRow}>
+              {!useTableRows && visibleMessages.length > 0 && (
+                <SelectionCheckbox
+                  state={selectAllState}
+                  accessibilityLabel={
+                    selectAllState === "checked" ? t("mail.clearSelection") : t("mail.selectAll")
+                  }
+                  disabled={batchMutation.isPending}
+                  theme={theme}
+                  onPress={toggleSelectAllVisible}
+                />
+              )}
               <Icon
-                name={unifiedExpanded ? "ChevronDown" : "ChevronRight"}
-                size={13}
-                color={theme.colors.foregroundMuted}
+                name={activeFolderDef.icon}
+                size={15}
+                color={
+                  activeFolderDef.id === "trash"
+                    ? theme.colors.foregroundMuted
+                    : activeFolderDef.color
+                }
               />
-              <Icon name="Layers" size={14} color={theme.colors.accent} />
               <Text
                 numberOfLines={1}
-                style={{
-                  flex: 1,
-                  fontSize: fontSizeSm + 1,
-                  fontWeight: "700",
-                  color: theme.colors.foreground,
-                }}
+                style={{ fontSize: fontSizeBase, fontWeight: "700", color: theme.colors.foreground }}
               >
-                {t("app.allAccounts")}
+                {folderLabel(folder)}
               </Text>
-              {!unifiedExpanded && globalCounts.inboxUnread > 0 && (
-                <View style={[styles.countBadge, { backgroundColor: theme.colors.accent }]}>
-                  <Text
-                    style={{
-                      fontSize: 10,
-                      fontWeight: "700",
-                      color: theme.colors.accentForeground,
-                    }}
-                  >
-                    {globalCounts.inboxUnread}
-                  </Text>
-                </View>
-              )}
-            </Pressable>
-
-            {unifiedExpanded &&
-              FOLDERS.map((item) =>
-                renderFolderTreeRow(item, null, badgeForFolder(globalCounts, item.id), true),
-              )}
-          </View>
-        )}
-
-        {/* Account Folder Trees */}
-        {accounts.map((acc) => {
-          const isCollapsed = Boolean(collapsedAccountIds[acc.id]);
-          const accCounts = acc.folderCounts ?? {
-            ...EMPTY_COUNTS,
-            inboxUnread: acc.unreadCount,
-          };
-
-          return (
-            <View key={acc.id} style={styles.treeSection}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  setCollapsedAccountIds((prev) => ({
-                    ...prev,
-                    [acc.id]: !prev[acc.id],
-                  }))
-                }
-                style={styles.treeHeaderRow}
-              >
-                <Icon
-                  name={isCollapsed ? "ChevronRight" : "ChevronDown"}
-                  size={13}
-                  color={theme.colors.foregroundMuted}
-                />
-                <View style={[styles.accountDot, { backgroundColor: acc.color }]} />
+              {activeAccount && accounts.length > 1 && (
                 <Text
                   numberOfLines={1}
                   style={{
-                    flex: 1,
-                    fontSize: fontSizeSm + 1,
-                    fontWeight: "700",
-                    color: theme.colors.foreground,
+                    fontSize: fontSizeSm,
+                    color: theme.colors.foregroundMuted,
+                    flexShrink: 1,
                   }}
                 >
-                  {acc.name || acc.email}
+                  · {activeAccount.name || activeAccount.email}
                 </Text>
-
-                {acc.lastError ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("account.syncError")}
-                    hitSlop={6}
-                    onPress={(e) => {
-                      e.stopPropagation?.();
-                      if (inDrawer) setCompactDrawerOpen(false);
-                      setEditingAccount(acc);
-                      setAccountModalOpen(true);
-                    }}
-                  >
-                    <Icon name="AlertCircle" size={13} color={theme.colors.statusWarning} />
-                  </Pressable>
-                ) : isCollapsed && accCounts.inboxUnread > 0 ? (
-                  <View style={[styles.countBadge, { backgroundColor: theme.colors.accent }]}>
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        fontWeight: "700",
-                        color: theme.colors.accentForeground,
-                      }}
-                    >
-                      {accCounts.inboxUnread}
-                    </Text>
-                  </View>
-                ) : null}
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("account.editTitle")}
-                  hitSlop={6}
-                  onPress={(e) => {
-                    e.stopPropagation?.();
-                    if (inDrawer) setCompactDrawerOpen(false);
-                    setEditingAccount(acc);
-                    setAccountModalOpen(true);
-                  }}
-                >
-                  <Icon name="SlidersHorizontal" size={12} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </Pressable>
-
-              {!isCollapsed &&
-                FOLDERS.map((item) =>
-                  renderFolderTreeRow(item, acc.id, badgeForFolder(accCounts, item.id), true),
-                )}
-            </View>
-          );
-        })}
-      </ScrollView>
-
-      {/* Folder Pane Footer: Settings */}
-      <View style={[styles.folderPaneFooter, { borderTopColor: theme.colors.border }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("app.settings")}
-          onPress={() => {
-            if (inDrawer) setCompactDrawerOpen(false);
-            setSettingsModalOpen(true);
-          }}
-          style={({ pressed }) => [
-            styles.folderFooterBtn,
-            pressed && { backgroundColor: theme.colors.surface2 },
-          ]}
-        >
-          <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              fontSize: fontSizeSm + 1,
-              fontWeight: "500",
-              color: theme.colors.foreground,
-            }}
-          >
-            {t("app.settings")}
-          </Text>
-        </Pressable>
-      </View>
-    </View>
-  );
-
-  const showAccountDot = accounts.length > 1 && !selectedAccountId;
-
-  const renderTableRow = ({ item, index }: { item: MessageSummary; index: number }) => {
-    const key = messageKey(item);
-    const selected =
-      selectedMessageRef?.id === item.id && selectedMessageRef?.accountId === item.accountId;
-    const checked = checkedKeys.has(key);
-    const rowPending = pendingRowKeys.has(key);
-    const correspondent = showCorrespondentCol ? getCorrespondentText(item) : "";
-
-    return (
-      <MessageTableRow
-        item={item}
-        index={index}
-        correspondent={correspondent}
-        showCorrespondentCol={showCorrespondentCol}
-        selected={selected}
-        checked={checked}
-        showAccountDot={showAccountDot}
-        accountColor={accountColorMap.get(item.accountId)}
-        locale={locale}
-        actionsDisabled={batchMutation.isPending || rowPending}
-        deleteDisabled={batchMutation.isPending || deleteMutation.isPending || rowPending}
-        swipeEnabled={layout.compact}
-        swipeOpen={swipedRowKey === key}
-        onSwipeOpenChange={handleSwipeOpenChange}
-        theme={theme}
-        onSelect={handleSelectMessage}
-        onToggleCheck={toggleCheckMessage}
-        onToggleStar={handleRowToggleStar}
-        onDelete={handleRowDelete}
-      />
-    );
-  };
-
-  const renderCardRow = ({ item }: { item: MessageSummary }) => {
-    const key = messageKey(item);
-    const selected =
-      selectedMessageRef?.id === item.id && selectedMessageRef?.accountId === item.accountId;
-    const checked = checkedKeys.has(key);
-    const rowPending = pendingRowKeys.has(key);
-    const correspondent = getCorrespondentText(item);
-
-    return (
-      <MessageCardRow
-        item={item}
-        correspondent={correspondent}
-        selected={selected}
-        checked={checked}
-        showAccountDot={showAccountDot}
-        accountColor={accountColorMap.get(item.accountId)}
-        locale={locale}
-        actionsDisabled={batchMutation.isPending || rowPending}
-        deleteDisabled={batchMutation.isPending || deleteMutation.isPending || rowPending}
-        swipeEnabled={layout.compact}
-        swipeOpen={swipedRowKey === key}
-        onSwipeOpenChange={handleSwipeOpenChange}
-        theme={theme}
-        onSelect={handleSelectMessage}
-        onToggleCheck={toggleCheckMessage}
-        onToggleStar={handleRowToggleStar}
-        onDelete={handleRowDelete}
-      />
-    );
-  };
-
-  const renderSortIcon = (field: SortField) => {
-    if (sortField !== field) return null;
-    return (
-      <Icon
-        name={sortDir === "asc" ? "ChevronUp" : "ChevronDown"}
-        size={12}
-        color={theme.colors.accent}
-      />
-    );
-  };
-
-  const renderMessageListPane = () => {
-    const showInboxUnread = folder === "inbox" && !debouncedSearch;
-    const folderSummary =
-      showInboxUnread && activeCounts.inboxUnread > 0
-        ? `${totalInFolder} ${t("app.messagesCount")} · ${activeCounts.inboxUnread} ${t("app.unreadCountLabel")}`
-        : `${totalInFolder} ${t("app.messagesCount")}`;
-    const activeSortHiddenInTable =
-      useTableRows &&
-      ((!showCorrespondentCol && sortField === "correspondent") ||
-        sortField === "starred" ||
-        sortField === "unread");
-    const canLoadMore = pageLimit < MAX_PAGE_LIMIT && rawMessages.length < totalInFolder;
-
-    return (
-      <View
-        style={[
-          styles.listPane,
-          !layout.compact &&
-            (isClassic
-              ? {
-                  flex: 0.44,
-                  minHeight: 190,
-                  borderBottomWidth: 1,
-                  borderBottomColor: theme.colors.border,
-                }
-              : {
-                  width: useTableRows ? 420 : 370,
-                  borderRightWidth: 1,
-                  borderRightColor: theme.colors.border,
-                }),
-          layout.compact && { flex: 1 },
-          { backgroundColor: theme.colors.surface0 },
-        ]}
-      >
-        {/* Folder Context Header Bar */}
-        <View
-          style={[
-            styles.listHeaderBar,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <View style={styles.listTitleRow}>
-            {!useTableRows && visibleMessages.length > 0 && (
-              <SelectionCheckbox
-                state={selectAllState}
-                accessibilityLabel={
-                  selectAllState === "checked" ? t("mail.clearSelection") : t("mail.selectAll")
-                }
-                disabled={batchMutation.isPending}
-                theme={theme}
-                onPress={toggleSelectAllVisible}
-              />
-            )}
-            <Icon
-              name={activeFolderDef.icon}
-              size={15}
-              color={
-                activeFolderDef.id === "trash"
-                  ? theme.colors.foregroundMuted
-                  : activeFolderDef.color
-              }
-            />
-            <Text
-              numberOfLines={1}
-              style={{ fontSize: fontSizeBase, fontWeight: "700", color: theme.colors.foreground }}
-            >
-              {folderLabel(folder)}
-            </Text>
-            {activeAccount && accounts.length > 1 && (
+              )}
               <Text
                 numberOfLines={1}
-                style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted }}
-              >
-                · {activeAccount.name || activeAccount.email}
-              </Text>
-            )}
-            <Text
-              numberOfLines={1}
-              style={{ fontSize: 11, color: theme.colors.foregroundMuted, marginLeft: 4 }}
-            >
-              ({folderSummary})
-            </Text>
-          </View>
-
-          <View style={styles.listActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("app.quickFilter")}
-              onPress={() => setQuickFilterOpen((v) => !v)}
-              style={[
-                styles.smallTbBtn,
-                {
-                  backgroundColor:
-                    quickFilterOpen || hasQuickFilter ? theme.colors.surface2 : theme.colors.surface0,
-                  borderColor:
-                    quickFilterOpen || hasQuickFilter ? theme.colors.accent : theme.colors.border,
-                },
-              ]}
-            >
-              <Icon
-                name="Filter"
-                size={12}
-                color={
-                  quickFilterOpen || hasQuickFilter
-                    ? theme.colors.accent
-                    : theme.colors.foregroundMuted
-                }
-              />
-              <Text
                 style={{
                   fontSize: 11,
-                  fontWeight: quickFilterOpen || hasQuickFilter ? "600" : "500",
-                  color:
-                    quickFilterOpen || hasQuickFilter
-                      ? theme.colors.accent
-                      : theme.colors.foreground,
+                  color: theme.colors.foregroundMuted,
+                  marginLeft: 4,
+                  flexShrink: 1,
                 }}
               >
-                {t("app.quickFilter")}
+                ({folderSummary})
               </Text>
-            </Pressable>
+            </View>
 
-            {folder === "trash" && rawMessages.length > 0 && (
+            <View style={styles.listActions}>
               <Pressable
                 accessibilityRole="button"
-                disabled={emptyTrashMutation.isPending}
-                onPress={() => {
-                  if (!confirmEmptyTrash) {
-                    setConfirmEmptyTrash(true);
-                    return;
-                  }
-                  emptyTrashMutation.mutate();
-                }}
+                accessibilityLabel={t("app.quickFilter")}
+                onPress={() => setQuickFilterOpen((v) => !v)}
                 style={[
                   styles.smallTbBtn,
                   {
-                    backgroundColor: confirmEmptyTrash
-                      ? theme.colors.statusDanger
-                      : theme.colors.surface0,
-                    borderColor: confirmEmptyTrash
-                      ? theme.colors.statusDanger
-                      : theme.colors.border,
-                    opacity: emptyTrashMutation.isPending ? 0.5 : 1,
+                    backgroundColor:
+                      quickFilterOpen || hasQuickFilter ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor:
+                      quickFilterOpen || hasQuickFilter ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
               >
                 <Icon
-                  name="Trash2"
+                  name="Filter"
                   size={12}
                   color={
-                    confirmEmptyTrash ? theme.colors.accentForeground : theme.colors.statusDanger
+                    quickFilterOpen || hasQuickFilter
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
                   }
                 />
-                <Text
-                  style={{
-                    fontSize: 11,
-                    color: confirmEmptyTrash
-                      ? theme.colors.accentForeground
-                      : theme.colors.statusDanger,
-                    fontWeight: "600",
-                  }}
-                >
-                  {confirmEmptyTrash ? t("app.confirmEmpty") : t("app.emptyTrash")}
-                </Text>
+                {!layout.compact && (
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: quickFilterOpen || hasQuickFilter ? "600" : "500",
+                      color:
+                        quickFilterOpen || hasQuickFilter
+                          ? theme.colors.accent
+                          : theme.colors.foreground,
+                    }}
+                  >
+                    {t("app.quickFilter")}
+                  </Text>
+                )}
               </Pressable>
-            )}
 
-            {(!useTableRows || activeSortHiddenInTable) && (
-              <>
+              {folder === "trash" && rawMessages.length > 0 && (
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => toggleSort(sortField)}
+                  disabled={emptyTrashMutation.isPending}
+                  onPress={() => {
+                    if (!confirmEmptyTrash) {
+                      setConfirmEmptyTrash(true);
+                      return;
+                    }
+                    emptyTrashMutation.mutate();
+                  }}
+                  style={[
+                    styles.smallTbBtn,
+                    {
+                      backgroundColor: confirmEmptyTrash
+                        ? theme.colors.statusDanger
+                        : theme.colors.surface0,
+                      borderColor: confirmEmptyTrash
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                      opacity: emptyTrashMutation.isPending ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Trash2"
+                    size={12}
+                    color={
+                      confirmEmptyTrash ? theme.colors.accentForeground : theme.colors.statusDanger
+                    }
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color: confirmEmptyTrash
+                        ? theme.colors.accentForeground
+                        : theme.colors.statusDanger,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {confirmEmptyTrash ? t("app.confirmEmpty") : t("app.emptyTrash")}
+                  </Text>
+                </Pressable>
+              )}
+
+              {(!useTableRows || activeSortHiddenInTable) && (
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => toggleSort(sortField)}
+                    style={[
+                      styles.smallTbBtn,
+                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {sortFieldLabel(sortField)}
+                    </Text>
+                    <Icon
+                      name={sortDir === "asc" ? "ChevronUp" : "ChevronDown"}
+                      size={12}
+                      color={theme.colors.accent}
+                    />
+                  </Pressable>
+                  {sortField !== "date" && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("app.colDate")}
+                      onPress={() => setSort({ field: "date", dir: "desc" })}
+                      style={[
+                        styles.smallTbBtn,
+                        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                      ]}
+                    >
+                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+                    </Pressable>
+                  )}
+                </>
+              )}
+            </View>
+          </View>
+
+          {/* Compact Global Search */}
+          {layout.compact && (
+            <View
+              style={[
+                styles.compactSearchBar,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <View
+                style={[
+                  styles.tbSearchBox,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+                <TextInput
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  placeholder={t("app.search")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.searchInput,
+                    { color: theme.colors.foreground, fontSize: fontSizeSm },
+                  ]}
+                />
+                {searchQuery.length > 0 && (
+                  <Pressable accessibilityRole="button" onPress={() => setSearchQuery("")}>
+                    <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                )}
+              </View>
+            </View>
+          )}
+
+          {/* Thunderbird Quick Filter Bar */}
+          {quickFilterOpen && (
+            <View
+              style={[
+                styles.quickFilterBar,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <View
+                style={[
+                  styles.quickFilterInputBox,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Icon name="Filter" size={12} color={theme.colors.foregroundMuted} />
+                <TextInput
+                  value={quickFilterText}
+                  onChangeText={setQuickFilterText}
+                  placeholder={t("app.filterPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[styles.searchInput, { color: theme.colors.foreground, fontSize: fontSizeSm }]}
+                />
+                {quickFilterText.length > 0 && (
+                  <Pressable accessibilityRole="button" onPress={() => setQuickFilterText("")}>
+                    <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                  </Pressable>
+                )}
+              </View>
+
+              <View style={styles.quickFilterToggles}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setFilterUnread((v) => !v)}
+                  style={[
+                    styles.filterToggleBtn,
+                    {
+                      backgroundColor: filterUnread ? theme.colors.accent : theme.colors.surface0,
+                      borderColor: filterUnread ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Mail"
+                    size={12}
+                    color={filterUnread ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: filterUnread ? "600" : "500",
+                      color: filterUnread ? theme.colors.accentForeground : theme.colors.foreground,
+                    }}
+                  >
+                    {t("app.filterUnread")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setFilterStarred((v) => !v)}
+                  style={[
+                    styles.filterToggleBtn,
+                    {
+                      backgroundColor: filterStarred ? theme.colors.accent : theme.colors.surface0,
+                      borderColor: filterStarred ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Star"
+                    size={12}
+                    color={filterStarred ? theme.colors.accentForeground : "#D97706"}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: filterStarred ? "600" : "500",
+                      color: filterStarred ? theme.colors.accentForeground : theme.colors.foreground,
+                    }}
+                  >
+                    {t("app.filterStarred")}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setFilterAttachment((v) => !v)}
+                  style={[
+                    styles.filterToggleBtn,
+                    {
+                      backgroundColor: filterAttachment ? theme.colors.accent : theme.colors.surface0,
+                      borderColor: filterAttachment ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Paperclip"
+                    size={12}
+                    color={
+                      filterAttachment ? theme.colors.accentForeground : theme.colors.foregroundMuted
+                    }
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: filterAttachment ? "600" : "500",
+                      color: filterAttachment
+                        ? theme.colors.accentForeground
+                        : theme.colors.foreground,
+                    }}
+                  >
+                    {t("app.filterAttachment")}
+                  </Text>
+                </Pressable>
+
+                {hasQuickFilter && (
+                  <>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {rawMessages.length < totalInFolder
+                        ? `${visibleMessages.length}/${rawMessages.length} (${totalInFolder})`
+                        : `${visibleMessages.length}/${rawMessages.length}`}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={clearQuickFilters}
+                      style={[
+                        styles.filterToggleBtn,
+                        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                      ]}
+                    >
+                      <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+                      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                        {t("app.filterClear")}
+                      </Text>
+                    </Pressable>
+                  </>
+                )}
+              </View>
+            </View>
+          )}
+
+          {/* Compact Multi-Select Summary Bar */}
+          {layout.compact && checkedMessages.length > 0 && (
+            <View
+              style={[
+                styles.compactSelectionBar,
+                { backgroundColor: theme.colors.surface2, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.compactSelectionLeft}>
+                <Icon name="CheckSquare" size={14} color={theme.colors.accent} />
+                <Text
+                  numberOfLines={1}
+                  style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.foreground }}
+                >
+                  {t("mail.selectedHeading")} ({checkedMessages.length})
+                </Text>
+              </View>
+              <View style={styles.compactSelectionRight}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setCompactSelectionView(true)}
+                  style={[styles.smallTbBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accentForeground }}>
+                    {t("mail.viewSelected")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={clearCheckedMessages}
                   style={[
                     styles.smallTbBtn,
                     { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                   ]}
                 >
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {sortFieldLabel(sortField)}
+                    {t("mail.clearSelection")}
                   </Text>
-                  <Icon
-                    name={sortDir === "asc" ? "ChevronUp" : "ChevronDown"}
-                    size={12}
-                    color={theme.colors.accent}
-                  />
                 </Pressable>
-                {sortField !== "date" && (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("app.colDate")}
-                    onPress={() => setSort({ field: "date", dir: "desc" })}
-                    style={[
-                      styles.smallTbBtn,
-                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                  </Pressable>
-                )}
-              </>
-            )}
-          </View>
-        </View>
+              </View>
+            </View>
+          )}
 
-        {/* Compact Global Search */}
-        {layout.compact && (
-          <View
-            style={[
-              styles.compactSearchBar,
-              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-            ]}
-          >
+          {/* Thunderbird Table Column Headers */}
+          {useTableRows && (
             <View
               style={[
-                styles.tbSearchBox,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                styles.tableHeader,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
               ]}
             >
-              <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
-              <TextInput
-                value={searchQuery}
-                onChangeText={setSearchQuery}
-                placeholder={t("app.search")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.searchInput,
-                  { color: theme.colors.foreground, fontSize: fontSizeSm },
-                ]}
-              />
-              {searchQuery.length > 0 && (
-                <Pressable accessibilityRole="button" onPress={() => setSearchQuery("")}>
-                  <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              )}
-            </View>
-          </View>
-        )}
-
-        {/* Thunderbird Quick Filter Bar */}
-        {quickFilterOpen && (
-          <View
-            style={[
-              styles.quickFilterBar,
-              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <View
-              style={[
-                styles.quickFilterInputBox,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Icon name="Filter" size={12} color={theme.colors.foregroundMuted} />
-              <TextInput
-                value={quickFilterText}
-                onChangeText={setQuickFilterText}
-                placeholder={t("app.filterPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[styles.searchInput, { color: theme.colors.foreground, fontSize: fontSizeSm }]}
-              />
-              {quickFilterText.length > 0 && (
-                <Pressable accessibilityRole="button" onPress={() => setQuickFilterText("")}>
-                  <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              )}
-            </View>
-
-            <View style={styles.quickFilterToggles}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setFilterUnread((v) => !v)}
-                style={[
-                  styles.filterToggleBtn,
-                  {
-                    backgroundColor: filterUnread ? theme.colors.accent : theme.colors.surface0,
-                    borderColor: filterUnread ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon
-                  name="Mail"
-                  size={12}
-                  color={filterUnread ? theme.colors.accentForeground : theme.colors.foregroundMuted}
-                />
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: filterUnread ? "600" : "500",
-                    color: filterUnread ? theme.colors.accentForeground : theme.colors.foreground,
-                  }}
-                >
-                  {t("app.filterUnread")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setFilterStarred((v) => !v)}
-                style={[
-                  styles.filterToggleBtn,
-                  {
-                    backgroundColor: filterStarred ? theme.colors.accent : theme.colors.surface0,
-                    borderColor: filterStarred ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon
-                  name="Star"
-                  size={12}
-                  color={filterStarred ? theme.colors.accentForeground : "#D97706"}
-                />
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: filterStarred ? "600" : "500",
-                    color: filterStarred ? theme.colors.accentForeground : theme.colors.foreground,
-                  }}
-                >
-                  {t("app.filterStarred")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setFilterAttachment((v) => !v)}
-                style={[
-                  styles.filterToggleBtn,
-                  {
-                    backgroundColor: filterAttachment ? theme.colors.accent : theme.colors.surface0,
-                    borderColor: filterAttachment ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon
-                  name="Paperclip"
-                  size={12}
-                  color={
-                    filterAttachment ? theme.colors.accentForeground : theme.colors.foregroundMuted
+              <View style={styles.colCheck}>
+                <SelectionCheckbox
+                  state={selectAllState}
+                  accessibilityLabel={
+                    selectAllState === "checked" ? t("mail.clearSelection") : t("mail.selectAll")
                   }
+                  disabled={visibleMessages.length === 0 || batchMutation.isPending}
+                  theme={theme}
+                  onPress={toggleSelectAllVisible}
                 />
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: filterAttachment ? "600" : "500",
-                    color: filterAttachment
-                      ? theme.colors.accentForeground
-                      : theme.colors.foreground,
-                  }}
-                >
-                  {t("app.filterAttachment")}
-                </Text>
-              </Pressable>
-
-              {hasQuickFilter && (
-                <>
-                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {rawMessages.length < totalInFolder
-                      ? `${visibleMessages.length}/${rawMessages.length} (${totalInFolder})`
-                      : `${visibleMessages.length}/${rawMessages.length}`}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={clearQuickFilters}
-                    style={[
-                      styles.filterToggleBtn,
-                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
-                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {t("app.filterClear")}
-                    </Text>
-                  </Pressable>
-                </>
-              )}
-            </View>
-          </View>
-        )}
-
-        {/* Compact Multi-Select Summary Bar */}
-        {layout.compact && checkedMessages.length > 0 && (
-          <View
-            style={[
-              styles.compactSelectionBar,
-              { backgroundColor: theme.colors.surface2, borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.compactSelectionLeft}>
-              <Icon name="CheckSquare" size={14} color={theme.colors.accent} />
-              <Text
-                numberOfLines={1}
-                style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.foreground }}
-              >
-                {t("mail.selectedHeading")} ({checkedMessages.length})
-              </Text>
-            </View>
-            <View style={styles.compactSelectionRight}>
+              </View>
+              <View style={styles.colAttach}>
+                <Icon name="Paperclip" size={11} color={theme.colors.foregroundMuted} />
+              </View>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => setCompactSelectionView(true)}
-                style={[styles.smallTbBtn, { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent }]}
-              >
-                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accentForeground }}>
-                  {t("mail.viewSelected")}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={clearCheckedMessages}
-                style={[
-                  styles.smallTbBtn,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                  {t("mail.clearSelection")}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        )}
-
-        {/* Thunderbird Table Column Headers */}
-        {useTableRows && (
-          <View
-            style={[
-              styles.tableHeader,
-              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-            ]}
-          >
-            <View style={styles.colCheck}>
-              <SelectionCheckbox
-                state={selectAllState}
-                accessibilityLabel={
-                  selectAllState === "checked" ? t("mail.clearSelection") : t("mail.selectAll")
-                }
-                disabled={visibleMessages.length === 0 || batchMutation.isPending}
-                theme={theme}
-                onPress={toggleSelectAllVisible}
-              />
-            </View>
-            <View style={styles.colAttach}>
-              <Icon name="Paperclip" size={11} color={theme.colors.foregroundMuted} />
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => toggleSort("subject")}
-              style={[styles.colSubject, styles.colHeaderBtn]}
-            >
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 11,
-                  fontWeight: "600",
-                  color:
-                    sortField === "subject" ? theme.colors.foreground : theme.colors.foregroundMuted,
-                }}
-              >
-                {t("app.colSubject")}
-              </Text>
-              {renderSortIcon("subject")}
-            </Pressable>
-            {showCorrespondentCol && (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => toggleSort("correspondent")}
-                style={[styles.colCorrespondent, styles.colHeaderBtn]}
+                onPress={() => toggleSort("subject")}
+                style={[styles.colSubject, styles.colHeaderBtn]}
               >
                 <Text
                   numberOfLines={1}
@@ -2586,327 +2651,343 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                     fontSize: 11,
                     fontWeight: "600",
                     color:
-                      sortField === "correspondent"
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
+                      sortField === "subject" ? theme.colors.foreground : theme.colors.foregroundMuted,
                   }}
                 >
-                  {t("app.colCorrespondents")}
+                  {t("app.colSubject")}
                 </Text>
-                {renderSortIcon("correspondent")}
+                {renderSortIcon("subject")}
               </Pressable>
-            )}
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => toggleSort("date")}
-              style={[
-                styles.colDate,
-                !showCorrespondentCol && styles.colDateCompact,
-                styles.colHeaderBtnRight,
-              ]}
-            >
-              {renderSortIcon("date")}
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 11,
-                  fontWeight: "600",
-                  color:
-                    sortField === "date" ? theme.colors.foreground : theme.colors.foregroundMuted,
-                }}
+              {showCorrespondentCol && (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => toggleSort("correspondent")}
+                  style={[styles.colCorrespondent, styles.colHeaderBtn]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color:
+                        sortField === "correspondent"
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t("app.colCorrespondents")}
+                  </Text>
+                  {renderSortIcon("correspondent")}
+                </Pressable>
+              )}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => toggleSort("date")}
+                style={[
+                  styles.colDate,
+                  !showCorrespondentCol && styles.colDateCompact,
+                  styles.colHeaderBtnRight,
+                ]}
               >
-                {t("app.colDate")}
+                {renderSortIcon("date")}
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color:
+                      sortField === "date" ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t("app.colDate")}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* Message List */}
+          <FlatList
+            style={styles.messageList}
+            data={visibleMessages}
+            extraData={listExtraData}
+            keyExtractor={(item) => `${item.accountId}:${item.id}`}
+            renderItem={useTableRows ? renderTableRow : renderCardRow}
+            onScrollBeginDrag={closeSwipedRow}
+            contentContainerStyle={
+              visibleMessages.length === 0
+                ? styles.emptyListContainer
+                : useTableRows
+                  ? undefined
+                  : styles.cardsContent
+            }
+            ListEmptyComponent={
+              <View style={styles.emptyListInner}>
+                <Icon
+                  name={hasQuickFilter ? "Filter" : activeFolderDef.icon}
+                  size={24}
+                  color={theme.colors.border}
+                />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                  {isSyncing
+                    ? t("app.loading")
+                    : hasQuickFilter
+                      ? t("mail.noFilterMatches")
+                      : t("mail.noMessages")}
+                </Text>
+                {(hasQuickFilter || canLoadMore) && (
+                  <View style={styles.emptyActionsRow}>
+                    {hasQuickFilter && (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={clearQuickFilters}
+                        style={[
+                          styles.smallTbBtn,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text style={{ fontSize: fontSizeSm, color: theme.colors.accent }}>
+                          {t("app.filterClear")}
+                        </Text>
+                      </Pressable>
+                    )}
+                    {canLoadMore && (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={messagesQuery.isFetching}
+                        onPress={() => setPageLimit((n) => Math.min(n + 100, MAX_PAGE_LIMIT))}
+                        style={[
+                          styles.smallTbBtn,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.border,
+                            opacity: messagesQuery.isFetching ? 0.5 : 1,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: fontSizeSm,
+                            fontWeight: "500",
+                            color: theme.colors.accent,
+                          }}
+                        >
+                          {messagesQuery.isFetching ? t("app.loading") : t("app.loadMore")}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                )}
+              </View>
+            }
+            ListFooterComponent={
+              visibleMessages.length > 0 && canLoadMore ? (
+                <View style={styles.loadMoreWrap}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={messagesQuery.isFetching}
+                    onPress={() => setPageLimit((n) => Math.min(n + 100, MAX_PAGE_LIMIT))}
+                    style={[
+                      styles.loadMoreBtn,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                        opacity: messagesQuery.isFetching ? 0.5 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.accent }}
+                    >
+                      {messagesQuery.isFetching ? t("app.loading") : t("app.loadMore")}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null
+            }
+          />
+        </View>
+      );
+    };
+
+    const renderStatusBar = () => {
+      const lastSyncAt = stateQuery.data?.lastSyncAt;
+      const statusColor = isSyncing
+        ? theme.colors.accent
+        : accountsWithError.length > 0
+          ? theme.colors.statusWarning
+          : theme.colors.statusSuccess;
+      const statusText = isSyncing
+        ? t("app.syncing")
+        : accountsWithError.length > 0
+          ? `${t("app.syncIssue")}: ${accountsWithError[0].name || accountsWithError[0].email}`
+          : lastSyncAt
+            ? `${t("app.lastSynced")} ${formatShortDate(lastSyncAt, locale)}`
+            : t("app.onlineReady");
+
+      return (
+        <View
+          style={[
+            styles.statusBar,
+            { backgroundColor: theme.colors.surface1, borderTopColor: theme.colors.border },
+          ]}
+        >
+          <View style={styles.statusLeft}>
+            <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
+            <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {statusText}
+            </Text>
+          </View>
+          <View style={styles.statusRight}>
+            {hasQuickFilter && (
+              <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "600" }}>
+                {t("app.statusShown")}: {visibleMessages.length}
               </Text>
-            </Pressable>
+            )}
+            {folder === "inbox" && !debouncedSearch && (
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                {t("app.statusUnread")}: {activeCounts.inboxUnread}
+              </Text>
+            )}
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {t("app.statusTotal")}: {totalInFolder}
+            </Text>
+          </View>
+        </View>
+      );
+    };
+
+    const selectedPaneView = (
+      <SelectedMessagesPane
+        messages={checkedMessages}
+        visibleCheckedCount={visibleCheckedCount}
+        totalVisibleCount={visibleMessages.length}
+        folder={folder}
+        showAccountDot={showAccountDot}
+        accountColorMap={accountColorMap}
+        busy={batchMutation.isPending}
+        theme={theme}
+        compact={layout.compact}
+        onBack={layout.compact ? () => setCompactSelectionView(false) : undefined}
+        onSelectAll={selectAllVisible}
+        onClearSelection={clearCheckedMessages}
+        onDeselect={toggleCheckMessage}
+        onOpenMessage={handleSelectMessage}
+        onBatchStar={(starred) =>
+          batchMutation.mutate({ kind: "star", messages: checkedMessages, starred })
+        }
+        onBatchRead={(read) =>
+          batchMutation.mutate({ kind: "read", messages: checkedMessages, read })
+        }
+        onBatchMoveTrash={() =>
+          batchMutation.mutate({ kind: "moveTrash", messages: checkedMessages })
+        }
+        onBatchRestore={() =>
+          batchMutation.mutate({ kind: "restore", messages: checkedMessages })
+        }
+        onBatchDeleteForever={() =>
+          batchMutation.mutate({ kind: "deleteForever", messages: checkedMessages })
+        }
+      />
+    );
+
+    const isSelectedMessageDeleting =
+      batchMutation.isPending ||
+      deleteMutation.isPending ||
+      Boolean(selectedMessageRef && pendingRowKeys.has(messageKey(selectedMessageRef)));
+
+    const detailView = (
+      <MailDetail
+        message={detailQuery.data?.message ?? null}
+        loading={detailQuery.isLoading}
+        error={
+          detailQuery.error instanceof Error
+            ? detailQuery.error
+            : detailQuery.error
+              ? new Error(String(detailQuery.error))
+              : null
+        }
+        onRetry={() => void detailQuery.refetch()}
+        deleting={isSelectedMessageDeleting}
+        theme={theme}
+        compact={layout.compact}
+        autoLoadImages={autoLoadImages}
+        defaultFormat={defaultFormat}
+        blockTrackers={blockTrackers}
+        onBack={layout.compact ? () => updateSelectedMessageRef(null) : undefined}
+        onReply={handleReply}
+        onForward={handleForward}
+        onEditDraft={handleEditDraft}
+        onToggleStar={(msg) =>
+          updateMutation.mutate({ accountId: msg.accountId, id: msg.id, starred: !msg.starred })
+        }
+        onToggleRead={(msg) =>
+          updateMutation.mutate({ accountId: msg.accountId, id: msg.id, read: !msg.read })
+        }
+        onMoveTrash={(msg) => handleDeleteMessage(msg, { permanent: false })}
+        onRestore={(msg) => {
+          updateMutation.mutate({ accountId: msg.accountId, id: msg.id, folder: "inbox" });
+          updateSelectedMessageRef(null);
+        }}
+        onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}
+      />
+    );
+
+    const rightPaneView = hasMultiSelection ? selectedPaneView : detailView;
+
+    return (
+      <>
+        {!compactShowingSecondary && renderUnifiedToolbar()}
+
+        {layout.compact ? (
+          compactSelectionView && hasMultiSelection ? (
+            selectedPaneView
+          ) : selectedMessageRef ? (
+            detailView
+          ) : (
+            renderMessageListPane()
+          )
+        ) : (
+          <View style={styles.workspaceRow}>
+            {renderFolderPane()}
+            <View
+              style={
+                layoutMode === "classic" ? styles.classicContentCol : styles.verticalContentRow
+              }
+            >
+              {renderMessageListPane()}
+              <View style={layoutMode === "classic" ? styles.classicDetailWrap : styles.verticalDetailWrap}>
+                {rightPaneView}
+              </View>
+            </View>
           </View>
         )}
 
-        {/* Message List */}
-        <FlatList
-          data={visibleMessages}
-          extraData={listExtraData}
-          keyExtractor={(item) => `${item.accountId}:${item.id}`}
-          renderItem={useTableRows ? renderTableRow : renderCardRow}
-          onScrollBeginDrag={closeSwipedRow}
-          contentContainerStyle={
-            visibleMessages.length === 0
-              ? styles.emptyListContainer
-              : useTableRows
-                ? undefined
-                : styles.cardsContent
-          }
-          ListEmptyComponent={
-            <View style={styles.emptyListInner}>
-              <Icon
-                name={hasQuickFilter ? "Filter" : activeFolderDef.icon}
-                size={24}
-                color={theme.colors.border}
-              />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-                {isSyncing
-                  ? t("app.loading")
-                  : hasQuickFilter
-                    ? t("mail.noFilterMatches")
-                    : t("mail.noMessages")}
-              </Text>
-              {(hasQuickFilter || canLoadMore) && (
-                <View style={styles.emptyActionsRow}>
-                  {hasQuickFilter && (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={clearQuickFilters}
-                      style={[
-                        styles.smallTbBtn,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text style={{ fontSize: fontSizeSm, color: theme.colors.accent }}>
-                        {t("app.filterClear")}
-                      </Text>
-                    </Pressable>
-                  )}
-                  {canLoadMore && (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={messagesQuery.isFetching}
-                      onPress={() => setPageLimit((n) => Math.min(n + 100, MAX_PAGE_LIMIT))}
-                      style={[
-                        styles.smallTbBtn,
-                        {
-                          backgroundColor: theme.colors.surface1,
-                          borderColor: theme.colors.border,
-                          opacity: messagesQuery.isFetching ? 0.5 : 1,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          fontSize: fontSizeSm,
-                          fontWeight: "500",
-                          color: theme.colors.accent,
-                        }}
-                      >
-                        {messagesQuery.isFetching ? t("app.loading") : t("app.loadMore")}
-                      </Text>
-                    </Pressable>
-                  )}
-                </View>
-              )}
-            </View>
-          }
-          ListFooterComponent={
-            visibleMessages.length > 0 && canLoadMore ? (
-              <View style={styles.loadMoreWrap}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={messagesQuery.isFetching}
-                  onPress={() => setPageLimit((n) => Math.min(n + 100, MAX_PAGE_LIMIT))}
-                  style={[
-                    styles.loadMoreBtn,
-                    {
-                      backgroundColor: theme.colors.surface1,
-                      borderColor: theme.colors.border,
-                      opacity: messagesQuery.isFetching ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.accent }}
-                  >
-                    {messagesQuery.isFetching ? t("app.loading") : t("app.loadMore")}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null
-          }
-        />
-      </View>
+        {!compactShowingSecondary && renderStatusBar()}
+      </>
     );
   };
-
-  const renderStatusBar = () => {
-    const lastSyncAt = stateQuery.data?.lastSyncAt;
-    const statusColor = isSyncing
-      ? theme.colors.accent
-      : accountsWithError.length > 0
-        ? theme.colors.statusWarning
-        : theme.colors.statusSuccess;
-    const statusText = isSyncing
-      ? t("app.syncing")
-      : accountsWithError.length > 0
-        ? `${t("app.syncIssue")}: ${accountsWithError[0].name || accountsWithError[0].email}`
-        : lastSyncAt
-          ? `${t("app.lastSynced")} ${formatShortDate(lastSyncAt, locale)}`
-          : t("app.onlineReady");
-
-    return (
-      <View
-        style={[
-          styles.statusBar,
-          { backgroundColor: theme.colors.surface1, borderTopColor: theme.colors.border },
-        ]}
-      >
-        <View style={styles.statusLeft}>
-          <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
-          <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-            {statusText}
-          </Text>
-        </View>
-        <View style={styles.statusRight}>
-          {hasQuickFilter && (
-            <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "600" }}>
-              {t("app.statusShown")}: {visibleMessages.length}
-            </Text>
-          )}
-          {folder === "inbox" && !debouncedSearch && (
-            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-              {t("app.statusUnread")}: {activeCounts.inboxUnread}
-            </Text>
-          )}
-          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-            {t("app.statusTotal")}: {totalInFolder}
-          </Text>
-        </View>
-      </View>
-    );
-  };
-
-  const hasMultiSelection = checkedMessages.length > 0;
-
-  const selectedPaneView = (
-    <SelectedMessagesPane
-      messages={checkedMessages}
-      visibleCheckedCount={visibleCheckedCount}
-      totalVisibleCount={visibleMessages.length}
-      folder={folder}
-      showAccountDot={showAccountDot}
-      accountColorMap={accountColorMap}
-      busy={batchMutation.isPending}
-      theme={theme}
-      compact={layout.compact}
-      onBack={layout.compact ? () => setCompactSelectionView(false) : undefined}
-      onSelectAll={selectAllVisible}
-      onClearSelection={clearCheckedMessages}
-      onDeselect={toggleCheckMessage}
-      onOpenMessage={handleSelectMessage}
-      onBatchStar={(starred) =>
-        batchMutation.mutate({ kind: "star", messages: checkedMessages, starred })
-      }
-      onBatchRead={(read) =>
-        batchMutation.mutate({ kind: "read", messages: checkedMessages, read })
-      }
-      onBatchMoveTrash={() =>
-        batchMutation.mutate({ kind: "moveTrash", messages: checkedMessages })
-      }
-      onBatchRestore={() =>
-        batchMutation.mutate({ kind: "restore", messages: checkedMessages })
-      }
-      onBatchDeleteForever={() =>
-        batchMutation.mutate({ kind: "deleteForever", messages: checkedMessages })
-      }
-    />
-  );
-
-  const isSelectedMessageDeleting =
-    batchMutation.isPending ||
-    deleteMutation.isPending ||
-    Boolean(selectedMessageRef && pendingRowKeys.has(messageKey(selectedMessageRef)));
-
-  const detailView = (
-    <MailDetail
-      message={detailQuery.data?.message ?? null}
-      loading={detailQuery.isLoading}
-      error={
-        detailQuery.error instanceof Error
-          ? detailQuery.error
-          : detailQuery.error
-            ? new Error(String(detailQuery.error))
-            : null
-      }
-      onRetry={() => void detailQuery.refetch()}
-      deleting={isSelectedMessageDeleting}
-      theme={theme}
-      compact={layout.compact}
-      autoLoadImages={autoLoadImages}
-      defaultFormat={defaultFormat}
-      blockTrackers={blockTrackers}
-      onBack={layout.compact ? () => updateSelectedMessageRef(null) : undefined}
-      onReply={handleReply}
-      onForward={handleForward}
-      onEditDraft={handleEditDraft}
-      onToggleStar={(msg) =>
-        updateMutation.mutate({ accountId: msg.accountId, id: msg.id, starred: !msg.starred })
-      }
-      onToggleRead={(msg) =>
-        updateMutation.mutate({ accountId: msg.accountId, id: msg.id, read: !msg.read })
-      }
-      onMoveTrash={(msg) => handleDeleteMessage(msg, { permanent: false })}
-      onRestore={(msg) => {
-        updateMutation.mutate({ accountId: msg.accountId, id: msg.id, folder: "inbox" });
-        updateSelectedMessageRef(null);
-      }}
-      onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}
-    />
-  );
-
-  const rightPaneView = hasMultiSelection ? selectedPaneView : detailView;
-  const compactShowingSecondary =
-    layout.compact && ((compactSelectionView && hasMultiSelection) || Boolean(selectedMessageRef));
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-      {!compactShowingSecondary && renderUnifiedToolbar()}
+      {renderScreenBody()}
 
-      {layout.compact ? (
-        compactSelectionView && hasMultiSelection ? (
-          selectedPaneView
-        ) : selectedMessageRef ? (
-          detailView
-        ) : (
-          renderMessageListPane()
-        )
-      ) : (
-        <View style={styles.workspaceRow}>
-          {renderFolderPane()}
-          <View
-            style={
-              layoutMode === "classic" ? styles.classicContentCol : styles.verticalContentRow
-            }
-          >
-            {renderMessageListPane()}
-            <View style={layoutMode === "classic" ? styles.classicDetailWrap : styles.verticalDetailWrap}>
-              {rightPaneView}
-            </View>
-          </View>
-        </View>
-      )}
-
-      {!compactShowingSecondary && renderStatusBar()}
-
-      {layout.compact && compactDrawerOpen && !compactShowingSecondary && (
-        <View style={styles.compactDrawerOverlay}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("app.close")}
-            onPress={() => setCompactDrawerOpen(false)}
-            style={styles.compactDrawerBackdrop}
-          />
-          <View
-            style={[
-              styles.compactDrawerPanel,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderRightColor: theme.colors.border,
-              },
-            ]}
-          >
-            {renderFolderPane({ inDrawer: true })}
-          </View>
-        </View>
-      )}
+      <Modal
+        open={compactAccountsModalOpen}
+        onOpenChange={setCompactDrawerOpen}
+        title={t("app.folderPaneTitle")}
+        icon={<Icon name="Layers" size={16} color={theme.colors.accent} />}
+      >
+        <Modal.Content
+          scrollable={false}
+          style={{ backgroundColor: theme.colors.surface1 }}
+          contentContainerStyle={{ padding: 0, gap: 0 }}
+        >
+          {compactAccountsModalOpen ? renderFolderPane({ inDrawer: true }) : null}
+        </Modal.Content>
+      </Modal>
 
       <AccountModal
         open={accountModalOpen}
@@ -2955,6 +3036,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+    minWidth: 0,
+    minHeight: 0,
     position: "relative",
   },
   workspaceRow: {
@@ -3092,6 +3175,7 @@ const styles = StyleSheet.create({
   folderPaneDrawer: {
     flex: 1,
     width: "100%",
+    minHeight: 0,
   },
   paneSubHeader: {
     flexDirection: "row",
@@ -3100,39 +3184,14 @@ const styles = StyleSheet.create({
     height: 32,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  paneSubHeaderDrawer: {
-    height: 44,
-  },
   paneSubHeaderActions: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
   },
-  compactDrawerOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 40,
-    elevation: 16,
-    flexDirection: "row",
-  },
-  compactDrawerBackdrop: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.35)",
-  },
-  compactDrawerPanel: {
-    zIndex: 2,
-    width: 268,
-    maxWidth: "82%",
-    height: "100%",
-    borderRightWidth: 1,
-    shadowColor: "#000",
-    shadowOpacity: 0.22,
-    shadowRadius: 12,
-    shadowOffset: { width: 2, height: 0 },
-    elevation: 16,
-  },
   railScroll: {
     flex: 1,
+    minHeight: 0,
   },
   folderPaneFooter: {
     borderTopWidth: StyleSheet.hairlineWidth,
@@ -3147,6 +3206,9 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 5,
   },
+  folderFooterBtnDrawer: {
+    paddingVertical: 10,
+  },
   treeSection: {
     marginBottom: 6,
   },
@@ -3157,6 +3219,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 6,
   },
+  treeHeaderRowDrawer: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
   treeRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -3165,6 +3231,9 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderLeftWidth: 3,
     borderLeftColor: "transparent",
+  },
+  treeRowDrawer: {
+    paddingVertical: 9,
   },
   treeRowIndented: {
     paddingLeft: 24,
@@ -3191,8 +3260,13 @@ const styles = StyleSheet.create({
     minWidth: 0,
     minHeight: 0,
   },
+  messageList: {
+    flex: 1,
+    minHeight: 0,
+  },
   listHeaderBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 12,
