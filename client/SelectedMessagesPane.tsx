@@ -114,12 +114,6 @@ const SelectedItemRow = memo(function SelectedItemRow({
         {
           backgroundColor: hovered ? theme.colors.surface1 : theme.colors.surface0,
           borderColor: hovered ? theme.colors.foregroundMuted : theme.colors.border,
-          borderLeftColor: isUnread
-            ? theme.colors.statusSuccess
-            : hovered
-              ? theme.colors.foregroundMuted
-              : theme.colors.border,
-          borderLeftWidth: isUnread ? 3 : 1,
         },
       ]}
     >
@@ -139,6 +133,14 @@ const SelectedItemRow = memo(function SelectedItemRow({
               style={[
                 styles.accountDot,
                 { backgroundColor: accountColor ?? theme.colors.border },
+              ]}
+            />
+          )}
+          {isUnread && (
+            <View
+              style={[
+                styles.unreadDot,
+                { backgroundColor: theme.colors.statusSuccess },
               ]}
             />
           )}
@@ -665,6 +667,12 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 2,
+  },
+  unreadDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    flexShrink: 0,
   },
   removeBtn: {
     width: 24,

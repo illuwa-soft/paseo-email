@@ -831,13 +831,6 @@ export const MessageCardRow = memo(function MessageCardRow({
     : showHover
       ? theme.colors.foregroundMuted
       : theme.colors.border;
-  const borderLeftColor = isActive
-    ? theme.colors.accent
-    : isUnread
-      ? theme.colors.statusSuccess
-      : showHover
-        ? theme.colors.foregroundMuted
-        : theme.colors.border;
 
   const bottomRightReserve = showHover
     ? confirmPermanentDelete
@@ -892,6 +885,14 @@ export const MessageCardRow = memo(function MessageCardRow({
               style={[
                 styles.accountTinyDot,
                 { backgroundColor: accountColor ?? theme.colors.border },
+              ]}
+            />
+          )}
+          {isUnread && (
+            <View
+              style={[
+                styles.unreadDot,
+                { backgroundColor: theme.colors.statusSuccess },
               ]}
             />
           )}
@@ -1010,8 +1011,8 @@ export const MessageCardRow = memo(function MessageCardRow({
             styles.cardSwipeForeground,
             {
               backgroundColor: rowBg,
-              borderLeftColor,
-              borderLeftWidth: isActive || isUnread ? 3 : 0,
+              borderLeftColor: borderColor,
+              borderLeftWidth: isActive ? 3 : 0,
               transform: [{ translateX }],
             },
           ]}
@@ -1031,8 +1032,8 @@ export const MessageCardRow = memo(function MessageCardRow({
         {
           backgroundColor: rowBg,
           borderColor,
-          borderLeftColor,
-          borderLeftWidth: isActive || isUnread ? 3 : 1,
+          borderLeftColor: borderColor,
+          borderLeftWidth: isActive ? 3 : 1,
         },
       ]}
     >
@@ -1147,11 +1148,9 @@ export const MessageTableRow = memo(function MessageTableRow({
         : theme.colors.surface0;
   const borderLeftColor = isActive
     ? theme.colors.accent
-    : isUnread
-      ? theme.colors.statusSuccess
-      : showHover
-        ? theme.colors.foregroundMuted
-        : "transparent";
+    : showHover
+      ? theme.colors.foregroundMuted
+      : "transparent";
 
   const handleTablePress = () => {
     if (swipeEnabled && consumeJustDragged()) return;
@@ -1211,6 +1210,14 @@ export const MessageTableRow = memo(function MessageTableRow({
             />
           )}
           {!showHover && item.starred && <Icon name="Star" size={12} color="#D97706" />}
+          {!showCorrespondentCol && isUnread && (
+            <View
+              style={[
+                styles.unreadDot,
+                { backgroundColor: theme.colors.statusSuccess },
+              ]}
+            />
+          )}
           <Text
             numberOfLines={1}
             style={{
@@ -1227,9 +1234,18 @@ export const MessageTableRow = memo(function MessageTableRow({
         {/* Correspondents cell (shown in Classic layout) */}
         {showCorrespondentCol && (
           <View style={styles.colCorrespondent}>
+            {isUnread && (
+              <View
+                style={[
+                  styles.unreadDot,
+                  { backgroundColor: theme.colors.statusSuccess },
+                ]}
+              />
+            )}
             <Text
               numberOfLines={1}
               style={{
+                flex: 1,
                 fontSize: fontSizeSm + 1,
                 fontWeight: isUnread ? "600" : "400",
                 color: isUnread ? theme.colors.foreground : theme.colors.foregroundMuted,
@@ -1361,6 +1377,12 @@ const styles = StyleSheet.create({
     height: 6,
     borderRadius: 2,
   },
+  unreadDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
   cardRow: {
     position: "relative",
     flexDirection: "row",
@@ -1465,6 +1487,9 @@ const styles = StyleSheet.create({
   colCorrespondent: {
     flex: 1,
     minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     paddingRight: 10,
   },
   colDate: {
