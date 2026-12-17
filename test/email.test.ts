@@ -12,6 +12,14 @@ import type {
   PluginNotificationSendInput,
 } from "@getpaseo/plugin/server";
 import {
+  classifyTestFailureTarget,
+  formatServerConfigSummary,
+  isPublicProviderSmtpHost,
+  resolveProtocolSwitch,
+  resolveSmtpConfigForNone,
+  type ProtocolSwitchState,
+} from "../client/accountForm";
+import {
   buildSelectionNeighborSnapshot,
   getMessageKey,
   pickNextMessageAfterDelete,
@@ -64,7 +72,8 @@ import {
 } from "../shared/presets";
 
 function startMockPop3Server(messages: Array<{ uid: string; raw: string }>) {
-  return new Promise<{ server: net.Server; port: number }>((resolve) => {
+  const authUsers: string[] = [];
+  return new Promise<{ server: net.Server; port: number; authUsers: string[] }>((resolve) => {
     const server = net.createServer((socket) => {
       socket.write("+OK Mock POP3 ready\r\n");
       let buf = "";
@@ -81,6 +90,7 @@ function startMockPop3Server(messages: Array<{ uid: string; raw: string }>) {
           const arg = rest.join(" ");
 
           if (cmd === "USER") {
+            authUsers.push(arg);
             socket.write("+OK user accepted\r\n");
           } else if (cmd === "PASS") {
             if (arg === "secret123") {
@@ -119,14 +129,15 @@ function startMockPop3Server(messages: Array<{ uid: string; raw: string }>) {
 
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as net.AddressInfo;
-      resolve({ server, port: addr.port });
+      resolve({ server, port: addr.port, authUsers });
     });
   });
 }
 
 function startMockSmtpServer() {
   const received: string[] = [];
-  return new Promise<{ server: net.Server; port: number; received: string[] }>((resolve) => {
+  const authUsers: string[] = [];
+  return new Promise<{ server: net.Server; port: number; received: string[]; authUsers: string[] }>((resolve) => {
     const server = net.createServer((socket) => {
       socket.write("220 mock.smtp ESMTP ready\r\n");
       let buf = "";
@@ -159,6 +170,11 @@ function startMockSmtpServer() {
           if (upper.startsWith("EHLO") || upper.startsWith("HELO")) {
             socket.write("250-mock.smtp\r\n250 AUTH PLAIN LOGIN\r\n");
           } else if (upper.startsWith("AUTH PLAIN")) {
+            const token = line.slice("AUTH PLAIN".length).trim();
+            if (token) {
+              const decoded = Buffer.from(token, "base64").toString("utf8").split("\0");
+              if (decoded[1]) authUsers.push(decoded[1]);
+            }
             socket.write("235 2.7.0 Authentication successful\r\n");
           } else if (upper.startsWith("AUTH LOGIN")) {
             socket.write("334 VXNlcm5hbWU6\r\n");
@@ -179,7 +195,7 @@ function startMockSmtpServer() {
 
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as net.AddressInfo;
-      resolve({ server, port: addr.port, received });
+      resolve({ server, port: addr.port, received, authUsers });
     });
   });
 }
@@ -3991,7 +4007,7 @@ test("custom sender prefix and SMTP-only UI controls are wired across AccountMod
       readFile(join(rootDir, "client/i18n.ts"), "utf8"),
     ]);
 
-  assert.ok(accountModalSrc.includes('applyPreset("smtp_only")'));
+  assert.equal(accountModalSrc.includes('applyPreset("smtp_only")'), false);
   assert.ok(accountModalSrc.includes("allowCustomFromPrefix"));
   assert.ok(accountModalSrc.includes("isDomainOnlySmtp"));
   assert.ok(accountModalSrc.includes("disabled={isDomainOnlySmtp}"));
@@ -4700,4 +4716,433 @@ test("unifiedFolders defaults to disabled with multiple accounts and falls back 
 
   assert.ok(i18nSrc.includes('unifiedFolders: "Unified Folders"'));
   assert.ok(i18nSrc.includes('unifiedFolders: "统一文件夹"'));
+});
+
+test("AccountModal split incoming/outgoing server config helpers and UI wiring", async () => {
+  // Public provider SMTP host detection (covers yeah.net, sina, yahoo, and works regardless of presetId)
+  assert.equal(isPublicProviderSmtpHost("smtp.qq.com"), true);
+  assert.equal(isPublicProviderSmtpHost("SMTP.GMAIL.COM"), true);
+  assert.equal(isPublicProviderSmtpHost("smtp.yeah.net"), true);
+  assert.equal(isPublicProviderSmtpHost("smtp.sina.com"), true);
+  assert.equal(isPublicProviderSmtpHost("smtp.mail.yahoo.com"), true);
+  assert.equal(isPublicProviderSmtpHost("smtp.custom-domain.com"), false);
+  assert.equal(isPublicProviderSmtpHost("smtp.fastmail.com"), false);
+  assert.equal(isPublicProviderSmtpHost(""), false);
+
+  // Collapsed summary formatting
+  assert.equal(
+    formatServerConfigSummary({
+      receiveProtocol: "imap",
+      smtpHost: "smtp.qq.com",
+      smtpPort: "465",
+      allowCustomFromPrefix: false,
+      smtpOnlyLabel: "SMTP Only",
+      customPrefixLabel: "Custom Prefix",
+    }),
+    "IMAP + SMTP",
+  );
+  assert.equal(
+    formatServerConfigSummary({
+      receiveProtocol: "pop3",
+      smtpHost: "smtp.example.com",
+      smtpPort: "587",
+      allowCustomFromPrefix: true,
+      smtpOnlyLabel: "SMTP Only",
+      customPrefixLabel: "Custom Prefix",
+    }),
+    "POP3 + Custom Prefix",
+  );
+  assert.equal(
+    formatServerConfigSummary({
+      receiveProtocol: "none",
+      smtpHost: "smtp.mail-1.com",
+      smtpPort: "465",
+      allowCustomFromPrefix: true,
+      smtpOnlyLabel: "仅 SMTP 发信",
+      customPrefixLabel: "自定义前缀",
+    }),
+    "仅 SMTP 发信 · smtp.mail-1.com:465",
+  );
+
+  // Per-side connection test failure classification
+  assert.equal(classifyTestFailureTarget(false, true, true), null);
+  assert.equal(classifyTestFailureTarget(false, false, true), "receive");
+  assert.equal(classifyTestFailureTarget(false, true, false), "smtp");
+  assert.equal(classifyTestFailureTarget(false, false, false), "both");
+  assert.equal(classifyTestFailureTarget(true, true, false), "smtp");
+  assert.equal(classifyTestFailureTarget(true, true, true), null);
+
+  // UI wiring verification in AccountModal and i18n
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [accountModalSrc, i18nSrc] = await Promise.all([
+    readFile(join(rootDir, "client/AccountModal.tsx"), "utf8"),
+    readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+  ]);
+
+  assert.equal(accountModalSrc.includes('applyPreset("smtp_only")'), false);
+  assert.ok(accountModalSrc.includes('t("account.incomingSection")'));
+  assert.ok(accountModalSrc.includes('t("account.outgoingSection")'));
+  assert.ok(accountModalSrc.includes('accessibilityRole="checkbox"'));
+  assert.ok(accountModalSrc.includes("{effectiveAllowCustomFromPrefix && ("));
+  assert.ok(accountModalSrc.includes('t("account.customPrefixFormTitle")'));
+  assert.ok(accountModalSrc.includes('t("account.receiveNone")'));
+  assert.ok(accountModalSrc.includes("classifyTestFailureTarget("));
+  assert.ok(accountModalSrc.includes('t("account.bothErrorPrefix")'));
+  // Single unified SMTP form (no duplicated smtpHost input) and separate receive/smtp usernames
+  assert.equal(accountModalSrc.match(/value=\{smtpHost\}/g)?.length, 1);
+  assert.equal(accountModalSrc.match(/value=\{receiveUsername\}/g)?.length, 1);
+  assert.equal(accountModalSrc.match(/value=\{smtpUsername\}/g)?.length, 1);
+
+  assert.ok(i18nSrc.includes('incomingSection: "Incoming"'));
+  assert.ok(i18nSrc.includes('incomingSection: "收信"'));
+  assert.ok(i18nSrc.includes('outgoingSection: "Outgoing"'));
+  assert.ok(i18nSrc.includes('outgoingSection: "发信"'));
+});
+
+test("EmailService supports independent incoming and SMTP login usernames with email default", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-split-user-"));
+  const pop3 = await startMockPop3Server([]);
+  const smtp = await startMockSmtpServer();
+
+  try {
+    const service = new EmailService({ dataDir: dir });
+
+    // 1. Separate custom incoming and SMTP usernames
+    const testBothCustom = await service.testAccount({
+      email: "alice@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "imap-alice",
+      smtpUsername: "smtp-relay-alice",
+    });
+    assert.equal(testBothCustom.ok, true);
+    assert.equal(pop3.authUsers.at(-1), "imap-alice");
+    assert.equal(smtp.authUsers.at(-1), "smtp-relay-alice");
+
+    // 2. Custom incoming username + blank SMTP username falls back SMTP to email address
+    const testBlankSmtp = await service.testAccount({
+      email: "alice@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "imap-only-alice",
+      smtpUsername: "",
+    });
+    assert.equal(testBlankSmtp.ok, true);
+    assert.equal(pop3.authUsers.at(-1), "imap-only-alice");
+    assert.equal(smtp.authUsers.at(-1), "alice@example.com");
+
+    // 3. Blank incoming username + custom SMTP username falls back incoming to email address
+    const saved = await service.saveAccount({
+      email: "alice@example.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "",
+      smtpUsername: "resend-key-user",
+      skipVerify: false,
+    });
+    assert.equal(saved.username, "alice@example.com");
+    assert.equal(saved.smtpUsername, "resend-key-user");
+    assert.equal(pop3.authUsers.at(-1), "alice@example.com");
+    assert.equal(smtp.authUsers.at(-1), "resend-key-user");
+
+    // 4. Sending mail uses the independent smtpUsername, while syncing uses incoming username
+    pop3.authUsers.length = 0;
+    smtp.authUsers.length = 0;
+    await service.syncAccounts({ accountId: saved.id, notify: false });
+    assert.equal(pop3.authUsers.at(-1), "alice@example.com");
+
+    await service.sendEmail({
+      accountId: saved.id,
+      to: ["bob@example.com"],
+      cc: [],
+      bcc: [],
+      subject: "Independent SMTP username",
+      text: "Hello from split creds",
+    });
+    assert.equal(smtp.authUsers.at(-1), "resend-key-user");
+
+    service.dispose();
+  } finally {
+    smtp.server.close();
+    pop3.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AccountModal protocol switching resolves SMTP for 'none', restores presets/prefix, and respects editing & dirty state", async () => {
+  const makeState = (overrides: Partial<ProtocolSwitchState> = {}): ProtocolSwitchState => ({
+    presetId: "qq",
+    email: "",
+    receiveProtocol: "imap",
+    receiveHost: "imap.qq.com",
+    receivePort: "993",
+    receiveSecurity: "tls",
+    smtpHost: "smtp.qq.com",
+    smtpPort: "465",
+    smtpSecurity: "tls",
+    allowCustomFromPrefix: false,
+    isEditing: false,
+    receiveHostDirty: false,
+    smtpHostDirty: false,
+    preNoneState: null,
+    ...overrides,
+  });
+
+  // 1. New account (default QQ) switching to "none" replaces stale smtp.qq.com
+  const customDomainNone = resolveProtocolSwitch(makeState({ email: "mail-1.com" }), "none");
+  assert.equal(customDomainNone.receiveProtocol, "none");
+  assert.equal(customDomainNone.presetId, "custom");
+  assert.equal(customDomainNone.smtpHost, "smtp.mail-1.com");
+  assert.equal(customDomainNone.smtpPort, "465");
+  assert.equal(customDomainNone.smtpSecurity, "tls");
+  assert.equal(customDomainNone.allowCustomFromPrefix, true);
+  assert.equal(isPublicProviderSmtpHost(customDomainNone.smtpHost), false);
+
+  const customEmailNone = resolveProtocolSwitch(makeState({ email: "a@mail-1.com" }), "none");
+  assert.equal(customEmailNone.smtpHost, "smtp.mail-1.com");
+  assert.equal(customEmailNone.smtpPort, "465");
+  assert.equal(customEmailNone.smtpSecurity, "tls");
+
+  const emptyEmailNone = resolveProtocolSwitch(makeState({ email: "" }), "none");
+  assert.equal(emptyEmailNone.smtpHost, "");
+  assert.equal(emptyEmailNone.smtpPort, "465");
+  assert.equal(emptyEmailNone.smtpSecurity, "tls");
+  assert.equal(isPublicProviderSmtpHost(emptyEmailNone.smtpHost), false);
+
+  const qqEmailNone = resolveProtocolSwitch(makeState({ email: "123@qq.com" }), "none");
+  assert.equal(qqEmailNone.smtpHost, "smtp.qq.com");
+  assert.equal(qqEmailNone.smtpPort, "465");
+  assert.equal(qqEmailNone.smtpSecurity, "tls");
+  assert.equal(isPublicProviderSmtpHost(qqEmailNone.smtpHost), true);
+
+  // resolveSmtpConfigForNone handles mainstream providers with custom ports/security too
+  assert.deepEqual(resolveSmtpConfigForNone("alice@outlook.com"), {
+    smtpHost: "smtp.office365.com",
+    smtpPort: "587",
+    smtpSecurity: "starttls",
+  });
+  assert.deepEqual(resolveSmtpConfigForNone("mail-1.com"), {
+    smtpHost: "smtp.mail-1.com",
+    smtpPort: "465",
+    smtpSecurity: "tls",
+  });
+  assert.deepEqual(resolveSmtpConfigForNone(""), {
+    smtpHost: "",
+    smtpPort: "465",
+    smtpSecurity: "tls",
+  });
+
+  // 2. Switching provider preset -> "none" -> "imap"/"pop3" restores preset hosts, SMTP, and allowCustomFromPrefix
+  // 2a. Outlook (empty email) -> none -> imap / pop3
+  const outlookEmpty = makeState({
+    presetId: "outlook",
+    email: "",
+    receiveHost: "outlook.office365.com",
+    smtpHost: "smtp.office365.com",
+    smtpPort: "587",
+    smtpSecurity: "starttls",
+  });
+  const outlookEmptyNone = resolveProtocolSwitch(outlookEmpty, "none");
+  assert.equal(outlookEmptyNone.smtpHost, "");
+  assert.equal(outlookEmptyNone.smtpPort, "465");
+  assert.equal(outlookEmptyNone.smtpSecurity, "tls");
+  assert.equal(outlookEmptyNone.allowCustomFromPrefix, true);
+
+  const outlookEmptyBackImap = resolveProtocolSwitch(
+    { ...outlookEmpty, ...outlookEmptyNone },
+    "imap",
+  );
+  assert.equal(outlookEmptyBackImap.presetId, "outlook");
+  assert.equal(outlookEmptyBackImap.receiveProtocol, "imap");
+  assert.equal(outlookEmptyBackImap.receiveHost, "outlook.office365.com");
+  assert.equal(outlookEmptyBackImap.receivePort, "993");
+  assert.equal(outlookEmptyBackImap.smtpHost, "smtp.office365.com");
+  assert.equal(outlookEmptyBackImap.smtpPort, "587");
+  assert.equal(outlookEmptyBackImap.smtpSecurity, "starttls");
+  assert.equal(outlookEmptyBackImap.allowCustomFromPrefix, false);
+  assert.equal(outlookEmptyBackImap.pop3Unsupported, false);
+
+  // 2b. Outlook (with email) -> none -> pop3
+  const outlookWithEmail = makeState({
+    presetId: "outlook",
+    email: "alice@outlook.com",
+    receiveHost: "outlook.office365.com",
+    smtpHost: "smtp.office365.com",
+    smtpPort: "587",
+    smtpSecurity: "starttls",
+  });
+  const outlookEmailNone = resolveProtocolSwitch(outlookWithEmail, "none");
+  assert.equal(outlookEmailNone.smtpHost, "smtp.office365.com");
+  assert.equal(outlookEmailNone.smtpPort, "587");
+  assert.equal(outlookEmailNone.smtpSecurity, "starttls");
+  const outlookEmailBackPop = resolveProtocolSwitch(
+    { ...outlookWithEmail, ...outlookEmailNone },
+    "pop3",
+  );
+  assert.equal(outlookEmailBackPop.presetId, "outlook");
+  assert.equal(outlookEmailBackPop.receiveProtocol, "pop3");
+  assert.equal(outlookEmailBackPop.receiveHost, "outlook.office365.com");
+  assert.equal(outlookEmailBackPop.receivePort, "995");
+  assert.equal(outlookEmailBackPop.smtpHost, "smtp.office365.com");
+  assert.equal(outlookEmailBackPop.allowCustomFromPrefix, false);
+  assert.equal(outlookEmailBackPop.pop3Unsupported, false);
+
+  // 2c. iCloud (both empty email and with email) -> none -> pop3 enforces IMAP fallback + toast flag
+  for (const icloudEmail of ["", "alice@icloud.com"]) {
+    const icloudStart = makeState({
+      presetId: "icloud",
+      email: icloudEmail,
+      receiveHost: "imap.mail.me.com",
+      smtpHost: "smtp.mail.me.com",
+      smtpPort: "587",
+      smtpSecurity: "starttls",
+    });
+    const icloudNone = resolveProtocolSwitch(icloudStart, "none");
+    assert.equal(icloudNone.allowCustomFromPrefix, true);
+    assert.equal(icloudNone.smtpHost, icloudEmail ? "smtp.mail.me.com" : "");
+
+    const icloudBackPop = resolveProtocolSwitch({ ...icloudStart, ...icloudNone }, "pop3");
+    assert.equal(icloudBackPop.presetId, "icloud");
+    assert.equal(icloudBackPop.receiveProtocol, "imap");
+    assert.equal(icloudBackPop.receiveHost, "imap.mail.me.com");
+    assert.equal(icloudBackPop.receivePort, "993");
+    assert.equal(icloudBackPop.receiveSecurity, "tls");
+    assert.equal(icloudBackPop.smtpHost, "smtp.mail.me.com");
+    assert.equal(icloudBackPop.smtpPort, "587");
+    assert.equal(icloudBackPop.smtpSecurity, "starttls");
+    assert.equal(icloudBackPop.allowCustomFromPrefix, false);
+    assert.equal(icloudBackPop.pop3Unsupported, true);
+  }
+
+  // 2d. QQ (both empty email and with email) -> none -> imap / pop3
+  for (const qqEmail of ["", "123@qq.com"]) {
+    const qqStart = makeState({ presetId: "qq", email: qqEmail });
+    const qqNone = resolveProtocolSwitch(qqStart, "none");
+    const qqBackImap = resolveProtocolSwitch({ ...qqStart, ...qqNone }, "imap");
+    assert.equal(qqBackImap.presetId, "qq");
+    assert.equal(qqBackImap.receiveProtocol, "imap");
+    assert.equal(qqBackImap.receiveHost, "imap.qq.com");
+    assert.equal(qqBackImap.smtpHost, "smtp.qq.com");
+    assert.equal(qqBackImap.allowCustomFromPrefix, false);
+
+    const qqBackPop = resolveProtocolSwitch({ ...qqStart, ...qqNone }, "pop3");
+    assert.equal(qqBackPop.presetId, "qq");
+    assert.equal(qqBackPop.receiveProtocol, "pop3");
+    assert.equal(qqBackPop.receiveHost, "pop.qq.com");
+    assert.equal(qqBackPop.receivePort, "995");
+    assert.equal(qqBackPop.smtpHost, "smtp.qq.com");
+    assert.equal(qqBackPop.allowCustomFromPrefix, false);
+  }
+
+  // 2e. Explicit user toggle of allowCustomFromPrefix while in "none" is preserved on return
+  const qqStartForToggle = makeState({ email: "123@qq.com" });
+  const qqInNone = resolveProtocolSwitch(qqStartForToggle, "none");
+  assert.equal(qqInNone.allowCustomFromPrefix, true);
+  assert.ok(qqInNone.preNoneState);
+  const qqBackAfterUserToggle = resolveProtocolSwitch(
+    {
+      ...qqStartForToggle,
+      ...qqInNone,
+      allowCustomFromPrefix: true,
+      preNoneState: {
+        ...qqInNone.preNoneState,
+        allowCustomFromPrefixTouchedInNone: true,
+      },
+    },
+    "imap",
+  );
+  assert.equal(qqBackAfterUserToggle.allowCustomFromPrefix, true);
+
+  // 3. Editing an existing account preserves saved smtpHost and allowCustomFromPrefix
+  const editingFullEmail = makeState({
+    isEditing: true,
+    presetId: "custom",
+    email: "alice@mail-1.com",
+    receiveHost: "mail.internal.local",
+    receivePort: "1993",
+    receiveSecurity: "starttls",
+    smtpHost: "relay.internal.local",
+    smtpPort: "587",
+    smtpSecurity: "starttls",
+    allowCustomFromPrefix: false,
+  });
+  const editingToNone = resolveProtocolSwitch(editingFullEmail, "none");
+  assert.equal(editingToNone.smtpHost, "relay.internal.local");
+  assert.equal(editingToNone.smtpPort, "587");
+  assert.equal(editingToNone.smtpSecurity, "starttls");
+  assert.equal(editingToNone.allowCustomFromPrefix, false);
+
+  const editingBackToImap = resolveProtocolSwitch(
+    { ...editingFullEmail, ...editingToNone },
+    "imap",
+  );
+  assert.equal(editingBackToImap.presetId, "custom");
+  assert.equal(editingBackToImap.receiveHost, "mail.internal.local");
+  assert.equal(editingBackToImap.receivePort, "1993");
+  assert.equal(editingBackToImap.receiveSecurity, "starttls");
+  assert.equal(editingBackToImap.smtpHost, "relay.internal.local");
+  assert.equal(editingBackToImap.allowCustomFromPrefix, false);
+
+  // Editing an existing account with domain-only email forces allowCustomFromPrefix: true in "none"
+  const editingDomainOnly = makeState({
+    isEditing: true,
+    presetId: "custom",
+    email: "mail-1.com",
+    smtpHost: "relay.internal.local",
+    smtpPort: "587",
+    smtpSecurity: "starttls",
+    allowCustomFromPrefix: false,
+  });
+  const editingDomainOnlyNone = resolveProtocolSwitch(editingDomainOnly, "none");
+  assert.equal(editingDomainOnlyNone.smtpHost, "relay.internal.local");
+  assert.equal(editingDomainOnlyNone.allowCustomFromPrefix, true);
+
+  // 4. Manually edited smtpHost (smtpHostDirty: true) is never overwritten on protocol switches
+  const dirtySmtpState = makeState({
+    presetId: "outlook",
+    email: "mail-1.com",
+    receiveHost: "outlook.office365.com",
+    smtpHost: "custom-relay.corp.net",
+    smtpPort: "2525",
+    smtpSecurity: "starttls",
+    smtpHostDirty: true,
+  });
+  const dirtyToNone = resolveProtocolSwitch(dirtySmtpState, "none");
+  assert.equal(dirtyToNone.smtpHost, "custom-relay.corp.net");
+  assert.equal(dirtyToNone.smtpPort, "2525");
+  assert.equal(dirtyToNone.smtpSecurity, "starttls");
+
+  const dirtyBackToImap = resolveProtocolSwitch({ ...dirtySmtpState, ...dirtyToNone }, "imap");
+  assert.equal(dirtyBackToImap.presetId, "outlook");
+  assert.equal(dirtyBackToImap.receiveHost, "outlook.office365.com");
+  assert.equal(dirtyBackToImap.smtpHost, "custom-relay.corp.net");
+  assert.equal(dirtyBackToImap.smtpPort, "2525");
+  assert.equal(dirtyBackToImap.smtpSecurity, "starttls");
+  assert.equal(dirtyBackToImap.allowCustomFromPrefix, false);
+
+  // 5. AccountModal wires resolveProtocolSwitch and resets preNoneStateRef on open/applyPreset
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const accountModalSrc = await readFile(join(rootDir, "client/AccountModal.tsx"), "utf8");
+  assert.ok(accountModalSrc.includes("resolveProtocolSwitch("));
+  assert.ok(accountModalSrc.includes("resolveSmtpConfigForNone("));
+  assert.ok(accountModalSrc.includes("preNoneStateRef.current = null"));
+  assert.ok(accountModalSrc.includes("allowCustomFromPrefixTouchedInNone: true"));
 });

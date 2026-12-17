@@ -18,7 +18,6 @@ import {
 import {
   defaultPortFor,
   detectConfigForEmail,
-  extractEmailDomain,
   findPresetById,
   guessCustomConfigForEmail,
   PROVIDER_PRESETS,
@@ -27,6 +26,14 @@ import {
   type ReceiveProtocol,
   type SecurityMode,
 } from "../shared/presets";
+import {
+  classifyTestFailureTarget,
+  formatServerConfigSummary,
+  isPublicProviderSmtpHost,
+  resolveProtocolSwitch,
+  resolveSmtpConfigForNone,
+  type ProtocolSwitchPreNoneState,
+} from "./accountForm";
 import { useEmailTranslation } from "./i18n";
 
 interface AccountModalProps {
@@ -70,7 +77,8 @@ export function AccountModal({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
-  const [username, setUsername] = useState("");
+  const [receiveUsername, setReceiveUsername] = useState("");
+  const [smtpUsername, setSmtpUsername] = useState("");
   const [receiveProtocol, setReceiveProtocol] = useState<ReceiveProtocol>("imap");
   const [receiveHost, setReceiveHost] = useState("imap.qq.com");
   const [receivePort, setReceivePort] = useState("993");
@@ -81,17 +89,28 @@ export function AccountModal({
   const [allowCustomFromPrefix, setAllowCustomFromPrefix] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [testStatus, setTestStatus] = useState<{ receiveOk: boolean; smtpOk: boolean } | null>(
+    null,
+  );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const receiveHostDirtyRef = useRef(false);
   const smtpHostDirtyRef = useRef(false);
+  const preNoneStateRef = useRef<ProtocolSwitchPreNoneState | null>(null);
+
+  const clearFeedback = () => {
+    setErrorText(null);
+    setTestStatus(null);
+  };
 
   useEffect(() => {
     if (!open) return;
     setErrorText(null);
+    setTestStatus(null);
     setConfirmDelete(false);
     setPassword("");
     receiveHostDirtyRef.current = false;
     smtpHostDirtyRef.current = false;
+    preNoneStateRef.current = null;
 
     if (editingAccount) {
       setPresetId(editingAccount.presetId);
@@ -101,13 +120,21 @@ export function AccountModal({
           : editingAccount.email,
       );
       setName(editingAccount.name);
-      setUsername(
-        editingAccount.receiveProtocol === "none"
-          ? editingAccount.username
-          : editingAccount.username === editingAccount.email
-            ? ""
-            : editingAccount.username,
-      );
+      const isEditingDomainOnlySmtp =
+        editingAccount.receiveProtocol === "none" &&
+        !splitEmailAddress(editingAccount.email)?.localPart;
+      const nextReceiveUsername =
+        editingAccount.receiveProtocol === "none" || editingAccount.username === editingAccount.email
+          ? ""
+          : editingAccount.username;
+      const effectiveSmtpUser = editingAccount.smtpUsername || editingAccount.username;
+      const nextSmtpUsername = isEditingDomainOnlySmtp
+        ? effectiveSmtpUser
+        : effectiveSmtpUser === editingAccount.email
+          ? ""
+          : effectiveSmtpUser;
+      setReceiveUsername(nextReceiveUsername);
+      setSmtpUsername(nextSmtpUsername);
       setReceiveProtocol(editingAccount.receiveProtocol);
       setReceiveHost(editingAccount.receiveHost);
       setReceivePort(editingAccount.receivePort > 0 ? String(editingAccount.receivePort) : "");
@@ -115,14 +142,16 @@ export function AccountModal({
       setSmtpHost(editingAccount.smtpHost);
       setSmtpPort(String(editingAccount.smtpPort));
       setSmtpSecurity(editingAccount.smtpSecurity);
-      const isEditingDomainOnlySmtp =
-        editingAccount.receiveProtocol === "none" &&
-        !splitEmailAddress(editingAccount.email)?.localPart;
-      setAllowCustomFromPrefix(
-        isEditingDomainOnlySmtp ? true : Boolean(editingAccount.allowCustomFromPrefix),
-      );
+      const effectivePrefix = isEditingDomainOnlySmtp
+        ? true
+        : Boolean(editingAccount.allowCustomFromPrefix);
+      setAllowCustomFromPrefix(effectivePrefix);
       setShowAdvanced(
-        editingAccount.presetId === "custom" || editingAccount.receiveProtocol === "none",
+        editingAccount.presetId === "custom" ||
+          editingAccount.receiveProtocol === "none" ||
+          effectivePrefix ||
+          nextReceiveUsername.length > 0 ||
+          nextSmtpUsername.length > 0,
       );
     } else {
       const initial = findPresetById("qq")!;
@@ -130,7 +159,8 @@ export function AccountModal({
       setPresetId(cfg.presetId);
       setEmail("");
       setName("");
-      setUsername("");
+      setReceiveUsername("");
+      setSmtpUsername("");
       setReceiveProtocol(cfg.receiveProtocol);
       setReceiveHost(cfg.receiveHost);
       setReceivePort(String(cfg.receivePort));
@@ -144,23 +174,10 @@ export function AccountModal({
   }, [open, editingAccount]);
 
   const applyPreset = (id: string, nextProtocol?: ReceiveProtocol) => {
-    setErrorText(null);
+    clearFeedback();
     receiveHostDirtyRef.current = false;
     smtpHostDirtyRef.current = false;
-    if (id === "smtp_only") {
-      setPresetId("custom");
-      const guessed = guessCustomConfigForEmail(email, "none");
-      setReceiveProtocol("none");
-      setReceiveHost("");
-      setReceivePort("0");
-      setReceiveSecurity("none");
-      setSmtpHost(guessed.smtpHost);
-      setSmtpPort(String(guessed.smtpPort));
-      setSmtpSecurity(guessed.smtpSecurity);
-      setAllowCustomFromPrefix(true);
-      setShowAdvanced(true);
-      return;
-    }
+    preNoneStateRef.current = null;
     setPresetId(id);
     const proto = nextProtocol ?? (receiveProtocol === "none" ? "imap" : receiveProtocol);
     if (id === "custom") {
@@ -192,11 +209,13 @@ export function AccountModal({
 
   const handleEmailChange = (val: string) => {
     setEmail(val);
-    setErrorText(null);
+    clearFeedback();
     if (receiveProtocol === "none") {
-      if (!editingAccount) {
-        const guessed = guessCustomConfigForEmail(val, "none");
-        if (!smtpHostDirtyRef.current) setSmtpHost(guessed.smtpHost);
+      if (!editingAccount && !smtpHostDirtyRef.current) {
+        const resolvedSmtp = resolveSmtpConfigForNone(val);
+        setSmtpHost(resolvedSmtp.smtpHost);
+        setSmtpPort(resolvedSmtp.smtpPort);
+        setSmtpSecurity(resolvedSmtp.smtpSecurity);
       }
       return;
     }
@@ -221,50 +240,38 @@ export function AccountModal({
   };
 
   const handleProtocolSwitch = (proto: ReceiveProtocol) => {
-    if (proto === "none") {
-      setReceiveProtocol("none");
-      setReceiveHost("");
-      setReceivePort("0");
-      setReceiveSecurity("none");
-      setPresetId("custom");
-      const nextParts = splitEmailAddress(normalizeAccountEmailInput(email, "none"));
-      if (!editingAccount || !nextParts?.localPart) {
-        setAllowCustomFromPrefix(true);
-      }
-      if (!smtpHostDirtyRef.current && !smtpHost.trim()) {
-        const guessed = guessCustomConfigForEmail(email, "none");
-        setSmtpHost(guessed.smtpHost);
-      }
-      return;
-    }
-    const preset = findPresetById(presetId);
-    if (preset && proto === "pop3" && !preset.pop3) {
-      setReceiveProtocol("imap");
+    clearFeedback();
+    const next = resolveProtocolSwitch(
+      {
+        presetId,
+        email,
+        receiveProtocol,
+        receiveHost,
+        receivePort,
+        receiveSecurity,
+        smtpHost,
+        smtpPort,
+        smtpSecurity,
+        allowCustomFromPrefix,
+        isEditing: Boolean(editingAccount),
+        receiveHostDirty: receiveHostDirtyRef.current,
+        smtpHostDirty: smtpHostDirtyRef.current,
+        preNoneState: preNoneStateRef.current,
+      },
+      proto,
+    );
+    preNoneStateRef.current = next.preNoneState;
+    setPresetId(next.presetId);
+    setReceiveProtocol(next.receiveProtocol);
+    setReceiveHost(next.receiveHost);
+    setReceivePort(next.receivePort);
+    setReceiveSecurity(next.receiveSecurity);
+    setSmtpHost(next.smtpHost);
+    setSmtpPort(next.smtpPort);
+    setSmtpSecurity(next.smtpSecurity);
+    setAllowCustomFromPrefix(next.allowCustomFromPrefix);
+    if (next.pop3Unsupported) {
       toast.show(t("account.pop3Unsupported"), { variant: "info" });
-      return;
-    }
-    if (preset) {
-      const resolved = resolveConfigFromPreset(preset, proto, extractEmailDomain(email));
-      if (proto === "pop3" && resolved.receiveProtocol !== "pop3") {
-        toast.show(t("account.pop3Unsupported"), { variant: "info" });
-      }
-      setReceiveProtocol(resolved.receiveProtocol);
-      setReceiveHost(resolved.receiveHost);
-      setReceivePort(String(resolved.receivePort));
-      setReceiveSecurity(resolved.receiveSecurity);
-    } else {
-      const nextSecurity: SecurityMode = receiveSecurity === "none" ? "tls" : receiveSecurity;
-      setReceiveProtocol(proto);
-      setReceiveSecurity(nextSecurity);
-      setReceivePort(String(defaultPortFor(proto, nextSecurity)));
-      if (!receiveHost.trim()) {
-        const guessed = guessCustomConfigForEmail(email, proto);
-        setReceiveHost(guessed.receiveHost);
-      } else if (receiveHost.startsWith("imap.") && proto === "pop3") {
-        setReceiveHost(`pop.${receiveHost.slice(5)}`);
-      } else if (receiveHost.startsWith("pop.") && proto === "imap") {
-        setReceiveHost(`imap.${receiveHost.slice(4)}`);
-      }
     }
   };
 
@@ -293,6 +300,7 @@ export function AccountModal({
 
   const connectMutation = useMutation({
     mutationFn: async () => {
+      clearFeedback();
       const parsePort = (raw: string, fallback: number): number => {
         const trimmed = raw.trim();
         if (!trimmed) return fallback;
@@ -329,13 +337,31 @@ export function AccountModal({
         smtpHost: smtpHost.trim(),
         smtpPort: parsedSmtpPort,
         smtpSecurity,
-        username: username.trim() || undefined,
+        username: isSmtpOnly ? "" : receiveUsername.trim(),
+        smtpUsername: smtpUsername.trim(),
         allowCustomFromPrefix: effectiveAllowCustomFromPrefix,
       };
 
       const testRes = await testAccount(payload);
       if (!testRes.ok) {
-        throw new Error(mapErrorCode(testRes.errorCode, testRes.error));
+        setTestStatus({ receiveOk: testRes.receiveOk, smtpOk: testRes.smtpOk });
+        setShowAdvanced(true);
+        const mapped = mapErrorCode(testRes.errorCode, testRes.error);
+        const failureTarget = classifyTestFailureTarget(
+          isSmtpOnly,
+          testRes.receiveOk,
+          testRes.smtpOk,
+        );
+        if (failureTarget === "receive") {
+          throw new Error(`${t("account.receiveErrorPrefix")}: ${mapped}`);
+        }
+        if (failureTarget === "smtp") {
+          throw new Error(`${t("account.smtpErrorPrefix")}: ${mapped}`);
+        }
+        if (failureTarget === "both") {
+          throw new Error(`${t("account.bothErrorPrefix")}: ${mapped}`);
+        }
+        throw new Error(mapped);
       }
 
       const saved = await saveAccount({ ...payload, skipVerify: true });
@@ -371,8 +397,12 @@ export function AccountModal({
   const isSmtpOnly = receiveProtocol === "none";
   const normalizedPreviewEmail = normalizeAccountEmailInput(email, receiveProtocol);
   const previewParts = splitEmailAddress(normalizedPreviewEmail);
+  const previewDomain =
+    previewParts && isValidEmailDomain(previewParts.domain) ? previewParts.domain : "";
   const isDomainOnlySmtp = isSmtpOnly && Boolean(previewParts && !previewParts.localPart);
   const effectiveAllowCustomFromPrefix = isDomainOnlySmtp ? true : allowCustomFromPrefix;
+  const showPublicSmtpWarning =
+    effectiveAllowCustomFromPrefix && isPublicProviderSmtpHost(smtpHost);
 
   const isEmailOrDomainValid = isSmtpOnly
     ? Boolean(
@@ -388,7 +418,7 @@ export function AccountModal({
           isValidEmailDomain(previewParts.domain),
       );
   const hasSmtpUsername =
-    !isSmtpOnly || Boolean(username.trim().length > 0 || previewParts?.localPart);
+    !isSmtpOnly || Boolean(smtpUsername.trim().length > 0 || previewParts?.localPart);
 
   const activePreset = findPresetById(presetId);
   const canSubmit =
@@ -400,8 +430,44 @@ export function AccountModal({
     !connectMutation.isPending &&
     !removeMutation.isPending;
 
+  const advancedSummary = formatServerConfigSummary({
+    receiveProtocol,
+    smtpHost,
+    smtpPort,
+    allowCustomFromPrefix: effectiveAllowCustomFromPrefix,
+    smtpOnlyLabel: t("account.smtpOnly"),
+    customPrefixLabel: t("account.customPrefixShort"),
+  });
+
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const fontSizeSm = theme.fontSize?.sm ?? 12;
+
+  const renderStatusPill = (ok: boolean) => (
+    <View
+      style={[
+        styles.statusPill,
+        {
+          backgroundColor: theme.colors.surface0,
+          borderColor: ok ? theme.colors.statusSuccess : theme.colors.statusDanger,
+        },
+      ]}
+    >
+      <Icon
+        name={ok ? "Check" : "AlertCircle"}
+        size={11}
+        color={ok ? theme.colors.statusSuccess : theme.colors.statusDanger}
+      />
+      <Text
+        style={{
+          fontSize: 11,
+          fontWeight: "600",
+          color: ok ? theme.colors.statusSuccess : theme.colors.statusDanger,
+        }}
+      >
+        {ok ? t("account.testOk") : t("account.testFailedShort")}
+      </Text>
+    </View>
+  );
 
   const renderSecurityPills = (
     value: SecurityMode,
@@ -428,6 +494,7 @@ export function AccountModal({
               key={item.key}
               accessibilityRole="button"
               onPress={() => {
+                clearFeedback();
                 onChange(item.key);
                 setPortStr(String(defaultPortFor(kind, item.key)));
               }}
@@ -504,13 +571,9 @@ export function AccountModal({
                   styles.presetTile,
                   {
                     backgroundColor:
-                      presetId === "custom" && !isSmtpOnly
-                        ? theme.colors.surface2
-                        : theme.colors.surface0,
+                      presetId === "custom" ? theme.colors.surface2 : theme.colors.surface0,
                     borderColor:
-                      presetId === "custom" && !isSmtpOnly
-                        ? theme.colors.accent
-                        : theme.colors.border,
+                      presetId === "custom" ? theme.colors.accent : theme.colors.border,
                   },
                 ]}
               >
@@ -518,33 +581,11 @@ export function AccountModal({
                 <Text
                   style={{
                     fontSize: fontSizeSm,
-                    fontWeight: presetId === "custom" && !isSmtpOnly ? "600" : "500",
+                    fontWeight: presetId === "custom" ? "600" : "500",
                     color: theme.colors.foreground,
                   }}
                 >
                   {t("account.custom")}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => applyPreset("smtp_only")}
-                style={[
-                  styles.presetTile,
-                  {
-                    backgroundColor: isSmtpOnly ? theme.colors.surface2 : theme.colors.surface0,
-                    borderColor: isSmtpOnly ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon name="Send" size={12} color={theme.colors.accent} />
-                <Text
-                  style={{
-                    fontSize: fontSizeSm,
-                    fontWeight: isSmtpOnly ? "600" : "500",
-                    color: theme.colors.foreground,
-                  }}
-                >
-                  {t("account.smtpOnly")}
                 </Text>
               </Pressable>
             </View>
@@ -595,39 +636,6 @@ export function AccountModal({
               />
             </View>
 
-            {isSmtpOnly && (
-              <View style={styles.fieldRow}>
-                <Text
-                  style={[
-                    styles.fieldLabel,
-                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
-                  ]}
-                >
-                  {t("account.smtpUsernameRequired")}
-                </Text>
-                <TextInput
-                  value={username}
-                  onChangeText={(val) => {
-                    setUsername(val);
-                    setErrorText(null);
-                  }}
-                  placeholder={t("account.smtpUsernamePlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={[
-                    styles.boxInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontSize: fontSizeBase,
-                    },
-                  ]}
-                />
-              </View>
-            )}
-
             <View style={styles.fieldRow}>
               <View style={styles.labelRow}>
                 <Text
@@ -658,7 +666,7 @@ export function AccountModal({
                 value={password}
                 onChangeText={(val) => {
                   setPassword(val);
-                  setErrorText(null);
+                  clearFeedback();
                 }}
                 placeholder={
                   editingAccount
@@ -680,66 +688,36 @@ export function AccountModal({
                 ]}
               />
             </View>
+
+            <View style={styles.fieldRow}>
+              <Text
+                style={[
+                  styles.fieldLabel,
+                  { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                ]}
+              >
+                {t("account.displayNameOptional")}
+              </Text>
+              <TextInput
+                value={name}
+                onChangeText={setName}
+                placeholder={t("account.displayNamePlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[
+                  styles.boxInput,
+                  {
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    fontSize: fontSizeBase,
+                  },
+                ]}
+              />
+            </View>
           </View>
         </View>
 
-        {/* Custom sender prefix toggle */}
-        <Pressable
-          accessibilityRole="switch"
-          accessibilityState={{
-            checked: effectiveAllowCustomFromPrefix,
-            disabled: isDomainOnlySmtp,
-          }}
-          disabled={isDomainOnlySmtp}
-          onPress={() => {
-            if (isDomainOnlySmtp) return;
-            setAllowCustomFromPrefix((v) => !v);
-          }}
-          style={[
-            styles.toggleCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
-              opacity: isDomainOnlySmtp ? 0.65 : 1,
-            },
-          ]}
-        >
-          <View style={styles.toggleTextCol}>
-            <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground, fontWeight: "600" }}>
-              {t("account.allowCustomFromPrefix")}
-            </Text>
-            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-              {isDomainOnlySmtp
-                ? t("account.allowCustomFromPrefixDomainOnlyHint")
-                : t("account.allowCustomFromPrefixHint")}
-            </Text>
-          </View>
-          <View
-            style={[
-              styles.switchTrack,
-              {
-                backgroundColor: effectiveAllowCustomFromPrefix
-                  ? theme.colors.accent
-                  : theme.colors.surface2,
-                borderColor: effectiveAllowCustomFromPrefix
-                  ? theme.colors.accent
-                  : theme.colors.border,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.switchThumb,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  alignSelf: effectiveAllowCustomFromPrefix ? "flex-end" : "flex-start",
-                },
-              ]}
-            />
-          </View>
-        </Pressable>
-
-        {/* Collapsible Manual Server Configuration */}
+        {/* Collapsible Manual Server Configuration: split into Incoming + Outgoing */}
         <View style={styles.sectionBlock}>
           <Pressable
             accessibilityRole="button"
@@ -757,7 +735,7 @@ export function AccountModal({
             <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground, fontWeight: "600" }}>
               {t("account.advanced")}
             </Text>
-            {!showAdvanced && (isSmtpOnly ? smtpHost : receiveHost) ? (
+            {!showAdvanced && (
               <Text
                 numberOfLines={1}
                 style={{
@@ -767,125 +745,204 @@ export function AccountModal({
                   flexShrink: 1,
                 }}
               >
-                {isSmtpOnly
-                  ? `SMTP · ${smtpHost}:${smtpPort}`
-                  : `${receiveProtocol.toUpperCase()} · ${receiveHost}:${receivePort}`}
+                {advancedSummary}
               </Text>
-            ) : null}
+            )}
           </Pressable>
 
           {showAdvanced && (
-            <View
-              style={[
-                styles.panelBox,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
-                  marginTop: 6,
-                },
-              ]}
-            >
-              {/* Protocol switcher: IMAP / POP3 / SMTP Only */}
-              <View style={styles.inlineRow}>
-                <Text
-                  style={{
-                    fontSize: fontSizeSm,
-                    color: theme.colors.foregroundMuted,
-                    fontWeight: "600",
-                    minWidth: 72,
-                  }}
-                >
-                  {t("account.protocol")}
-                </Text>
-                <View
-                  style={[
-                    styles.segmentRow,
-                    {
-                      backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.border,
-                      flex: 1,
-                    },
-                  ]}
-                >
-                  {(["imap", "pop3", "none"] as const).map((proto) => {
-                    const active = receiveProtocol === proto;
-                    const unsupported = proto === "pop3" && Boolean(activePreset && !activePreset.pop3);
-                    const label =
-                      proto === "none" ? t("account.smtpOnlyTag") : proto.toUpperCase();
-                    return (
-                      <Pressable
-                        key={proto}
-                        accessibilityRole="button"
-                        disabled={unsupported}
-                        onPress={() => handleProtocolSwitch(proto)}
-                        style={[
-                          styles.segmentBtn,
-                          active && { backgroundColor: theme.colors.surface0 },
-                          unsupported && { opacity: 0.45 },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            fontSize: fontSizeSm - 1,
-                            fontWeight: active ? "600" : "400",
-                            color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          }}
-                        >
-                          {label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-
-              {!isSmtpOnly && (
-                <>
-                  <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
-
-                  {/* Incoming server */}
-                  <View style={{ gap: 6 }}>
+            <View style={styles.serverStack}>
+              {/* Part 1: Incoming (收信) */}
+              <View
+                style={[
+                  styles.panelBox,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor:
+                      !isSmtpOnly && testStatus && !testStatus.receiveOk
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.cardHeaderRow}>
+                  <View style={styles.cardTitleGroup}>
+                    <Icon
+                      name="Inbox"
+                      size={14}
+                      color={isSmtpOnly ? theme.colors.foregroundMuted : theme.colors.accent}
+                    />
                     <Text
                       style={{
                         fontSize: fontSizeSm,
                         color: theme.colors.foreground,
-                        fontWeight: "600",
+                        fontWeight: "700",
                       }}
                     >
-                      {t("account.receiveServer")} ({receiveProtocol.toUpperCase()})
+                      {t("account.incomingSection")}
                     </Text>
+                  </View>
+                  {!isSmtpOnly && testStatus ? renderStatusPill(testStatus.receiveOk) : null}
+                </View>
+
+                <View style={styles.inlineRow}>
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm,
+                      color: theme.colors.foregroundMuted,
+                      fontWeight: "600",
+                      minWidth: 64,
+                    }}
+                  >
+                    {t("account.protocol")}
+                  </Text>
+                  <View
+                    style={[
+                      styles.segmentRow,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                        flex: 1,
+                      },
+                    ]}
+                  >
+                    {(["imap", "pop3", "none"] as const).map((proto) => {
+                      const active = receiveProtocol === proto;
+                      const unsupported =
+                        proto === "pop3" && Boolean(activePreset && !activePreset.pop3);
+                      const label =
+                        proto === "none" ? t("account.receiveNone") : proto.toUpperCase();
+                      return (
+                        <Pressable
+                          key={proto}
+                          accessibilityRole="button"
+                          disabled={unsupported}
+                          onPress={() => handleProtocolSwitch(proto)}
+                          style={[
+                            styles.segmentBtn,
+                            active && { backgroundColor: theme.colors.surface0 },
+                            unsupported && { opacity: 0.45 },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              fontSize: fontSizeSm - 1,
+                              fontWeight: active ? "600" : "400",
+                              color: active
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {!isSmtpOnly ? (
+                  <>
                     <View style={styles.hostPortRow}>
+                      <View style={styles.hostCol}>
+                        <Text
+                          style={[
+                            styles.miniLabel,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {`${t("account.receiveServer")} (${receiveProtocol.toUpperCase()})`}
+                        </Text>
+                        <TextInput
+                          value={receiveHost}
+                          onChangeText={(val) => {
+                            receiveHostDirtyRef.current = true;
+                            setReceiveHost(val);
+                            clearFeedback();
+                          }}
+                          placeholder={t("account.host")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          style={[
+                            styles.boxInput,
+                            {
+                              color: theme.colors.foreground,
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                              fontSize: fontSizeSm,
+                            },
+                          ]}
+                        />
+                      </View>
+                      <View style={styles.portCol}>
+                        <Text
+                          style={[
+                            styles.miniLabel,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("account.port")}
+                        </Text>
+                        <TextInput
+                          value={receivePort}
+                          onChangeText={(val) => {
+                            setReceivePort(val);
+                            clearFeedback();
+                          }}
+                          placeholder={t("account.port")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          keyboardType="numeric"
+                          style={[
+                            styles.boxInput,
+                            {
+                              color: theme.colors.foreground,
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                              fontSize: fontSizeSm,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+                    <View style={styles.fieldRow}>
+                      <Text
+                        style={[
+                          styles.miniLabel,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("account.security")}
+                      </Text>
+                      {renderSecurityPills(
+                        receiveSecurity,
+                        setReceiveSecurity,
+                        receiveProtocol,
+                        setReceivePort,
+                      )}
+                    </View>
+                    <View style={styles.fieldRow}>
+                      <Text
+                        style={[
+                          styles.miniLabel,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("account.usernameOptional")}
+                      </Text>
                       <TextInput
-                        value={receiveHost}
+                        value={receiveUsername}
                         onChangeText={(val) => {
-                          receiveHostDirtyRef.current = true;
-                          setReceiveHost(val);
+                          setReceiveUsername(val);
+                          clearFeedback();
                         }}
-                        placeholder={t("account.host")}
+                        placeholder={t("account.usernameOptionalPlaceholder")}
                         placeholderTextColor={theme.colors.foregroundMuted}
                         autoCapitalize="none"
                         autoCorrect={false}
                         style={[
                           styles.boxInput,
                           {
-                            flex: 1,
-                            color: theme.colors.foreground,
-                            backgroundColor: theme.colors.surface0,
-                            borderColor: theme.colors.border,
-                            fontSize: fontSizeSm,
-                          },
-                        ]}
-                      />
-                      <TextInput
-                        value={receivePort}
-                        onChangeText={setReceivePort}
-                        placeholder={t("account.port")}
-                        placeholderTextColor={theme.colors.foregroundMuted}
-                        keyboardType="numeric"
-                        style={[
-                          styles.boxInput,
-                          {
-                            width: 72,
                             color: theme.colors.foreground,
                             backgroundColor: theme.colors.surface0,
                             borderColor: theme.colors.border,
@@ -894,112 +951,288 @@ export function AccountModal({
                         ]}
                       />
                     </View>
-                    {renderSecurityPills(
-                      receiveSecurity,
-                      setReceiveSecurity,
-                      receiveProtocol,
-                      setReceivePort,
-                    )}
-                  </View>
-                </>
-              )}
-
-              <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
-
-              {/* Outgoing SMTP server */}
-              <View style={{ gap: 6 }}>
-                <Text
-                  style={{
-                    fontSize: fontSizeSm,
-                    color: theme.colors.foreground,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("account.smtpServer")}
-                </Text>
-                <View style={styles.hostPortRow}>
-                  <TextInput
-                    value={smtpHost}
-                    onChangeText={(val) => {
-                      smtpHostDirtyRef.current = true;
-                      setSmtpHost(val);
+                  </>
+                ) : (
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm - 1,
+                      color: theme.colors.foregroundMuted,
                     }}
-                    placeholder={t("account.host")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={[
-                      styles.boxInput,
-                      {
-                        flex: 1,
-                        color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        fontSize: fontSizeSm,
-                      },
-                    ]}
-                  />
-                  <TextInput
-                    value={smtpPort}
-                    onChangeText={setSmtpPort}
-                    placeholder={t("account.port")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    keyboardType="numeric"
-                    style={[
-                      styles.boxInput,
-                      {
-                        width: 72,
-                        color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        fontSize: fontSizeSm,
-                      },
-                    ]}
-                  />
-                </View>
-                {renderSecurityPills(smtpSecurity, setSmtpSecurity, "smtp", setSmtpPort)}
+                  >
+                    {t("account.receiveDisabledHint")}
+                  </Text>
+                )}
               </View>
 
-              <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
+              {/* Part 2: Outgoing (发信) */}
+              <View
+                style={[
+                  styles.panelBox,
+                  {
+                    backgroundColor: theme.colors.surface1,
+                    borderColor:
+                      testStatus && !testStatus.smtpOk
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                  },
+                ]}
+              >
+                <View style={styles.cardHeaderRow}>
+                  <View style={styles.cardTitleGroup}>
+                    <Icon name="Send" size={14} color={theme.colors.accent} />
+                    <Text
+                      style={{
+                        fontSize: fontSizeSm,
+                        color: theme.colors.foreground,
+                        fontWeight: "700",
+                      }}
+                    >
+                      {t("account.outgoingSection")}
+                    </Text>
+                  </View>
+                  {testStatus ? renderStatusPill(testStatus.smtpOk) : null}
+                </View>
 
-              {/* Display Name & Username */}
-              <View style={styles.hostPortRow}>
-                <TextInput
-                  value={name}
-                  onChangeText={setName}
-                  placeholder={t("account.displayName")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
+                {/* Allow custom sender prefix checkbox — switches the SMTP form below */}
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{
+                    checked: effectiveAllowCustomFromPrefix,
+                    disabled: isDomainOnlySmtp,
+                  }}
+                  disabled={isDomainOnlySmtp}
+                  onPress={() => {
+                    if (isDomainOnlySmtp) return;
+                    clearFeedback();
+                    if (receiveProtocol === "none" && preNoneStateRef.current) {
+                      preNoneStateRef.current = {
+                        ...preNoneStateRef.current,
+                        allowCustomFromPrefixTouchedInNone: true,
+                      };
+                    }
+                    setAllowCustomFromPrefix((v) => !v);
+                  }}
                   style={[
-                    styles.boxInput,
+                    styles.checkboxRow,
                     {
-                      flex: 1,
-                      color: theme.colors.foreground,
                       backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontSize: fontSizeSm,
+                      borderColor: effectiveAllowCustomFromPrefix
+                        ? theme.colors.accent
+                        : theme.colors.border,
+                      opacity: isDomainOnlySmtp ? 0.72 : 1,
                     },
                   ]}
-                />
-                {!isSmtpOnly && (
-                  <TextInput
-                    value={username}
-                    onChangeText={setUsername}
-                    placeholder={t("account.username")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                >
+                  <View
                     style={[
-                      styles.boxInput,
+                      styles.checkboxBox,
                       {
-                        flex: 1,
-                        color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        fontSize: fontSizeSm,
+                        backgroundColor: effectiveAllowCustomFromPrefix
+                          ? theme.colors.accent
+                          : theme.colors.surface1,
+                        borderColor: effectiveAllowCustomFromPrefix
+                          ? theme.colors.accent
+                          : theme.colors.border,
                       },
                     ]}
-                  />
-                )}
+                  >
+                    {effectiveAllowCustomFromPrefix && (
+                      <Icon name="Check" size={11} color={theme.colors.accentForeground} />
+                    )}
+                  </View>
+                  <View style={styles.toggleTextCol}>
+                    <Text
+                      style={{
+                        fontSize: fontSizeSm,
+                        color: theme.colors.foreground,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("account.allowCustomFromPrefix")}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {isDomainOnlySmtp
+                        ? t("account.allowCustomFromPrefixDomainOnlyHint")
+                        : t("account.allowCustomFromPrefixHint")}
+                    </Text>
+                  </View>
+                </Pressable>
+
+                <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
+
+                <View style={styles.formSectionGap}>
+                  {effectiveAllowCustomFromPrefix && (
+                    <>
+                      <View
+                        style={[
+                          styles.infoBanner,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon name="Mail" size={13} color={theme.colors.accent} />
+                        <View style={styles.toggleTextCol}>
+                          <Text
+                            style={{
+                              fontSize: fontSizeSm - 1,
+                              color: theme.colors.foreground,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {previewDomain
+                              ? t("account.customPrefixPreview", { domain: previewDomain })
+                              : t("account.customPrefixEnterDomain")}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                            {t("account.customPrefixBareNote")}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {showPublicSmtpWarning && (
+                        <View
+                          style={[
+                            styles.infoBanner,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.statusWarning,
+                            },
+                          ]}
+                        >
+                          <Icon name="AlertTriangle" size={13} color={theme.colors.statusWarning} />
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: theme.colors.statusWarning,
+                              flex: 1,
+                            }}
+                          >
+                            {t("account.customPrefixPublicWarn")}
+                          </Text>
+                        </View>
+                      )}
+                    </>
+                  )}
+
+                  <View style={styles.hostPortRow}>
+                    <View style={styles.hostCol}>
+                      <Text
+                        style={[
+                          styles.miniLabel,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {effectiveAllowCustomFromPrefix
+                          ? t("account.customPrefixFormTitle")
+                          : t("account.smtpServer")}
+                      </Text>
+                      <TextInput
+                        value={smtpHost}
+                        onChangeText={(val) => {
+                          smtpHostDirtyRef.current = true;
+                          setSmtpHost(val);
+                          clearFeedback();
+                        }}
+                        placeholder={t("account.host")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        style={[
+                          styles.boxInput,
+                          {
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                            fontSize: fontSizeSm,
+                          },
+                        ]}
+                      />
+                    </View>
+                    <View style={styles.portCol}>
+                      <Text
+                        style={[
+                          styles.miniLabel,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {t("account.port")}
+                      </Text>
+                      <TextInput
+                        value={smtpPort}
+                        onChangeText={(val) => {
+                          setSmtpPort(val);
+                          clearFeedback();
+                        }}
+                        placeholder={t("account.port")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        keyboardType="numeric"
+                        style={[
+                          styles.boxInput,
+                          {
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                            fontSize: fontSizeSm,
+                          },
+                        ]}
+                      />
+                    </View>
+                  </View>
+
+                  <View style={styles.fieldRow}>
+                    <Text
+                      style={[
+                        styles.miniLabel,
+                        { color: theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {t("account.security")}
+                    </Text>
+                    {renderSecurityPills(smtpSecurity, setSmtpSecurity, "smtp", setSmtpPort)}
+                  </View>
+
+                  <View style={styles.fieldRow}>
+                    <Text
+                      style={[
+                        styles.miniLabel,
+                        { color: theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {isDomainOnlySmtp
+                        ? `${t("account.smtpUsernameRequired")} *`
+                        : t("account.usernameOptional")}
+                    </Text>
+                    <TextInput
+                      value={smtpUsername}
+                      onChangeText={(val) => {
+                        setSmtpUsername(val);
+                        clearFeedback();
+                      }}
+                      placeholder={
+                        isDomainOnlySmtp
+                          ? t("account.smtpUsernamePlaceholder")
+                          : t("account.usernameOptionalPlaceholder")
+                      }
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={[
+                        styles.boxInput,
+                        {
+                          color: theme.colors.foreground,
+                          backgroundColor: theme.colors.surface0,
+                          borderColor:
+                            isDomainOnlySmtp && smtpUsername.trim().length === 0
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                          fontSize: fontSizeSm,
+                        },
+                      ]}
+                    />
+                  </View>
+                </View>
               </View>
             </View>
           )}
@@ -1152,6 +1385,30 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 10,
   },
+  serverStack: {
+    gap: 10,
+    marginTop: 6,
+  },
+  cardHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  cardTitleGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  statusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   fieldRow: {
     gap: 5,
   },
@@ -1162,6 +1419,10 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   fieldLabel: {
+    fontWeight: "600",
+  },
+  miniLabel: {
+    fontSize: 11,
     fontWeight: "600",
   },
   badge: {
@@ -1182,32 +1443,39 @@ const styles = StyleSheet.create({
     borderRadius: 5,
     borderWidth: 1,
   },
-  toggleCard: {
+  checkboxRow: {
     flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 10,
+    alignItems: "flex-start",
+    gap: 9,
     paddingHorizontal: 10,
     paddingVertical: 9,
     borderRadius: 5,
     borderWidth: 1,
   },
+  checkboxBox: {
+    width: 16,
+    height: 16,
+    borderRadius: 4,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 1,
+  },
   toggleTextCol: {
     flex: 1,
     gap: 2,
   },
-  switchTrack: {
-    width: 34,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 1,
-    padding: 2,
-    justifyContent: "center",
+  formSectionGap: {
+    gap: 10,
   },
-  switchThumb: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
+  infoBanner: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 4,
+    borderWidth: 1,
   },
   inlineRow: {
     flexDirection: "row",
@@ -1217,6 +1485,14 @@ const styles = StyleSheet.create({
   hostPortRow: {
     flexDirection: "row",
     gap: 8,
+  },
+  hostCol: {
+    flex: 1,
+    gap: 4,
+  },
+  portCol: {
+    width: 78,
+    gap: 4,
   },
   boxInput: {
     paddingHorizontal: 10,
