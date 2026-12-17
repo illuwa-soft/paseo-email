@@ -29,6 +29,7 @@ export interface StoredAccountRecord {
   smtpPort: number;
   smtpSecurity: SecurityMode;
   username: string;
+  smtpUsername?: string;
   encryptedPassword: string;
   allowCustomFromPrefix?: boolean;
   recentFromPrefixes?: string[];
@@ -220,6 +221,7 @@ export class EmailStorage {
         smtpPort: record.smtpPort,
         smtpSecurity: record.smtpSecurity,
         username: record.username,
+        smtpUsername: record.smtpUsername ?? record.username,
         encryptedPassword,
         allowCustomFromPrefix: Boolean(record.allowCustomFromPrefix),
         recentFromPrefixes: Array.isArray(recentFromPrefixes) ? recentFromPrefixes : [],
@@ -483,6 +485,7 @@ export class EmailStorage {
         smtpPort: acc.smtpPort,
         smtpSecurity: acc.smtpSecurity,
         username: acc.username,
+        smtpUsername: acc.smtpUsername || acc.username,
         allowCustomFromPrefix: Boolean(acc.allowCustomFromPrefix),
         recentFromPrefixes: Array.isArray(acc.recentFromPrefixes) ? acc.recentFromPrefixes : [],
         lastSyncAt: acc.lastSyncAt,

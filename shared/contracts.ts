@@ -55,6 +55,7 @@ export const AccountPublicSchema = z.object({
   smtpPort: z.number().int().positive(),
   smtpSecurity: SecurityModeSchema,
   username: z.string(),
+  smtpUsername: z.string().optional(),
   allowCustomFromPrefix: z.boolean().default(false),
   recentFromPrefixes: z.array(z.string()).default([]),
   lastSyncAt: z.string().nullable(),
@@ -81,6 +82,7 @@ export const AccountInputSchema = z
     smtpPort: z.number().int().min(1).max(65535),
     smtpSecurity: SecurityModeSchema.default("tls"),
     username: z.string().trim().optional(),
+    smtpUsername: z.string().trim().optional(),
     allowCustomFromPrefix: z.boolean().optional(),
     skipVerify: z.boolean().optional(),
   })

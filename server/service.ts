@@ -608,8 +608,12 @@ export class EmailService {
     }
 
     const fallbackUser = emailParts?.localPart ? normalizedEmail : "";
-    const username = input.username?.trim() || fallbackUser;
-    if (!username) {
+    const receiveUsername = input.username?.trim() || fallbackUser;
+    const smtpUsername =
+      input.smtpUsername !== undefined
+        ? input.smtpUsername.trim() || fallbackUser
+        : input.username?.trim() || fallbackUser;
+    if (!smtpUsername || (!isSmtpOnly && !receiveUsername)) {
       return {
         ok: false,
         receiveOk: input.receiveProtocol === "none",
@@ -630,7 +634,7 @@ export class EmailService {
             host: input.receiveHost,
             port: input.receivePort,
             security: input.receiveSecurity,
-            username,
+            username: receiveUsername,
             password,
           });
         } else {
@@ -638,7 +642,7 @@ export class EmailService {
             host: input.receiveHost,
             port: input.receivePort,
             security: input.receiveSecurity,
-            username,
+            username: receiveUsername,
             password,
           });
         }
@@ -653,7 +657,7 @@ export class EmailService {
         host: input.smtpHost,
         port: input.smtpPort,
         security: input.smtpSecurity,
-        username,
+        username: smtpUsername,
         password,
       });
       smtpOk = true;
@@ -711,10 +715,16 @@ export class EmailService {
     ) {
       throw new Error("Invalid email address");
     }
-    const username = input.username?.trim() || (emailParts?.localPart ? email : "");
-    if (!username) {
+    const fallbackUser = emailParts?.localPart ? email : "";
+    const receiveUsername = input.username?.trim() || fallbackUser;
+    const smtpUsername =
+      input.smtpUsername !== undefined
+        ? input.smtpUsername.trim() || fallbackUser
+        : input.username?.trim() || fallbackUser;
+    if (!smtpUsername || (!isSmtpOnly && !receiveUsername)) {
       throw new Error("SMTP username is required");
     }
+    const storedUsername = isSmtpOnly ? smtpUsername : receiveUsername;
     const detected = isSmtpOnly ? null : detectConfigForEmail(email, input.receiveProtocol);
     const defaultName = isSmtpOnly
       ? emailParts?.domain || email
@@ -748,7 +758,8 @@ export class EmailService {
       smtpHost: input.smtpHost.trim(),
       smtpPort: input.smtpPort,
       smtpSecurity: input.smtpSecurity,
-      username,
+      username: storedUsername,
+      smtpUsername,
       password: input.password,
       allowCustomFromPrefix,
       recentFromPrefixes: domainChanged ? [] : existing?.recentFromPrefixes,
@@ -1392,7 +1403,7 @@ export class EmailService {
         host: account.smtpHost,
         port: account.smtpPort,
         security: account.smtpSecurity,
-        username: account.username,
+        username: account.smtpUsername?.trim() || account.username,
         password: account.password,
       },
       {
