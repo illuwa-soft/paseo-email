@@ -10,6 +10,12 @@ import {
   type AccountPublic,
 } from "../shared/contracts";
 import {
+  isValidEmailDomain,
+  isValidEmailLocalPart,
+  normalizeAccountEmailInput,
+  splitEmailAddress,
+} from "../shared/format";
+import {
   defaultPortFor,
   detectConfigForEmail,
   extractEmailDomain,
@@ -72,6 +78,7 @@ export function AccountModal({
   const [smtpHost, setSmtpHost] = useState("smtp.qq.com");
   const [smtpPort, setSmtpPort] = useState("465");
   const [smtpSecurity, setSmtpSecurity] = useState<SecurityMode>("tls");
+  const [allowCustomFromPrefix, setAllowCustomFromPrefix] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -88,17 +95,35 @@ export function AccountModal({
 
     if (editingAccount) {
       setPresetId(editingAccount.presetId);
-      setEmail(editingAccount.email);
+      setEmail(
+        editingAccount.receiveProtocol === "none" && editingAccount.email.startsWith("@")
+          ? editingAccount.email.slice(1)
+          : editingAccount.email,
+      );
       setName(editingAccount.name);
-      setUsername(editingAccount.username === editingAccount.email ? "" : editingAccount.username);
+      setUsername(
+        editingAccount.receiveProtocol === "none"
+          ? editingAccount.username
+          : editingAccount.username === editingAccount.email
+            ? ""
+            : editingAccount.username,
+      );
       setReceiveProtocol(editingAccount.receiveProtocol);
       setReceiveHost(editingAccount.receiveHost);
-      setReceivePort(String(editingAccount.receivePort));
+      setReceivePort(editingAccount.receivePort > 0 ? String(editingAccount.receivePort) : "");
       setReceiveSecurity(editingAccount.receiveSecurity);
       setSmtpHost(editingAccount.smtpHost);
       setSmtpPort(String(editingAccount.smtpPort));
       setSmtpSecurity(editingAccount.smtpSecurity);
-      setShowAdvanced(editingAccount.presetId === "custom");
+      const isEditingDomainOnlySmtp =
+        editingAccount.receiveProtocol === "none" &&
+        !splitEmailAddress(editingAccount.email)?.localPart;
+      setAllowCustomFromPrefix(
+        isEditingDomainOnlySmtp ? true : Boolean(editingAccount.allowCustomFromPrefix),
+      );
+      setShowAdvanced(
+        editingAccount.presetId === "custom" || editingAccount.receiveProtocol === "none",
+      );
     } else {
       const initial = findPresetById("qq")!;
       const cfg = resolveConfigFromPreset(initial, "imap");
@@ -113,25 +138,41 @@ export function AccountModal({
       setSmtpHost(cfg.smtpHost);
       setSmtpPort(String(cfg.smtpPort));
       setSmtpSecurity(cfg.smtpSecurity);
+      setAllowCustomFromPrefix(false);
       setShowAdvanced(false);
     }
   }, [open, editingAccount]);
 
   const applyPreset = (id: string, nextProtocol?: ReceiveProtocol) => {
     setErrorText(null);
-    setPresetId(id);
     receiveHostDirtyRef.current = false;
     smtpHostDirtyRef.current = false;
-    const proto = nextProtocol ?? receiveProtocol;
+    if (id === "smtp_only") {
+      setPresetId("custom");
+      const guessed = guessCustomConfigForEmail(email, "none");
+      setReceiveProtocol("none");
+      setReceiveHost("");
+      setReceivePort("0");
+      setReceiveSecurity("none");
+      setSmtpHost(guessed.smtpHost);
+      setSmtpPort(String(guessed.smtpPort));
+      setSmtpSecurity(guessed.smtpSecurity);
+      setAllowCustomFromPrefix(true);
+      setShowAdvanced(true);
+      return;
+    }
+    setPresetId(id);
+    const proto = nextProtocol ?? (receiveProtocol === "none" ? "imap" : receiveProtocol);
     if (id === "custom") {
       const guessed = guessCustomConfigForEmail(email, proto);
       setReceiveProtocol(guessed.receiveProtocol);
       setReceiveHost(guessed.receiveHost);
-      setReceivePort(String(guessed.receivePort));
+      setReceivePort(guessed.receivePort > 0 ? String(guessed.receivePort) : "");
       setReceiveSecurity(guessed.receiveSecurity);
       setSmtpHost(guessed.smtpHost);
       setSmtpPort(String(guessed.smtpPort));
       setSmtpSecurity(guessed.smtpSecurity);
+      setAllowCustomFromPrefix(false);
       setShowAdvanced(true);
       return;
     }
@@ -146,11 +187,19 @@ export function AccountModal({
     setSmtpHost(cfg.smtpHost);
     setSmtpPort(String(cfg.smtpPort));
     setSmtpSecurity(cfg.smtpSecurity);
+    setAllowCustomFromPrefix(false);
   };
 
   const handleEmailChange = (val: string) => {
     setEmail(val);
     setErrorText(null);
+    if (receiveProtocol === "none") {
+      if (!editingAccount) {
+        const guessed = guessCustomConfigForEmail(val, "none");
+        if (!smtpHostDirtyRef.current) setSmtpHost(guessed.smtpHost);
+      }
+      return;
+    }
     if (editingAccount) return;
     const detected = detectConfigForEmail(val, receiveProtocol);
     if (detected) {
@@ -172,6 +221,22 @@ export function AccountModal({
   };
 
   const handleProtocolSwitch = (proto: ReceiveProtocol) => {
+    if (proto === "none") {
+      setReceiveProtocol("none");
+      setReceiveHost("");
+      setReceivePort("0");
+      setReceiveSecurity("none");
+      setPresetId("custom");
+      const nextParts = splitEmailAddress(normalizeAccountEmailInput(email, "none"));
+      if (!editingAccount || !nextParts?.localPart) {
+        setAllowCustomFromPrefix(true);
+      }
+      if (!smtpHostDirtyRef.current && !smtpHost.trim()) {
+        const guessed = guessCustomConfigForEmail(email, "none");
+        setSmtpHost(guessed.smtpHost);
+      }
+      return;
+    }
     const preset = findPresetById(presetId);
     if (preset && proto === "pop3" && !preset.pop3) {
       setReceiveProtocol("imap");
@@ -188,9 +253,14 @@ export function AccountModal({
       setReceivePort(String(resolved.receivePort));
       setReceiveSecurity(resolved.receiveSecurity);
     } else {
+      const nextSecurity: SecurityMode = receiveSecurity === "none" ? "tls" : receiveSecurity;
       setReceiveProtocol(proto);
-      setReceivePort(String(defaultPortFor(proto, receiveSecurity)));
-      if (receiveHost.startsWith("imap.") && proto === "pop3") {
+      setReceiveSecurity(nextSecurity);
+      setReceivePort(String(defaultPortFor(proto, nextSecurity)));
+      if (!receiveHost.trim()) {
+        const guessed = guessCustomConfigForEmail(email, proto);
+        setReceiveHost(guessed.receiveHost);
+      } else if (receiveHost.startsWith("imap.") && proto === "pop3") {
         setReceiveHost(`pop.${receiveHost.slice(5)}`);
       } else if (receiveHost.startsWith("pop.") && proto === "imap") {
         setReceiveHost(`imap.${receiveHost.slice(4)}`);
@@ -214,6 +284,8 @@ export function AccountModal({
         return t("account.errDns");
       case "tls_error":
         return t("account.errTls");
+      case "sender_rejected":
+        return t("account.errSenderRejected");
       default:
         return raw || t("account.testFailed");
     }
@@ -234,27 +306,31 @@ export function AccountModal({
         return port;
       };
 
-      const trimmedEmail = email.trim();
-      const parsedReceivePort = parsePort(
-        receivePort,
-        defaultPortFor(receiveProtocol, receiveSecurity),
-      );
+      const isSmtpOnly = receiveProtocol === "none";
+      const normalizedEmail = normalizeAccountEmailInput(email, receiveProtocol);
+      const normalizedParts = splitEmailAddress(normalizedEmail);
+      const effectiveAllowCustomFromPrefix =
+        isSmtpOnly && !normalizedParts?.localPart ? true : allowCustomFromPrefix;
+      const parsedReceivePort = isSmtpOnly
+        ? 0
+        : parsePort(receivePort, defaultPortFor(receiveProtocol, receiveSecurity));
       const parsedSmtpPort = parsePort(smtpPort, defaultPortFor("smtp", smtpSecurity));
 
       const payload = {
         id: editingAccount?.id,
         name: name.trim() || undefined,
-        email: trimmedEmail,
+        email: normalizedEmail,
         password: password || undefined,
-        presetId,
+        presetId: isSmtpOnly ? "custom" : presetId,
         receiveProtocol,
-        receiveHost: receiveHost.trim(),
+        receiveHost: isSmtpOnly ? "" : receiveHost.trim(),
         receivePort: parsedReceivePort,
-        receiveSecurity,
+        receiveSecurity: isSmtpOnly ? ("none" as const) : receiveSecurity,
         smtpHost: smtpHost.trim(),
         smtpPort: parsedSmtpPort,
         smtpSecurity,
         username: username.trim() || undefined,
+        allowCustomFromPrefix: effectiveAllowCustomFromPrefix,
       };
 
       const testRes = await testAccount(payload);
@@ -292,11 +368,34 @@ export function AccountModal({
     },
   });
 
+  const isSmtpOnly = receiveProtocol === "none";
+  const normalizedPreviewEmail = normalizeAccountEmailInput(email, receiveProtocol);
+  const previewParts = splitEmailAddress(normalizedPreviewEmail);
+  const isDomainOnlySmtp = isSmtpOnly && Boolean(previewParts && !previewParts.localPart);
+  const effectiveAllowCustomFromPrefix = isDomainOnlySmtp ? true : allowCustomFromPrefix;
+
+  const isEmailOrDomainValid = isSmtpOnly
+    ? Boolean(
+        previewParts &&
+          normalizedPreviewEmail.length <= 254 &&
+          isValidEmailDomain(previewParts.domain) &&
+          (!previewParts.localPart || isValidEmailLocalPart(previewParts.localPart)),
+      )
+    : Boolean(
+        previewParts &&
+          normalizedPreviewEmail.length <= 254 &&
+          isValidEmailLocalPart(previewParts.localPart) &&
+          isValidEmailDomain(previewParts.domain),
+      );
+  const hasSmtpUsername =
+    !isSmtpOnly || Boolean(username.trim().length > 0 || previewParts?.localPart);
+
   const activePreset = findPresetById(presetId);
   const canSubmit =
-    email.trim().includes("@") &&
+    isEmailOrDomainValid &&
+    hasSmtpUsername &&
     (Boolean(editingAccount) || password.length > 0) &&
-    receiveHost.trim().length > 0 &&
+    (isSmtpOnly || receiveHost.trim().length > 0) &&
     smtpHost.trim().length > 0 &&
     !connectMutation.isPending &&
     !removeMutation.isPending;
@@ -405,8 +504,13 @@ export function AccountModal({
                   styles.presetTile,
                   {
                     backgroundColor:
-                      presetId === "custom" ? theme.colors.surface2 : theme.colors.surface0,
-                    borderColor: presetId === "custom" ? theme.colors.accent : theme.colors.border,
+                      presetId === "custom" && !isSmtpOnly
+                        ? theme.colors.surface2
+                        : theme.colors.surface0,
+                    borderColor:
+                      presetId === "custom" && !isSmtpOnly
+                        ? theme.colors.accent
+                        : theme.colors.border,
                   },
                 ]}
               >
@@ -414,11 +518,33 @@ export function AccountModal({
                 <Text
                   style={{
                     fontSize: fontSizeSm,
-                    fontWeight: presetId === "custom" ? "600" : "500",
+                    fontWeight: presetId === "custom" && !isSmtpOnly ? "600" : "500",
                     color: theme.colors.foreground,
                   }}
                 >
                   {t("account.custom")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => applyPreset("smtp_only")}
+                style={[
+                  styles.presetTile,
+                  {
+                    backgroundColor: isSmtpOnly ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor: isSmtpOnly ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon name="Send" size={12} color={theme.colors.accent} />
+                <Text
+                  style={{
+                    fontSize: fontSizeSm,
+                    fontWeight: isSmtpOnly ? "600" : "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {t("account.smtpOnly")}
                 </Text>
               </Pressable>
             </View>
@@ -443,12 +569,16 @@ export function AccountModal({
                   { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
                 ]}
               >
-                {t("account.email")}
+                {isSmtpOnly ? t("account.domainOrEmail") : t("account.email")}
               </Text>
               <TextInput
                 value={email}
                 onChangeText={handleEmailChange}
-                placeholder={t("account.emailPlaceholder")}
+                placeholder={
+                  isSmtpOnly
+                    ? t("account.domainOrEmailPlaceholder")
+                    : t("account.emailPlaceholder")
+                }
                 placeholderTextColor={theme.colors.foregroundMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -464,6 +594,39 @@ export function AccountModal({
                 ]}
               />
             </View>
+
+            {isSmtpOnly && (
+              <View style={styles.fieldRow}>
+                <Text
+                  style={[
+                    styles.fieldLabel,
+                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                  ]}
+                >
+                  {t("account.smtpUsernameRequired")}
+                </Text>
+                <TextInput
+                  value={username}
+                  onChangeText={(val) => {
+                    setUsername(val);
+                    setErrorText(null);
+                  }}
+                  placeholder={t("account.smtpUsernamePlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.boxInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeBase,
+                    },
+                  ]}
+                />
+              </View>
+            )}
 
             <View style={styles.fieldRow}>
               <View style={styles.labelRow}>
@@ -520,6 +683,62 @@ export function AccountModal({
           </View>
         </View>
 
+        {/* Custom sender prefix toggle */}
+        <Pressable
+          accessibilityRole="switch"
+          accessibilityState={{
+            checked: effectiveAllowCustomFromPrefix,
+            disabled: isDomainOnlySmtp,
+          }}
+          disabled={isDomainOnlySmtp}
+          onPress={() => {
+            if (isDomainOnlySmtp) return;
+            setAllowCustomFromPrefix((v) => !v);
+          }}
+          style={[
+            styles.toggleCard,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+              opacity: isDomainOnlySmtp ? 0.65 : 1,
+            },
+          ]}
+        >
+          <View style={styles.toggleTextCol}>
+            <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground, fontWeight: "600" }}>
+              {t("account.allowCustomFromPrefix")}
+            </Text>
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+              {isDomainOnlySmtp
+                ? t("account.allowCustomFromPrefixDomainOnlyHint")
+                : t("account.allowCustomFromPrefixHint")}
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.switchTrack,
+              {
+                backgroundColor: effectiveAllowCustomFromPrefix
+                  ? theme.colors.accent
+                  : theme.colors.surface2,
+                borderColor: effectiveAllowCustomFromPrefix
+                  ? theme.colors.accent
+                  : theme.colors.border,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.switchThumb,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  alignSelf: effectiveAllowCustomFromPrefix ? "flex-end" : "flex-start",
+                },
+              ]}
+            />
+          </View>
+        </Pressable>
+
         {/* Collapsible Manual Server Configuration */}
         <View style={styles.sectionBlock}>
           <Pressable
@@ -538,7 +757,7 @@ export function AccountModal({
             <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground, fontWeight: "600" }}>
               {t("account.advanced")}
             </Text>
-            {!showAdvanced && receiveHost ? (
+            {!showAdvanced && (isSmtpOnly ? smtpHost : receiveHost) ? (
               <Text
                 numberOfLines={1}
                 style={{
@@ -548,7 +767,9 @@ export function AccountModal({
                   flexShrink: 1,
                 }}
               >
-                {receiveProtocol.toUpperCase()} · {receiveHost}:{receivePort}
+                {isSmtpOnly
+                  ? `SMTP · ${smtpHost}:${smtpPort}`
+                  : `${receiveProtocol.toUpperCase()} · ${receiveHost}:${receivePort}`}
               </Text>
             ) : null}
           </Pressable>
@@ -564,7 +785,7 @@ export function AccountModal({
                 },
               ]}
             >
-              {/* Protocol switcher: IMAP / POP3 */}
+              {/* Protocol switcher: IMAP / POP3 / SMTP Only */}
               <View style={styles.inlineRow}>
                 <Text
                   style={{
@@ -586,9 +807,11 @@ export function AccountModal({
                     },
                   ]}
                 >
-                  {(["imap", "pop3"] as const).map((proto) => {
+                  {(["imap", "pop3", "none"] as const).map((proto) => {
                     const active = receiveProtocol === proto;
                     const unsupported = proto === "pop3" && Boolean(activePreset && !activePreset.pop3);
+                    const label =
+                      proto === "none" ? t("account.smtpOnlyTag") : proto.toUpperCase();
                     return (
                       <Pressable
                         key={proto}
@@ -608,7 +831,7 @@ export function AccountModal({
                             color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                           }}
                         >
-                          {proto.toUpperCase()}
+                          {label}
                         </Text>
                       </Pressable>
                     );
@@ -616,66 +839,70 @@ export function AccountModal({
                 </View>
               </View>
 
-              <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
+              {!isSmtpOnly && (
+                <>
+                  <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
 
-              {/* Incoming server */}
-              <View style={{ gap: 6 }}>
-                <Text
-                  style={{
-                    fontSize: fontSizeSm,
-                    color: theme.colors.foreground,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("account.receiveServer")} ({receiveProtocol.toUpperCase()})
-                </Text>
-                <View style={styles.hostPortRow}>
-                  <TextInput
-                    value={receiveHost}
-                    onChangeText={(val) => {
-                      receiveHostDirtyRef.current = true;
-                      setReceiveHost(val);
-                    }}
-                    placeholder={t("account.host")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={[
-                      styles.boxInput,
-                      {
-                        flex: 1,
-                        color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
+                  {/* Incoming server */}
+                  <View style={{ gap: 6 }}>
+                    <Text
+                      style={{
                         fontSize: fontSizeSm,
-                      },
-                    ]}
-                  />
-                  <TextInput
-                    value={receivePort}
-                    onChangeText={setReceivePort}
-                    placeholder={t("account.port")}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    keyboardType="numeric"
-                    style={[
-                      styles.boxInput,
-                      {
-                        width: 72,
                         color: theme.colors.foreground,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                        fontSize: fontSizeSm,
-                      },
-                    ]}
-                  />
-                </View>
-                {renderSecurityPills(
-                  receiveSecurity,
-                  setReceiveSecurity,
-                  receiveProtocol,
-                  setReceivePort,
-                )}
-              </View>
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("account.receiveServer")} ({receiveProtocol.toUpperCase()})
+                    </Text>
+                    <View style={styles.hostPortRow}>
+                      <TextInput
+                        value={receiveHost}
+                        onChangeText={(val) => {
+                          receiveHostDirtyRef.current = true;
+                          setReceiveHost(val);
+                        }}
+                        placeholder={t("account.host")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        style={[
+                          styles.boxInput,
+                          {
+                            flex: 1,
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                            fontSize: fontSizeSm,
+                          },
+                        ]}
+                      />
+                      <TextInput
+                        value={receivePort}
+                        onChangeText={setReceivePort}
+                        placeholder={t("account.port")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        keyboardType="numeric"
+                        style={[
+                          styles.boxInput,
+                          {
+                            width: 72,
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                            fontSize: fontSizeSm,
+                          },
+                        ]}
+                      />
+                    </View>
+                    {renderSecurityPills(
+                      receiveSecurity,
+                      setReceiveSecurity,
+                      receiveProtocol,
+                      setReceivePort,
+                    )}
+                  </View>
+                </>
+              )}
 
               <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
 
@@ -753,24 +980,26 @@ export function AccountModal({
                     },
                   ]}
                 />
-                <TextInput
-                  value={username}
-                  onChangeText={setUsername}
-                  placeholder={t("account.username")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={[
-                    styles.boxInput,
-                    {
-                      flex: 1,
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontSize: fontSizeSm,
-                    },
-                  ]}
-                />
+                {!isSmtpOnly && (
+                  <TextInput
+                    value={username}
+                    onChangeText={setUsername}
+                    placeholder={t("account.username")}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      styles.boxInput,
+                      {
+                        flex: 1,
+                        color: theme.colors.foreground,
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        fontSize: fontSizeSm,
+                      },
+                    ]}
+                  />
+                )}
               </View>
             </View>
           )}
@@ -952,6 +1181,33 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 5,
     borderWidth: 1,
+  },
+  toggleCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  toggleTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  switchTrack: {
+    width: 34,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 2,
+    justifyContent: "center",
+  },
+  switchThumb: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
   },
   inlineRow: {
     flexDirection: "row",

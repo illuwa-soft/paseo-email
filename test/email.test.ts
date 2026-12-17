@@ -27,15 +27,25 @@ import {
 import { extractEnvelopeReplyTo } from "../server/imap";
 import { parseRawEmail, sanitizeEmailHtml } from "../server/mime";
 import { Pop3Client } from "../server/pop3";
-import { EmailService, sliceUtf8Buffer, type EmailEvent } from "../server/service";
+import { EmailService, resolveOutgoingFrom, sliceUtf8Buffer, type EmailEvent } from "../server/service";
 import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
-import { EmailSettings, type MessageSummary } from "../shared/contracts";
+import { AccountInputSchema, EmailSettings, type MessageSummary } from "../shared/contracts";
 import {
   buildExportFilename,
+  formatAddressFull,
+  formatAddressShort,
+  isValidCustomFromAddress,
+  isValidEmailDomain,
+  isValidEmailLocalPart,
   makeSnippet,
+  normalizeAccountEmailInput,
   parseRecipientInput,
+  resolveComposePrefixForAccount,
   resolveReplyRecipients,
+  resolveSmartReplyFrom,
+  splitEmailAddress,
+  stripMatchingDomainFromPrefix,
 } from "../shared/format";
 import {
   buildEmailHtmlDocument,
@@ -3557,4 +3567,986 @@ test("toolbar export controls for PDF and EML are wired across detail, batch pan
   assert.ok(i18nSource.includes('exportEml: "Export as EML"'));
   assert.ok(i18nSource.includes('exportPdf: "导出为 PDF"'));
   assert.ok(i18nSource.includes('exportEml: "导出为 EML"'));
+});
+
+test("custom sender prefix validation, normalization, and AccountInputSchema support full & SMTP-only accounts", () => {
+  assert.deepEqual(splitEmailAddress("a@MAIL-1.com"), { localPart: "a", domain: "mail-1.com" });
+  assert.deepEqual(splitEmailAddress("@mail-1.com"), { localPart: "", domain: "mail-1.com" });
+  assert.equal(splitEmailAddress("a@b@mail-1.com"), null);
+  assert.equal(splitEmailAddress("a\r\n@mail-1.com"), null);
+
+  assert.equal(isValidEmailDomain("mail-1.com"), true);
+  assert.equal(isValidEmailDomain("sub.mail-2.co"), true);
+  assert.equal(isValidEmailDomain("-bad.com"), false);
+  assert.equal(isValidEmailDomain("localhost"), false);
+
+  assert.equal(isValidEmailLocalPart("a"), true);
+  assert.equal(isValidEmailLocalPart("shop+2026_order.1"), true);
+  assert.equal(isValidEmailLocalPart(".leading"), false);
+  assert.equal(isValidEmailLocalPart("trailing."), false);
+  assert.equal(isValidEmailLocalPart("double..dot"), false);
+  assert.equal(isValidEmailLocalPart("has space"), false);
+  assert.equal(isValidEmailLocalPart("bad\r\ninject"), false);
+  assert.equal(isValidEmailLocalPart("x".repeat(65)), false);
+
+  assert.equal(isValidCustomFromAddress("a@mail-1.com", "mail-1.com"), true);
+  assert.equal(isValidCustomFromAddress("a@mail-2.com", "mail-1.com"), false);
+  assert.equal(isValidCustomFromAddress("@mail-1.com", "mail-1.com"), false);
+
+  assert.equal(normalizeAccountEmailInput("mail-1.com", "none"), "@mail-1.com");
+  assert.equal(normalizeAccountEmailInput("a@MAIL-1.COM", "none"), "a@mail-1.com");
+  assert.equal(normalizeAccountEmailInput("user@mail-1.com", "imap"), "user@mail-1.com");
+
+  assert.equal(
+    classifyMailError("553 5.7.1 <a@mail-1.com>: Sender address rejected: not owned by user"),
+    "sender_rejected",
+  );
+  assert.equal(classifyMailError("550 Mail from must equal authorized user"), "sender_rejected");
+
+  // SMTP-only account passes schema without receiveHost/receivePort
+  const smtpOnlyParsed = AccountInputSchema.safeParse({
+    email: "mail-1.com",
+    password: "secret",
+    receiveProtocol: "none",
+    smtpHost: "smtp.mail-1.com",
+    smtpPort: 465,
+    smtpSecurity: "tls",
+    username: "smtp-user",
+    allowCustomFromPrefix: true,
+  });
+  assert.equal(smtpOnlyParsed.success, true);
+
+  // Full IMAP account still requires receiveHost & valid receivePort
+  const invalidImap = AccountInputSchema.safeParse({
+    email: "a@mail-1.com",
+    password: "secret",
+    receiveProtocol: "imap",
+    receiveHost: "",
+    receivePort: 0,
+    smtpHost: "smtp.mail-1.com",
+    smtpPort: 465,
+  });
+  assert.equal(invalidImap.success, false);
+});
+
+test("resolveOutgoingFrom enforces domain/permission checks and sends bare address for custom prefix & SMTP-only", () => {
+  const fullEnabled = {
+    name: "Alice",
+    email: "admin@mail-1.com",
+    receiveProtocol: "imap" as const,
+    allowCustomFromPrefix: true,
+  };
+  const customResolved = resolveOutgoingFrom(fullEnabled, "a@mail-1.com");
+  assert.equal(customResolved.fromEmail, "a@mail-1.com");
+  assert.equal(customResolved.fromName, "");
+  assert.equal(customResolved.isCustomPrefix, true);
+
+  const defaultResolved = resolveOutgoingFrom(fullEnabled);
+  assert.equal(defaultResolved.fromEmail, "admin@mail-1.com");
+  assert.equal(defaultResolved.fromName, "Alice");
+  assert.equal(defaultResolved.isCustomPrefix, false);
+
+  const smtpOnly = {
+    name: "mail-1.com",
+    email: "@mail-1.com",
+    receiveProtocol: "none" as const,
+    allowCustomFromPrefix: true,
+  };
+  const smtpResolved = resolveOutgoingFrom(smtpOnly, "b@mail-1.com");
+  assert.equal(smtpResolved.fromEmail, "b@mail-1.com");
+  assert.equal(smtpResolved.fromName, "");
+  assert.throws(() => resolveOutgoingFrom(smtpOnly), /Sender prefix is required/);
+
+  const fullDisabled = {
+    name: "Bob",
+    email: "bob@qq.com",
+    receiveProtocol: "imap" as const,
+    allowCustomFromPrefix: false,
+  };
+  assert.throws(
+    () => resolveOutgoingFrom(fullDisabled, "other@qq.com"),
+    /not enabled/,
+  );
+  assert.throws(
+    () => resolveOutgoingFrom(fullEnabled, "a@mail-2.com"),
+    /Sender domain must match mail-1.com/,
+  );
+  assert.throws(
+    () => resolveOutgoingFrom(fullEnabled, "bad..prefix@mail-1.com"),
+    /Invalid sender prefix/,
+  );
+});
+
+test("resolveSmartReplyFrom and resolveReplyRecipients match catch-all/forwarded prefixes and exclude self on Reply All", () => {
+  const accounts = [
+    { id: "gmail", email: "me@gmail.com", allowCustomFromPrefix: false },
+    { id: "mail1", email: "admin@mail-1.com", allowCustomFromPrefix: true },
+    { id: "mail2", email: "@mail-2.com", allowCustomFromPrefix: true },
+  ];
+
+  // 1. Catch-all received directly in mail1 inbox -> matches shop@mail-1.com on mail1
+  const catchAllMsg = {
+    accountId: "mail1",
+    folder: "inbox",
+    from: { name: "Vendor", address: "support@vendor.com" },
+    to: [{ address: "shop@mail-1.com" }, { address: "colleague@vendor.com" }],
+    cc: [{ address: "cc@vendor.com" }],
+  };
+  const smart1 = resolveSmartReplyFrom(catchAllMsg, accounts);
+  assert.deepEqual(smart1, { accountId: "mail1", fromAddress: "shop@mail-1.com" });
+
+  const replyAll1 = resolveReplyRecipients(catchAllMsg, {
+    selfAddresses: ["admin@mail-1.com", smart1.fromAddress!],
+    all: true,
+  });
+  assert.deepEqual(replyAll1.to, ["support@vendor.com"]);
+  assert.deepEqual(replyAll1.cc, ["colleague@vendor.com", "cc@vendor.com"]);
+
+  // 2. Forwarded into Gmail inbox (To: c@mail-2.com) -> matches SMTP-only mail2 account
+  const forwardedMsg = {
+    accountId: "gmail",
+    folder: "inbox",
+    from: { address: "partner@external.org" },
+    to: [{ address: "c@mail-2.com" }],
+    cc: [{ address: "team@external.org" }],
+  };
+  const smart2 = resolveSmartReplyFrom(forwardedMsg, accounts);
+  assert.deepEqual(smart2, { accountId: "mail2", fromAddress: "c@mail-2.com" });
+
+  const replyAll2 = resolveReplyRecipients(forwardedMsg, {
+    selfAddresses: ["me@gmail.com", smart2.fromAddress!],
+    all: true,
+  });
+  assert.deepEqual(replyAll2.to, ["partner@external.org"]);
+  assert.deepEqual(replyAll2.cc, ["team@external.org"]);
+
+  // 3. Direct email to Gmail with mail1 merely in Cc -> stays on Gmail
+  const directGmailMsg = {
+    accountId: "gmail",
+    folder: "inbox",
+    from: { address: "friend@external.org" },
+    to: [{ address: "me@gmail.com" }],
+    cc: [{ address: "info@mail-1.com" }],
+  };
+  assert.deepEqual(resolveSmartReplyFrom(directGmailMsg, accounts), { accountId: "gmail" });
+
+  // 4. Replying to own Sent email preserves the custom prefix used when sent
+  const sentMsg = {
+    accountId: "mail1",
+    folder: "sent",
+    from: { address: "b@mail-1.com" },
+    to: [{ address: "client@external.org" }],
+  };
+  assert.deepEqual(resolveSmartReplyFrom(sentMsg, accounts), {
+    accountId: "mail1",
+    fromAddress: "b@mail-1.com",
+  });
+});
+
+test("EmailService end-to-end: SMTP-only & full accounts send bare custom-prefix addresses, persist drafts, and skip sync for SMTP-only", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-custom-from-"));
+  const mailFromCmds: string[] = [];
+  const receivedBodies: string[] = [];
+
+  const smtpServer = net.createServer((socket) => {
+    socket.write("220 mock.smtp ESMTP ready\r\n");
+    let buf = "";
+    let inData = false;
+    let dataAcc = "";
+
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      if (inData) {
+        const endMarker = "\r\n.\r\n";
+        const endIdx = buf.indexOf(endMarker);
+        if (endIdx !== -1) {
+          dataAcc += buf.slice(0, endIdx);
+          buf = buf.slice(endIdx + endMarker.length);
+          receivedBodies.push(dataAcc);
+          dataAcc = "";
+          inData = false;
+          socket.write("250 2.0.0 OK queued\r\n");
+        } else {
+          return;
+        }
+      }
+
+      let idx: number;
+      while (!inData && (idx = buf.indexOf("\r\n")) !== -1) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const upper = line.toUpperCase();
+        if (upper.startsWith("EHLO") || upper.startsWith("HELO")) {
+          socket.write("250-mock.smtp\r\n250 AUTH PLAIN LOGIN\r\n");
+        } else if (upper.startsWith("AUTH PLAIN")) {
+          socket.write("235 2.7.0 Authentication successful\r\n");
+        } else if (upper.startsWith("MAIL FROM:")) {
+          mailFromCmds.push(line);
+          socket.write("250 2.1.0 OK\r\n");
+        } else if (upper.startsWith("RCPT TO:")) {
+          socket.write("250 2.1.0 OK\r\n");
+        } else if (upper === "DATA") {
+          inData = true;
+          socket.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+        } else if (upper === "QUIT") {
+          socket.write("221 2.0.0 Bye\r\n");
+          socket.end();
+        } else {
+          socket.write("250 OK\r\n");
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => smtpServer.listen(0, "127.0.0.1", () => resolve()));
+  const smtpPort = (smtpServer.address() as net.AddressInfo).port;
+  const pop3 = await startMockPop3Server([]);
+
+  try {
+    const service = new EmailService({ dataDir: dir });
+
+    // 1. Add SMTP-only account for mail-1.com (domain only + SMTP username)
+    const test1 = await service.testAccount({
+      email: "mail-1.com",
+      password: "secret",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort,
+      smtpSecurity: "none",
+      username: "smtp-relay-1",
+      allowCustomFromPrefix: true,
+    });
+    assert.equal(test1.ok, true);
+    assert.equal(test1.receiveOk, true);
+    assert.equal(test1.smtpOk, true);
+
+    const acc1 = await service.saveAccount({
+      email: "mail-1.com",
+      password: "secret",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort,
+      smtpSecurity: "none",
+      username: "smtp-relay-1",
+      allowCustomFromPrefix: true,
+    });
+    assert.equal(acc1.email, "@mail-1.com");
+    assert.equal(acc1.name, "mail-1.com");
+    assert.equal(acc1.receiveProtocol, "none");
+    assert.equal(acc1.allowCustomFromPrefix, true);
+
+    // 2. Add SMTP-only account for mail-2.com
+    const acc2 = await service.saveAccount({
+      email: "default@mail-2.com",
+      password: "secret",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort,
+      smtpSecurity: "none",
+      username: "smtp-relay-2",
+      allowCustomFromPrefix: true,
+    });
+
+    // 3. Add full POP3+SMTP account for mail-3.com with custom prefix enabled
+    const acc3 = await service.saveAccount({
+      name: "Alice Owner",
+      email: "owner@mail-3.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort,
+      smtpSecurity: "none",
+      allowCustomFromPrefix: true,
+    });
+
+    // Sync skips SMTP-only accounts without errors and only syncs full accounts
+    const syncRes = await service.syncAccounts();
+    assert.equal(syncRes.errors.length, 0);
+    assert.equal(syncRes.synced, 1);
+
+    // Send as a@mail-1.com, b@mail-1.com, c@mail-2.com
+    const sentA = await service.sendEmail({
+      accountId: acc1.id,
+      fromAddress: "a@mail-1.com",
+      to: ["dest@example.com"],
+      subject: "From A",
+      text: "Hello from A",
+    });
+    assert.deepEqual(sentA.from, { address: "a@mail-1.com" });
+
+    const sentB = await service.sendEmail({
+      accountId: acc1.id,
+      fromAddress: "b@mail-1.com",
+      to: ["dest@example.com"],
+      subject: "From B",
+      text: "Hello from B",
+    });
+    assert.deepEqual(sentB.from, { address: "b@mail-1.com" });
+
+    const sentC = await service.sendEmail({
+      accountId: acc2.id,
+      fromAddress: "c@mail-2.com",
+      to: ["dest@example.com"],
+      subject: "From C",
+      text: "Hello from C",
+    });
+    assert.deepEqual(sentC.from, { address: "c@mail-2.com" });
+
+    // Send custom prefix from full account (bare address, no display name)
+    const sentFullCustom = await service.sendEmail({
+      accountId: acc3.id,
+      fromAddress: "sales@mail-3.com",
+      to: ["dest@example.com"],
+      subject: "From Sales",
+      text: "Hello from Sales",
+    });
+    assert.deepEqual(sentFullCustom.from, { address: "sales@mail-3.com" });
+
+    // Verify SMTP MAIL FROM and RFC 5322 From header are bare addresses
+    assert.ok(mailFromCmds[0]?.includes("<a@mail-1.com>"));
+    assert.ok(mailFromCmds[1]?.includes("<b@mail-1.com>"));
+    assert.ok(mailFromCmds[2]?.includes("<c@mail-2.com>"));
+    assert.ok(mailFromCmds[3]?.includes("<sales@mail-3.com>"));
+    assert.ok(/^From:\s*a@mail-1\.com\r?$/m.test(receivedBodies[0] ?? ""));
+    assert.ok(/^From:\s*b@mail-1\.com\r?$/m.test(receivedBodies[1] ?? ""));
+    assert.ok(/^From:\s*c@mail-2\.com\r?$/m.test(receivedBodies[2] ?? ""));
+    assert.ok(/^From:\s*sales@mail-3\.com\r?$/m.test(receivedBodies[3] ?? ""));
+
+    // Recent prefixes recorded in LRU order
+    const state = await service.getState();
+    const refreshedAcc1 = state.accounts.find((a) => a.id === acc1.id);
+    assert.deepEqual(refreshedAcc1?.recentFromPrefixes, ["b", "a"]);
+
+    // Cross-domain send rejected
+    await assert.rejects(
+      () =>
+        service.sendEmail({
+          accountId: acc1.id,
+          fromAddress: "a@mail-2.com",
+          to: ["dest@example.com"],
+          subject: "Spoof",
+          text: "Should fail",
+        }),
+      /Sender domain must match mail-1\.com/,
+    );
+
+    // Draft preserves custom fromAddress and sends with it
+    const draft = await service.saveDraft({
+      accountId: acc1.id,
+      fromAddress: "support@mail-1.com",
+      to: ["dest@example.com"],
+      subject: "Draft Custom From",
+      text: "Draft body",
+    });
+    assert.deepEqual(draft.from, { address: "support@mail-1.com" });
+    const draftDetail = await service.getMessage(acc1.id, draft.id);
+    assert.deepEqual(draftDetail.from, { address: "support@mail-1.com" });
+
+    const sentFromDraft = await service.sendEmail({
+      accountId: acc1.id,
+      fromAddress: draftDetail.from.address,
+      draftId: draft.id,
+      draftAccountId: acc1.id,
+      to: ["dest@example.com"],
+      subject: "Draft Custom From",
+      text: "Draft body",
+    });
+    assert.deepEqual(sentFromDraft.from, { address: "support@mail-1.com" });
+    assert.ok(/^From:\s*support@mail-1\.com\r?$/m.test(receivedBodies[4] ?? ""));
+
+    service.dispose();
+  } finally {
+    smtpServer.close();
+    pop3.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom sender prefix and SMTP-only UI controls are wired across AccountModal, ComposeModal, EmailScreen, MailDetail, and i18n", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [accountModalSrc, composeModalSrc, emailScreenSrc, mailDetailSrc, i18nSrc] =
+    await Promise.all([
+      readFile(join(rootDir, "client/AccountModal.tsx"), "utf8"),
+      readFile(join(rootDir, "client/ComposeModal.tsx"), "utf8"),
+      readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+      readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+      readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+    ]);
+
+  assert.ok(accountModalSrc.includes('applyPreset("smtp_only")'));
+  assert.ok(accountModalSrc.includes("allowCustomFromPrefix"));
+  assert.ok(accountModalSrc.includes("isDomainOnlySmtp"));
+  assert.ok(accountModalSrc.includes("disabled={isDomainOnlySmtp}"));
+  assert.ok(accountModalSrc.includes("allowCustomFromPrefix: effectiveAllowCustomFromPrefix"));
+  assert.ok(accountModalSrc.includes('(["imap", "pop3", "none"] as const)'));
+  assert.ok(accountModalSrc.includes("normalizedPreviewEmail.length <= 254"));
+
+  assert.ok(composeModalSrc.includes("fromAddress"));
+  assert.ok(composeModalSrc.includes("isValidCustomFromAddress"));
+  assert.ok(composeModalSrc.includes("recentFromPrefixes"));
+  assert.ok(composeModalSrc.includes("@{currentDomain}"));
+  assert.ok(composeModalSrc.includes("effectiveAccountId"));
+  assert.ok(composeModalSrc.includes("stripMatchingDomainFromPrefix"));
+  assert.ok(composeModalSrc.includes("resolveComposePrefixForAccount"));
+  assert.ok(composeModalSrc.includes("accountId: effectiveAccountId"));
+
+  assert.ok(emailScreenSrc.includes("resolveSmartReplyFrom"));
+  assert.ok(emailScreenSrc.includes("fromAddress: smartFrom.fromAddress"));
+  assert.ok(emailScreenSrc.includes("fromAddress: message.from.address"));
+  assert.ok(emailScreenSrc.includes('acc.receiveProtocol === "none"'));
+  // Verify handleForward uses resolveSmartReplyFrom
+  const forwardStart = emailScreenSrc.indexOf("const handleForward = useCallback");
+  const forwardEnd = emailScreenSrc.indexOf("const handleEditDraft = useCallback");
+  assert.ok(forwardStart > 0 && forwardEnd > forwardStart);
+  const forwardBlock = emailScreenSrc.slice(forwardStart, forwardEnd);
+  assert.ok(forwardBlock.includes("resolveSmartReplyFrom(msg, accounts)"));
+  assert.ok(forwardBlock.includes("accountId: smartFrom.accountId"));
+  assert.ok(forwardBlock.includes("fromAddress: smartFrom.fromAddress"));
+
+  assert.ok(mailDetailSrc.includes("formatAccountEmailLabel(message.from.address)"));
+
+  assert.ok(i18nSrc.includes('allowCustomFromPrefix: "Allow Custom Sender Prefix"'));
+  assert.ok(i18nSrc.includes('allowCustomFromPrefix: "允许自定义发件前缀"'));
+  assert.ok(i18nSrc.includes("allowCustomFromPrefixDomainOnlyHint:"));
+  assert.ok(i18nSrc.includes('smtpOnly: "SMTP Only"'));
+  assert.ok(i18nSrc.includes('smtpOnly: "仅 SMTP 发信"'));
+});
+
+test("domain-only SMTP enforcement and unified IMAP/POP3 email validation in testAccount and saveAccount", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-validation-"));
+  const pop3 = await startMockPop3Server([]);
+  const smtp = await startMockSmtpServer();
+
+  try {
+    const service = new EmailService({ dataDir: dir });
+
+    // 1. Domain-only SMTP-only account with allowCustomFromPrefix: false is rejected in testAccount & saveAccount
+    const testDomainOnlyOff = await service.testAccount({
+      email: "mail-1.com",
+      password: "secret",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "smtp-user",
+      allowCustomFromPrefix: false,
+    });
+    assert.equal(testDomainOnlyOff.ok, false);
+    assert.match(testDomainOnlyOff.error ?? "", /Custom sender prefix is required/);
+
+    await assert.rejects(
+      () =>
+        service.saveAccount({
+          email: "@mail-1.com",
+          password: "secret",
+          receiveProtocol: "none",
+          receiveHost: "",
+          receivePort: 0,
+          receiveSecurity: "none",
+          smtpHost: "127.0.0.1",
+          smtpPort: smtp.port,
+          smtpSecurity: "none",
+          username: "smtp-user",
+          allowCustomFromPrefix: false,
+          skipVerify: true,
+        }),
+      /Custom sender prefix is required/,
+    );
+
+    // 2. SMTP-only account WITH a localPart and allowCustomFromPrefix: false is allowed (fixed sender)
+    const fixedSmtp = await service.saveAccount({
+      email: "noreply@mail-1.com",
+      password: "secret",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "smtp-user",
+      allowCustomFromPrefix: false,
+      skipVerify: true,
+    });
+    assert.equal(fixedSmtp.email, "noreply@mail-1.com");
+    assert.equal(fixedSmtp.allowCustomFromPrefix, false);
+
+    // 3. Editing full/fixed account (allowCustomFromPrefix: false) to domain-only without enabling prefix is rejected
+    const fullAcc = await service.saveAccount({
+      email: "admin@mail-1.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      allowCustomFromPrefix: false,
+      skipVerify: true,
+    });
+
+    const testEditToDomainOnly = await service.testAccount({
+      id: fullAcc.id,
+      email: "mail-1.com",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "smtp-user",
+    });
+    assert.equal(testEditToDomainOnly.ok, false);
+    assert.match(testEditToDomainOnly.error ?? "", /Custom sender prefix is required/);
+
+    await assert.rejects(
+      () =>
+        service.saveAccount({
+          id: fullAcc.id,
+          email: "mail-1.com",
+          receiveProtocol: "none",
+          receiveHost: "",
+          receivePort: 0,
+          receiveSecurity: "none",
+          smtpHost: "127.0.0.1",
+          smtpPort: smtp.port,
+          smtpSecurity: "none",
+          username: "smtp-user",
+          skipVerify: true,
+        }),
+      /Custom sender prefix is required/,
+    );
+
+    // Enabling allowCustomFromPrefix: true allows switching to domain-only SMTP-only
+    const converted = await service.saveAccount({
+      id: fullAcc.id,
+      email: "mail-1.com",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "smtp-user",
+      allowCustomFromPrefix: true,
+      skipVerify: true,
+    });
+    assert.equal(converted.email, "@mail-1.com");
+    assert.equal(converted.allowCustomFromPrefix, true);
+
+    // 4. Unified strict email format validation for IMAP and POP3 accounts
+    const invalidEmails = [
+      "mail-1.com",
+      "@mail-1.com",
+      "bad..local@example.com",
+      ".leading@example.com",
+      "user@localhost",
+      "user@-bad.com",
+      `${"a".repeat(60)}@${"b".repeat(50)}.${"c".repeat(50)}.${"d".repeat(50)}.${"e".repeat(50)}.com`,
+    ];
+
+    for (const badEmail of invalidEmails) {
+      for (const proto of ["imap", "pop3"] as const) {
+        const testRes = await service.testAccount({
+          email: badEmail,
+          password: "secret",
+          receiveProtocol: proto,
+          receiveHost: "127.0.0.1",
+          receivePort: pop3.port,
+          receiveSecurity: "none",
+          smtpHost: "127.0.0.1",
+          smtpPort: smtp.port,
+          smtpSecurity: "none",
+        });
+        assert.equal(testRes.ok, false, `Expected testAccount to reject ${proto} email: ${badEmail}`);
+        assert.match(testRes.error ?? "", /Invalid email address/);
+
+        await assert.rejects(
+          () =>
+            service.saveAccount({
+              email: badEmail,
+              password: "secret",
+              receiveProtocol: proto,
+              receiveHost: "127.0.0.1",
+              receivePort: pop3.port,
+              receiveSecurity: "none",
+              smtpHost: "127.0.0.1",
+              smtpPort: smtp.port,
+              smtpSecurity: "none",
+              skipVerify: true,
+            }),
+          /Invalid email address/,
+          `Expected saveAccount to reject ${proto} email: ${badEmail}`,
+        );
+      }
+    }
+
+    service.dispose();
+  } finally {
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("compose per-account prefix isolation and auto-stripping @domain in custom prefix input", () => {
+  const accCustomA = { id: "a", email: "@mail-1.com", allowCustomFromPrefix: true };
+  const accRegularB = { id: "b", email: "regularuser@gmail.com", allowCustomFromPrefix: false };
+  const accCustomC = { id: "c", email: "default@mail-2.com", allowCustomFromPrefix: true };
+  const accCustomD = { id: "d", email: "@mail-3.com", allowCustomFromPrefix: true };
+
+  // Simulate editing prefix on A, switching to regular B, then to C and D, then back to A
+  const savedPrefixes: Record<string, string> = {};
+  savedPrefixes[accCustomA.id] = "sales";
+
+  // Switch A -> B (regular): returns B's localPart, does not write B into savedPrefixes
+  assert.equal(resolveComposePrefixForAccount(accRegularB, savedPrefixes), "regularuser");
+
+  // Switch B -> C (custom with default localPart): gets C's default, NOT B's "regularuser" or A's "sales"
+  assert.equal(resolveComposePrefixForAccount(accCustomC, savedPrefixes), "default");
+
+  // Switch C -> D (domain-only custom): gets "", NOT leaked from B or A
+  assert.equal(resolveComposePrefixForAccount(accCustomD, savedPrefixes), "");
+
+  // Switch back to A: preserves A's custom edited prefix
+  assert.equal(resolveComposePrefixForAccount(accCustomA, savedPrefixes), "sales");
+
+  // Clearing A's prefix explicitly stays cleared when returning to A
+  savedPrefixes[accCustomA.id] = "";
+  assert.equal(resolveComposePrefixForAccount(accCustomA, savedPrefixes), "");
+
+  // Auto-strip @domain when pasting a full matching email address (case-insensitive & trimmed)
+  assert.equal(stripMatchingDomainFromPrefix("a@mail-1.com", "mail-1.com"), "a");
+  assert.equal(stripMatchingDomainFromPrefix("  Alice.Sales@MAIL-1.COM  ", "mail-1.com"), "Alice.Sales");
+  assert.equal(stripMatchingDomainFromPrefix("@mail-1.com", "mail-1.com"), "");
+  assert.equal(stripMatchingDomainFromPrefix("a@other.com", "mail-1.com"), "a@other.com");
+  assert.equal(stripMatchingDomainFromPrefix("a@b@mail-1.com", "mail-1.com"), "a@b@mail-1.com");
+  assert.equal(stripMatchingDomainFromPrefix("support", "mail-1.com"), "support");
+});
+
+test("domain-only draft @domain from.address formats cleanly as *@domain in display and PDF, and omits invalid From header in EML", async () => {
+  // Formatting helpers
+  assert.equal(formatAddressShort({ address: "@mail-1.com" }), "*@mail-1.com");
+  assert.equal(formatAddressShort({ name: "Team", address: "@mail-1.com" }), "Team");
+  assert.equal(formatAddressShort({ address: "alice@mail-1.com" }), "alice");
+
+  assert.equal(formatAddressFull({ address: "@mail-1.com" }), "*@mail-1.com");
+  assert.equal(formatAddressFull({ name: "Team", address: "@mail-1.com" }), "Team <*@mail-1.com>");
+  assert.equal(formatAddressFull({ name: "*@mail-1.com", address: "@mail-1.com" }), "*@mail-1.com");
+  assert.equal(
+    formatAddressFull({ name: "Alice", address: "alice@mail-1.com" }),
+    "Alice <alice@mail-1.com>",
+  );
+
+  // End-to-end draft saved on domain-only SMTP account without prefix
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-domain-draft-"));
+  const smtp = await startMockSmtpServer();
+
+  try {
+    const service = new EmailService({ dataDir: dir });
+    const acc = await service.saveAccount({
+      email: "mail-1.com",
+      password: "secret",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "smtp-relay",
+      allowCustomFromPrefix: true,
+      skipVerify: true,
+    });
+
+    const draft = await service.saveDraft({
+      accountId: acc.id,
+      to: ["dest@example.com"],
+      subject: "Domain Draft Without Prefix",
+      text: "Draft content",
+    });
+    assert.deepEqual(draft.from, { address: "@mail-1.com" });
+
+    const detail = await service.getMessage(acc.id, draft.id);
+
+    // EML export omits invalid From: @mail-1.com header
+    const emlBuf = await synthesizeEmlBuffer(detail);
+    const emlText = emlBuf.toString("utf8");
+    assert.ok(!/^From:/im.test(emlText), `Expected From header to be omitted, got:\n${emlText}`);
+    assert.ok(emlText.includes("To: dest@example.com"));
+    assert.ok(emlText.includes("Subject: Domain Draft Without Prefix"));
+
+    const exportedEml = await service.exportMessage({
+      accountId: acc.id,
+      id: draft.id,
+      format: "eml",
+    });
+    assert.ok(exportedEml.contentBase64);
+    const exportedEmlText = Buffer.from(exportedEml.contentBase64, "base64").toString("utf8");
+    assert.ok(!/^From:\s*@mail-1\.com/im.test(exportedEmlText));
+
+    // HTML export (used by Chromium PDF) displays *@mail-1.com cleanly
+    const exportHtml = buildEmailExportHtml(detail, { locale: "en" });
+    assert.ok(exportHtml.includes("*@mail-1.com"));
+    assert.ok(!exportHtml.includes(">@mail-1.com<"));
+
+    // PDF export (pdf-lib fallback) succeeds cleanly
+    const pdfBuf = await renderEmailPdfBuffer(detail, { locale: "en", renderer: "pdf-lib" });
+    assert.equal(pdfBuf.subarray(0, 5).toString("ascii"), "%PDF-");
+
+    service.dispose();
+  } finally {
+    smtp.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SMTP-only accounts ignore legacy inbox messages in counts and inbox queries while preserving starred sent mail", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-smtp-legacy-inbox-"));
+  const smtp = await startMockSmtpServer();
+  const pop3 = await startMockPop3Server([
+    {
+      uid: "legacy-uid-1",
+      raw: [
+        "From: Legacy Sender <legacy@example.com>",
+        "To: User <user@mail-1.com>",
+        "Subject: Legacy Unread Inbox",
+        "Date: Wed, 16 Dec 2026 10:00:00 +0800",
+        "",
+        "Old inbox message before switching to SMTP-only.",
+      ].join("\r\n"),
+    },
+    {
+      uid: "legacy-uid-2",
+      raw: [
+        "From: Legacy Sender 2 <legacy2@example.com>",
+        "To: User <user@mail-1.com>",
+        "Subject: Legacy Starred Inbox",
+        "Date: Wed, 16 Dec 2026 10:05:00 +0800",
+        "",
+        "Old starred inbox message.",
+      ].join("\r\n"),
+    },
+  ]);
+
+  try {
+    const service = new EmailService({ dataDir: dir });
+
+    // 1. Account 1 starts as POP3, syncs 2 inbox messages, stars one inbox msg and one sent msg, and has a draft
+    const acc1 = await service.saveAccount({
+      email: "user@mail-1.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    await service.syncAccounts({ accountId: acc1.id });
+    const initialInbox = await service.listMessages({ folder: "inbox", accountId: acc1.id });
+    assert.equal(initialInbox.messages.length, 2);
+    assert.equal(initialInbox.counts.inboxTotal, 2);
+    assert.equal(initialInbox.counts.inboxUnread, 2);
+
+    const legacyStarredInbox = initialInbox.messages.find(
+      (m) => m.subject === "Legacy Starred Inbox",
+    )!;
+    await service.updateMessage({
+      accountId: acc1.id,
+      id: legacyStarredInbox.id,
+      read: true,
+      starred: true,
+    });
+
+    const sentMsg = await service.sendEmail({
+      accountId: acc1.id,
+      to: ["dest@example.com"],
+      subject: "Starred Sent Mail",
+      text: "Sent body",
+    });
+    await service.updateMessage({
+      accountId: acc1.id,
+      id: sentMsg.id,
+      starred: true,
+    });
+
+    await service.saveDraft({
+      accountId: acc1.id,
+      to: ["draft@example.com"],
+      subject: "Kept Draft",
+      text: "Draft body",
+    });
+
+    // 2. Account 2 remains a regular POP3 account with 2 unread inbox messages
+    const acc2 = await service.saveAccount({
+      email: "other@mail-2.com",
+      password: "secret123",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: pop3.port,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    await service.syncAccounts({ accountId: acc2.id });
+
+    // 3. Convert Account 1 to SMTP-only (receiveProtocol: "none")
+    await service.saveAccount({
+      id: acc1.id,
+      email: "user@mail-1.com",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      username: "user@mail-1.com",
+      allowCustomFromPrefix: true,
+      skipVerify: true,
+    });
+
+    // computeCountsAndAccounts / getState ignores Account 1's legacy inbox messages
+    const state = await service.getState();
+    const stateAcc1 = state.accounts.find((a) => a.id === acc1.id)!;
+    const stateAcc2 = state.accounts.find((a) => a.id === acc2.id)!;
+    assert.equal(stateAcc1.receiveProtocol, "none");
+    assert.equal(stateAcc1.unreadCount, 0);
+    assert.deepEqual(stateAcc1.folderCounts, {
+      inboxUnread: 0,
+      inboxTotal: 0,
+      starred: 1,
+      sent: 1,
+      drafts: 1,
+      trash: 0,
+    });
+    assert.equal(stateAcc2.folderCounts?.inboxTotal, 2);
+    assert.equal(stateAcc2.folderCounts?.inboxUnread, 2);
+    assert.deepEqual(state.counts, {
+      inboxUnread: 2,
+      inboxTotal: 2,
+      starred: 1,
+      sent: 1,
+      drafts: 1,
+      trash: 0,
+    });
+
+    // Unified inbox query skips SMTP-only account's legacy inbox messages
+    const unifiedInbox = await service.listMessages({ folder: "inbox" });
+    assert.equal(unifiedInbox.total, 2);
+    assert.ok(unifiedInbox.messages.every((m) => m.accountId === acc2.id));
+    assert.equal(unifiedInbox.counts.inboxTotal, 2);
+    assert.equal(unifiedInbox.counts.inboxUnread, 2);
+    assert.equal(unifiedInbox.counts.starred, 1);
+    assert.equal(unifiedInbox.counts.sent, 1);
+    assert.equal(unifiedInbox.counts.drafts, 1);
+
+    // Account-scoped inbox query on SMTP-only account returns empty list & zero inbox counts
+    const smtpInbox = await service.listMessages({ folder: "inbox", accountId: acc1.id });
+    assert.equal(smtpInbox.total, 0);
+    assert.deepEqual(smtpInbox.messages, []);
+    assert.deepEqual(smtpInbox.counts, {
+      inboxUnread: 0,
+      inboxTotal: 0,
+      starred: 1,
+      sent: 1,
+      drafts: 1,
+      trash: 0,
+    });
+
+    // Account-scoped starred query still shows starred sent mail (and excludes hidden legacy inbox mail)
+    const smtpStarred = await service.listMessages({ folder: "starred", accountId: acc1.id });
+    assert.equal(smtpStarred.total, 1);
+    assert.equal(smtpStarred.messages[0]?.id, sentMsg.id);
+    assert.equal(smtpStarred.counts.starred, 1);
+
+    service.dispose();
+  } finally {
+    pop3.server.close();
+    smtp.server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SMTP-only folder landing/starred entry, AccountModal prefix switch preservation, and ComposeModal >254-char validation", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [emailScreenSrc, accountModalSrc, composeModalSrc] = await Promise.all([
+    readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+    readFile(join(rootDir, "client/AccountModal.tsx"), "utf8"),
+    readFile(join(rootDir, "client/ComposeModal.tsx"), "utf8"),
+  ]);
+
+  // Issue 1: EmailScreen preserves starred for SMTP-only accounts, hides Unified inbox when all SMTP-only,
+  // and auto-redirects away from hidden inbox to sent while clearing selection
+  assert.ok(
+    emailScreenSrc.includes('accounts.length > 0 && accounts.every((a) => a.receiveProtocol === "none")'),
+  );
+  assert.ok(emailScreenSrc.includes('FOLDERS.filter((f) => f.id !== "inbox")'));
+  assert.ok(!emailScreenSrc.includes('f.id === "sent" || f.id === "drafts" || f.id === "trash"'));
+  assert.ok(emailScreenSrc.includes('if (folder !== "inbox") return;'));
+  assert.ok(emailScreenSrc.includes('activeAccount?.receiveProtocol === "none"'));
+  assert.ok(emailScreenSrc.includes("selectedAccountId === null && allAccountsSmtpOnly"));
+  assert.ok(emailScreenSrc.includes('setFolder("sent")'));
+
+  // Issue 2: AccountModal does not overwrite allowCustomFromPrefix during typing/domain-only effect,
+  // and resets allowCustomFromPrefix to false on applyPreset("custom")
+  const handleEmailStart = accountModalSrc.indexOf("const handleEmailChange = (val: string) =>");
+  const handleEmailEnd = accountModalSrc.indexOf("const handleProtocolSwitch =");
+  assert.ok(handleEmailStart > 0 && handleEmailEnd > handleEmailStart);
+  const handleEmailBlock = accountModalSrc.slice(handleEmailStart, handleEmailEnd);
+  assert.ok(!handleEmailBlock.includes("setAllowCustomFromPrefix"));
+  assert.ok(!accountModalSrc.includes("if (isDomainOnlySmtp && !allowCustomFromPrefix)"));
+  assert.ok(
+    accountModalSrc.includes(
+      "const effectiveAllowCustomFromPrefix = isDomainOnlySmtp ? true : allowCustomFromPrefix;",
+    ),
+  );
+
+  const customPresetStart = accountModalSrc.indexOf('if (id === "custom") {');
+  const customPresetEnd = accountModalSrc.indexOf("const preset = findPresetById(id);", customPresetStart);
+  assert.ok(customPresetStart > 0 && customPresetEnd > customPresetStart);
+  const customPresetBlock = accountModalSrc.slice(customPresetStart, customPresetEnd);
+  assert.ok(customPresetBlock.includes("setAllowCustomFromPrefix(false)"));
+
+  // Issue 3: ComposeModal validates total address length (<= 254) via isValidCustomFromAddress
+  const longDomain = `${"a".repeat(50)}.${"b".repeat(50)}.${"c".repeat(50)}.${"d".repeat(45)}.com`;
+  assert.equal(longDomain.length, 202);
+  const maxValidPrefix = "p".repeat(51); // 51 + 1 + 202 = 254
+  const overLimitPrefix = "p".repeat(52); // 52 + 1 + 202 = 255 (> 254, yet localPart <= 64)
+  assert.equal(isValidEmailLocalPart(overLimitPrefix), true);
+  assert.equal(isValidCustomFromAddress(`${maxValidPrefix}@${longDomain}`, longDomain), true);
+  assert.equal(isValidCustomFromAddress(`${overLimitPrefix}@${longDomain}`, longDomain), false);
+
+  assert.ok(
+    composeModalSrc.includes("!isValidCustomFromAddress(`${trimmedPrefix}@${currentDomain}`, currentDomain)"),
+  );
+  const resolveStart = composeModalSrc.indexOf("const resolveSubmitFromAddress =");
+  const resolveEnd = composeModalSrc.indexOf("const sendMutation = useMutation", resolveStart);
+  assert.ok(resolveStart > 0 && resolveEnd > resolveStart);
+  const resolveBlock = composeModalSrc.slice(resolveStart, resolveEnd);
+  assert.ok(resolveBlock.includes("isValidCustomFromAddress(candidate, currentDomain)"));
+  assert.ok(resolveBlock.includes('throw new Error(t("compose.invalidFromPrefix"))'));
 });

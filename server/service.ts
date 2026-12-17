@@ -15,8 +15,21 @@ import type {
   OutgoingAttachment,
   StoredFolder,
 } from "../shared/contracts";
-import { buildExportFilename, formatAddressShort, makeSnippet } from "../shared/format";
-import { ACCOUNT_COLORS, classifyMailError, detectConfigForEmail } from "../shared/presets";
+import {
+  buildExportFilename,
+  formatAddressShort,
+  isValidEmailDomain,
+  isValidEmailLocalPart,
+  makeSnippet,
+  normalizeAccountEmailInput,
+  splitEmailAddress,
+} from "../shared/format";
+import {
+  ACCOUNT_COLORS,
+  classifyMailError,
+  detectConfigForEmail,
+  extractEmailDomain,
+} from "../shared/presets";
 import { renderEmailPdfBuffer, synthesizeEmlBuffer, type ExportAttachmentInput } from "./export";
 import {
   deleteImapMessagePermanently,
@@ -30,7 +43,66 @@ import {
 import { parseRawEmail } from "./mime";
 import { Pop3Client, testPop3Connection } from "./pop3";
 import { sendSmtpMail, testSmtpConnection } from "./smtp";
-import { EmailStorage, type DecryptedAccount } from "./storage";
+import { EmailStorage, type DecryptedAccount, type StoredAccountRecord } from "./storage";
+
+export interface ResolvedOutgoingFrom {
+  fromEmail: string;
+  fromName: string;
+  localPart: string;
+  domain: string;
+  isCustomPrefix: boolean;
+}
+
+export function resolveOutgoingFrom(
+  account: Pick<
+    StoredAccountRecord,
+    "name" | "email" | "receiveProtocol" | "allowCustomFromPrefix"
+  >,
+  rawFromAddress?: string,
+): ResolvedOutgoingFrom {
+  const accountEmail = account.email.trim();
+  const accountDomain = extractEmailDomain(accountEmail);
+  if (!isValidEmailDomain(accountDomain)) {
+    throw new Error("Account email domain is invalid");
+  }
+
+  const candidate = rawFromAddress?.trim() || accountEmail;
+  if (/[\r\n]/.test(candidate)) {
+    throw new Error("Invalid sender address");
+  }
+
+  const parts = splitEmailAddress(candidate);
+  if (!parts || !parts.localPart) {
+    throw new Error("Sender prefix is required");
+  }
+
+  const isSameAsAccount = candidate.toLowerCase() === accountEmail.toLowerCase();
+  if (!isSameAsAccount) {
+    if (!account.allowCustomFromPrefix) {
+      throw new Error("Custom sender prefix is not enabled for this account");
+    }
+    if (parts.domain !== accountDomain) {
+      throw new Error(`Sender domain must match ${accountDomain}`);
+    }
+    if (!isValidEmailLocalPart(parts.localPart) || candidate.length > 254) {
+      throw new Error("Invalid sender prefix");
+    }
+  } else if (!isValidEmailLocalPart(parts.localPart) || candidate.length > 254) {
+    throw new Error("Invalid sender address");
+  }
+
+  const fromEmail = `${parts.localPart}@${parts.domain}`;
+  // Send bare email address (e.g. a@mail-1.com) without display name for custom prefixes
+  // and SMTP-only accounts.
+  const sendBare = !isSameAsAccount || account.receiveProtocol === "none";
+  return {
+    fromEmail,
+    fromName: sendBare ? "" : account.name,
+    localPart: parts.localPart,
+    domain: parts.domain,
+    isCustomPrefix: !isSameAsAccount,
+  };
+}
 
 export type EmailEvent = {
   type: "updated" | "syncStart" | "syncEnd" | "newMail";
@@ -482,32 +554,98 @@ export class EmailService {
       };
     }
 
-    const username = input.username?.trim() || input.email.trim();
-    let receiveOk = false;
+    const existing = input.id
+      ? (await this.storage.listStoredAccounts()).find((a) => a.id === input.id)
+      : undefined;
+    const isSmtpOnly = input.receiveProtocol === "none";
+    const normalizedEmail = normalizeAccountEmailInput(input.email, input.receiveProtocol);
+    const emailParts = splitEmailAddress(normalizedEmail);
+    const hasValidDomain = Boolean(
+      emailParts && isValidEmailDomain(emailParts.domain) && normalizedEmail.length <= 254,
+    );
+    if (isSmtpOnly) {
+      if (!hasValidDomain) {
+        return {
+          ok: false,
+          receiveOk: true,
+          smtpOk: false,
+          errorCode: "unknown",
+          error: "Invalid sender domain or email address",
+        };
+      }
+      if (emailParts?.localPart && !isValidEmailLocalPart(emailParts.localPart)) {
+        return {
+          ok: false,
+          receiveOk: true,
+          smtpOk: false,
+          errorCode: "unknown",
+          error: "Invalid sender prefix",
+        };
+      }
+      const effectiveAllowCustomFromPrefix =
+        input.allowCustomFromPrefix ?? existing?.allowCustomFromPrefix ?? true;
+      if (!emailParts?.localPart && !effectiveAllowCustomFromPrefix) {
+        return {
+          ok: false,
+          receiveOk: true,
+          smtpOk: false,
+          errorCode: "unknown",
+          error: "Custom sender prefix is required for domain-only SMTP accounts",
+        };
+      }
+    } else if (
+      !hasValidDomain ||
+      !emailParts?.localPart ||
+      !isValidEmailLocalPart(emailParts.localPart)
+    ) {
+      return {
+        ok: false,
+        receiveOk: false,
+        smtpOk: false,
+        errorCode: "unknown",
+        error: "Invalid email address",
+      };
+    }
+
+    const fallbackUser = emailParts?.localPart ? normalizedEmail : "";
+    const username = input.username?.trim() || fallbackUser;
+    if (!username) {
+      return {
+        ok: false,
+        receiveOk: input.receiveProtocol === "none",
+        smtpOk: false,
+        errorCode: "auth_failed",
+        error: "SMTP username is required",
+      };
+    }
+
+    let receiveOk = input.receiveProtocol === "none";
     let smtpOk = false;
     let firstError = "";
 
-    try {
-      if (input.receiveProtocol === "pop3") {
-        await testPop3Connection({
-          host: input.receiveHost,
-          port: input.receivePort,
-          security: input.receiveSecurity,
-          username,
-          password,
-        });
-      } else {
-        await testImapConnection({
-          host: input.receiveHost,
-          port: input.receivePort,
-          security: input.receiveSecurity,
-          username,
-          password,
-        });
+    if (input.receiveProtocol !== "none") {
+      try {
+        if (input.receiveProtocol === "pop3") {
+          await testPop3Connection({
+            host: input.receiveHost,
+            port: input.receivePort,
+            security: input.receiveSecurity,
+            username,
+            password,
+          });
+        } else {
+          await testImapConnection({
+            host: input.receiveHost,
+            port: input.receivePort,
+            security: input.receiveSecurity,
+            username,
+            password,
+          });
+        }
+        receiveOk = true;
+      } catch (err) {
+        firstError = errorMessage(err);
       }
-      receiveOk = true;
-    } catch (err) {
-      firstError = errorMessage(err);
     }
 
     try {
@@ -529,7 +667,7 @@ export class EmailService {
       return { ok: true, receiveOk: true, smtpOk: true };
     }
 
-    const presetId = input.presetId || detectConfigForEmail(input.email)?.presetId;
+    const presetId = input.presetId || detectConfigForEmail(normalizedEmail)?.presetId;
     return {
       ok: false,
       receiveOk,
@@ -553,39 +691,78 @@ export class EmailService {
       throw new Error("Password is required");
     }
     const id = existing?.id ?? randomUUID();
-    const email = input.email.trim();
-    const detected = detectConfigForEmail(email, input.receiveProtocol);
-    const defaultName = email.split("@")[0] || email;
+    const isSmtpOnly = input.receiveProtocol === "none";
+    const email = normalizeAccountEmailInput(input.email, input.receiveProtocol);
+    const emailParts = splitEmailAddress(email);
+    const hasValidDomain = Boolean(
+      emailParts && isValidEmailDomain(emailParts.domain) && email.length <= 254,
+    );
+    if (isSmtpOnly) {
+      if (!hasValidDomain) {
+        throw new Error("Invalid sender domain or email address");
+      }
+      if (emailParts?.localPart && !isValidEmailLocalPart(emailParts.localPart)) {
+        throw new Error("Invalid sender prefix");
+      }
+    } else if (
+      !hasValidDomain ||
+      !emailParts?.localPart ||
+      !isValidEmailLocalPart(emailParts.localPart)
+    ) {
+      throw new Error("Invalid email address");
+    }
+    const username = input.username?.trim() || (emailParts?.localPart ? email : "");
+    if (!username) {
+      throw new Error("SMTP username is required");
+    }
+    const detected = isSmtpOnly ? null : detectConfigForEmail(email, input.receiveProtocol);
+    const defaultName = isSmtpOnly
+      ? emailParts?.domain || email
+      : email.split("@")[0] || email;
     const color =
       input.color ||
       existing?.color ||
       detected?.color ||
       ACCOUNT_COLORS[existingList.length % ACCOUNT_COLORS.length];
 
+    const allowCustomFromPrefix =
+      input.allowCustomFromPrefix ??
+      existing?.allowCustomFromPrefix ??
+      (isSmtpOnly ? true : false);
+    if (isSmtpOnly && !emailParts?.localPart && !allowCustomFromPrefix) {
+      throw new Error("Custom sender prefix is required for domain-only SMTP accounts");
+    }
+    const domainChanged =
+      Boolean(existing) && extractEmailDomain(existing!.email) !== extractEmailDomain(email);
+
     await this.storage.saveAccount({
       id,
       name: input.name?.trim() || existing?.name || defaultName,
       email,
       color,
-      presetId: input.presetId || detected?.presetId || "custom",
+      presetId: isSmtpOnly ? "custom" : input.presetId || detected?.presetId || "custom",
       receiveProtocol: input.receiveProtocol,
-      receiveHost: input.receiveHost.trim(),
-      receivePort: input.receivePort,
-      receiveSecurity: input.receiveSecurity,
+      receiveHost: isSmtpOnly ? "" : input.receiveHost.trim(),
+      receivePort: isSmtpOnly ? 0 : input.receivePort,
+      receiveSecurity: isSmtpOnly ? "none" : input.receiveSecurity,
       smtpHost: input.smtpHost.trim(),
       smtpPort: input.smtpPort,
       smtpSecurity: input.smtpSecurity,
-      username: input.username?.trim() || email,
+      username,
       password: input.password,
-      lastSyncAt: existing?.lastSyncAt ?? null,
+      allowCustomFromPrefix,
+      recentFromPrefixes: domainChanged ? [] : existing?.recentFromPrefixes,
+      lastSyncAt: isSmtpOnly ? null : (existing?.lastSyncAt ?? null),
       lastError: null,
       createdAt: existing?.createdAt ?? new Date().toISOString(),
     });
 
     this.emit({ type: "updated", accountId: id });
 
-    // Kick off initial sync in the background so saving feels instantaneous.
-    void this.syncAccounts({ accountId: id, notify: false }).catch(() => {});
+    // Kick off initial sync in the background for accounts with an incoming server.
+    if (!isSmtpOnly) {
+      void this.syncAccounts({ accountId: id, notify: false }).catch(() => {});
+    }
 
     const state = await this.storage.computeCountsAndAccounts();
     const saved = state.accounts.find((a) => a.id === id);
@@ -609,9 +786,9 @@ export class EmailService {
     errors: Array<{ accountId: string; error: string }>;
   }> {
     const accounts = await this.storage.listDecryptedAccounts();
-    const targets = options?.accountId
-      ? accounts.filter((a) => a.id === options.accountId)
-      : accounts;
+    const targets = (
+      options?.accountId ? accounts.filter((a) => a.id === options.accountId) : accounts
+    ).filter((a) => a.receiveProtocol !== "none");
 
     let synced = 0;
     let totalNew = 0;
@@ -1163,6 +1340,7 @@ export class EmailService {
 
   async sendEmail(input: {
     accountId: string;
+    fromAddress?: string;
     to: string[];
     cc?: string[];
     bcc?: string[];
@@ -1180,6 +1358,8 @@ export class EmailService {
     if (!account) {
       throw new Error("Account not found");
     }
+
+    const resolvedFrom = resolveOutgoingFrom(account, input.fromAddress);
 
     const draftOwnerId = input.draftAccountId ?? account.id;
     const draftAttachments: OutgoingAttachment[] = [];
@@ -1216,8 +1396,8 @@ export class EmailService {
         password: account.password,
       },
       {
-        fromName: account.name,
-        fromEmail: account.email,
+        fromName: resolvedFrom.fromName,
+        fromEmail: resolvedFrom.fromEmail,
         to: input.to,
         cc: input.cc,
         bcc: input.bcc,
@@ -1251,7 +1431,9 @@ export class EmailService {
       folder: "sent",
       messageId,
       subject: input.subject.trim(),
-      from: { name: account.name, address: account.email },
+      from: resolvedFrom.fromName
+        ? { name: resolvedFrom.fromName, address: resolvedFrom.fromEmail }
+        : { address: resolvedFrom.fromEmail },
       to: input.to.map(parseSimpleAddress),
       cc: input.cc && input.cc.length > 0 ? input.cc.map(parseSimpleAddress) : undefined,
       date: now,
@@ -1301,6 +1483,10 @@ export class EmailService {
       await this.storage.removeMessageArtifacts(draftOwnerId, input.draftId);
     }
 
+    if (account.allowCustomFromPrefix && resolvedFrom.localPart) {
+      await this.storage.recordRecentFromPrefix(account.id, resolvedFrom.localPart).catch(() => {});
+    }
+
     this.emit({ type: "updated", accountId: account.id });
     return summary;
   }
@@ -1309,6 +1495,7 @@ export class EmailService {
     id?: string;
     accountId: string;
     previousAccountId?: string;
+    fromAddress?: string;
     to: string[];
     cc?: string[];
     bcc?: string[];
@@ -1323,6 +1510,17 @@ export class EmailService {
     const account = accounts.find((a) => a.id === input.accountId);
     if (!account) {
       throw new Error("Account not found");
+    }
+
+    let draftFrom: EmailAddress =
+      account.receiveProtocol === "none"
+        ? { address: account.email }
+        : { name: account.name, address: account.email };
+    if (input.fromAddress?.trim()) {
+      const resolved = resolveOutgoingFrom(account, input.fromAddress);
+      draftFrom = resolved.fromName
+        ? { name: resolved.fromName, address: resolved.fromEmail }
+        : { address: resolved.fromEmail };
     }
 
     const id = input.id?.startsWith("local:draft:") ? input.id : `local:draft:${randomUUID()}`;
@@ -1368,7 +1566,7 @@ export class EmailService {
       accountId: account.id,
       folder: "drafts",
       subject: input.subject.trim(),
-      from: { name: account.name, address: account.email },
+      from: draftFrom,
       to: input.to.map(parseSimpleAddress),
       cc: input.cc && input.cc.length > 0 ? input.cc.map(parseSimpleAddress) : undefined,
       date: now,

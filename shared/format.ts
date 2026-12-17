@@ -1,19 +1,215 @@
-import type { EmailAddress, ExportFormat } from "./contracts";
+import type { EmailAddress, ExportFormat, ReceiveProtocol } from "./contracts";
+
+const EMAIL_LOCAL_PART_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/;
+const EMAIL_DOMAIN_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+export function splitEmailAddress(raw: string): { localPart: string; domain: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) return null;
+  const at = trimmed.indexOf("@");
+  if (at < 0 || at !== trimmed.lastIndexOf("@")) return null;
+  const localPart = trimmed.slice(0, at);
+  const domain = trimmed.slice(at + 1).toLowerCase();
+  if (!domain) return null;
+  return { localPart, domain };
+}
+
+export function isValidEmailDomain(domain: string): boolean {
+  const trimmed = domain.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 253) return false;
+  return EMAIL_DOMAIN_RE.test(trimmed);
+}
+
+export function isValidEmailLocalPart(localPart: string): boolean {
+  if (!localPart || localPart.length > 64) return false;
+  if (/[\r\n\s]/.test(localPart)) return false;
+  if (localPart.startsWith(".") || localPart.endsWith(".") || localPart.includes("..")) {
+    return false;
+  }
+  return EMAIL_LOCAL_PART_RE.test(localPart);
+}
+
+export function isValidCustomFromAddress(address: string, allowedDomain: string): boolean {
+  const trimmed = address.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  const parts = splitEmailAddress(trimmed);
+  if (!parts) return false;
+  const normalizedAllowed = allowedDomain.trim().toLowerCase();
+  if (!normalizedAllowed || parts.domain !== normalizedAllowed) return false;
+  return isValidEmailLocalPart(parts.localPart) && isValidEmailDomain(parts.domain);
+}
+
+export function normalizeAccountEmailInput(
+  raw: string,
+  receiveProtocol: ReceiveProtocol,
+): string {
+  const trimmed = raw.trim();
+  if (receiveProtocol === "none") {
+    if (!trimmed.includes("@") && isValidEmailDomain(trimmed)) {
+      return `@${trimmed.toLowerCase()}`;
+    }
+    const parts = splitEmailAddress(trimmed);
+    if (parts && isValidEmailDomain(parts.domain)) {
+      return `${parts.localPart}@${parts.domain}`;
+    }
+  }
+  return trimmed;
+}
+
+export function formatAccountDisplayLabel(account: {
+  name?: string;
+  email: string;
+}): string {
+  const trimmedName = account.name?.trim();
+  if (trimmedName) return trimmedName;
+  const trimmedEmail = account.email.trim();
+  return trimmedEmail.startsWith("@") ? trimmedEmail.slice(1) : trimmedEmail;
+}
+
+export function formatAccountEmailLabel(email: string): string {
+  const trimmed = email.trim();
+  return trimmed.startsWith("@") ? `*${trimmed}` : trimmed;
+}
+
+export function stripMatchingDomainFromPrefix(raw: string, domain: string): string {
+  const normalizedDomain = domain.trim().toLowerCase();
+  if (!normalizedDomain) return raw;
+  const trimmed = raw.trim();
+  const parts = splitEmailAddress(trimmed);
+  if (parts && parts.domain === normalizedDomain) {
+    return parts.localPart;
+  }
+  return raw;
+}
+
+export function resolveComposePrefixForAccount(
+  account: { id: string; email: string; allowCustomFromPrefix?: boolean },
+  savedPrefixes: Readonly<Record<string, string>>,
+): string {
+  if (
+    account.allowCustomFromPrefix &&
+    Object.prototype.hasOwnProperty.call(savedPrefixes, account.id)
+  ) {
+    return savedPrefixes[account.id];
+  }
+  return splitEmailAddress(account.email)?.localPart ?? "";
+}
+
+export interface SmartReplyFromResult {
+  accountId: string;
+  fromAddress?: string;
+}
+
+export function resolveSmartReplyFrom(
+  msg: {
+    accountId: string;
+    folder: string;
+    from: EmailAddress;
+    to: readonly EmailAddress[];
+    cc?: readonly EmailAddress[];
+  },
+  accounts: readonly {
+    id: string;
+    email: string;
+    allowCustomFromPrefix?: boolean;
+  }[],
+): SmartReplyFromResult {
+  const owning = accounts.find((a) => a.id === msg.accountId);
+  const owningParts = owning ? splitEmailAddress(owning.email) : null;
+
+  const findMatchForAccount = (
+    acc: { id: string; email: string; allowCustomFromPrefix?: boolean },
+    candidates: readonly EmailAddress[],
+  ): string | null => {
+    if (!acc.allowCustomFromPrefix) return null;
+    const accParts = splitEmailAddress(acc.email);
+    if (!accParts || !isValidEmailDomain(accParts.domain)) return null;
+    for (const candidate of candidates) {
+      const addr = candidate.address.trim();
+      if (isValidCustomFromAddress(addr, accParts.domain)) {
+        return addr;
+      }
+    }
+    return null;
+  };
+
+  // Replying to our own sent message: preserve the custom sender address used when sending it.
+  if (msg.folder === "sent") {
+    const sentFrom = msg.from.address.trim();
+    if (owning && owningParts && isValidCustomFromAddress(sentFrom, owningParts.domain)) {
+      return {
+        accountId: owning.id,
+        fromAddress:
+          owning.allowCustomFromPrefix || sentFrom.toLowerCase() === owning.email.toLowerCase()
+            ? sentFrom
+            : undefined,
+      };
+    }
+    return { accountId: msg.accountId };
+  }
+
+  const toCandidates = msg.to ?? [];
+  const ccCandidates = msg.cc ?? [];
+
+  // 1. Prefer matching the owning account's own custom-prefix domain (e.g., catch-all inbox).
+  if (owning?.allowCustomFromPrefix) {
+    const matched =
+      findMatchForAccount(owning, toCandidates) ?? findMatchForAccount(owning, ccCandidates);
+    if (matched) {
+      return { accountId: owning.id, fromAddress: matched };
+    }
+  }
+
+  // 2. If the message was forwarded into another inbox (e.g., *@mail-1.com -> Gmail),
+  // match any configured custom-prefix account whose domain appears in To/Cc,
+  // unless the owning account's exact email was directly addressed in To.
+  const owningEmailLower = owningParts?.localPart ? owning!.email.trim().toLowerCase() : null;
+  const toHasExactOwning = Boolean(
+    owningEmailLower &&
+      toCandidates.some((c) => c.address.trim().toLowerCase() === owningEmailLower),
+  );
+
+  if (!toHasExactOwning) {
+    for (const acc of accounts) {
+      if (acc.id === msg.accountId || !acc.allowCustomFromPrefix) continue;
+      const matched = findMatchForAccount(acc, toCandidates);
+      if (matched) {
+        return { accountId: acc.id, fromAddress: matched };
+      }
+    }
+    for (const acc of accounts) {
+      if (acc.id === msg.accountId || !acc.allowCustomFromPrefix) continue;
+      const matched = findMatchForAccount(acc, ccCandidates);
+      if (matched) {
+        return { accountId: acc.id, fromAddress: matched };
+      }
+    }
+  }
+
+  return { accountId: msg.accountId };
+}
 
 export function formatAddressShort(addr: EmailAddress): string {
   const name = addr.name?.trim();
   if (name) return name;
   const email = addr.address.trim();
+  if (email.startsWith("@")) return formatAccountEmailLabel(email);
   const at = email.indexOf("@");
   return at > 0 ? email.slice(0, at) : email;
 }
 
 export function formatAddressFull(addr: EmailAddress): string {
+  const displayAddress = formatAccountEmailLabel(addr.address);
   const name = addr.name?.trim();
-  if (name && name.toLowerCase() !== addr.address.trim().toLowerCase()) {
-    return `${name} <${addr.address}>`;
+  if (
+    name &&
+    name.toLowerCase() !== addr.address.trim().toLowerCase() &&
+    name.toLowerCase() !== displayAddress.toLowerCase()
+  ) {
+    return `${name} <${displayAddress}>`;
   }
-  return addr.address;
+  return displayAddress;
 }
 
 export function parseRecipientInput(raw: string): string[] {
@@ -144,12 +340,20 @@ export function resolveReplyRecipients(
     to: EmailAddress[];
     cc?: EmailAddress[];
   },
-  options: { selfAddress?: string; all: boolean },
+  options: { selfAddress?: string; selfAddresses?: readonly string[]; all: boolean },
 ): { to: string[]; cc: string[] } {
-  const selfAddr = options.selfAddress?.trim().toLowerCase() || undefined;
+  const selfSet = new Set<string>();
+  const addSelf = (addr?: string) => {
+    const normalized = addr?.trim().toLowerCase();
+    if (normalized) selfSet.add(normalized);
+  };
+  addSelf(options.selfAddress);
+  for (const addr of options.selfAddresses ?? []) {
+    addSelf(addr);
+  }
+
   const isFromSelf =
-    msg.folder === "sent" ||
-    (Boolean(selfAddr) && msg.from.address.toLowerCase() === selfAddr);
+    msg.folder === "sent" || selfSet.has(msg.from.address.trim().toLowerCase());
   const replyTargets =
     msg.replyTo && msg.replyTo.length > 0
       ? msg.replyTo.map((r) => r.address)
@@ -174,7 +378,7 @@ export function resolveReplyRecipients(
   const cc: string[] = [];
   if (options.all) {
     const seen = new Set<string>(toSeen);
-    if (selfAddr) {
+    for (const selfAddr of selfSet) {
       seen.add(selfAddr);
     }
     for (const recipient of [...msg.to, ...(msg.cc ?? [])]) {

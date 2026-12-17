@@ -13,6 +13,7 @@ import {
   type MessageDetail,
 } from "../shared/contracts";
 import {
+  formatAccountEmailLabel,
   formatAddressFull,
   formatAddressShort,
   formatFileSize,
@@ -817,7 +818,7 @@ export function MailDetail({
                   {formatAddressShort(message.from)}
                 </Text>
                 {message.from.address &&
-                  message.from.address.toLowerCase() !==
+                  formatAccountEmailLabel(message.from.address).toLowerCase() !==
                     formatAddressShort(message.from).toLowerCase() && (
                     <Text
                       selectable
@@ -829,7 +830,7 @@ export function MailDetail({
                         minWidth: 0,
                       }}
                     >
-                      {`<${message.from.address}>`}
+                      {`<${formatAccountEmailLabel(message.from.address)}>`}
                     </Text>
                   )}
               </View>

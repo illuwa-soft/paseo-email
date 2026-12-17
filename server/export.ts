@@ -333,10 +333,23 @@ function escapeHtml(input: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function toNodemailerAddress(addr: EmailAddress): { name: string; address: string } | string {
+type NodemailerAddress = { name: string; address: string } | string;
+
+function toNodemailerAddress(addr: EmailAddress): NodemailerAddress | undefined {
   const name = addr.name ? stripCrLf(addr.name).trim() : "";
   const address = stripCrLf(addr.address).trim();
+  if (!address || address.startsWith("@")) return undefined;
   return name ? { name, address } : address;
+}
+
+function toNodemailerAddressList(
+  addrs?: readonly EmailAddress[],
+): NodemailerAddress[] | undefined {
+  if (!addrs || addrs.length === 0) return undefined;
+  const mapped = addrs
+    .map(toNodemailerAddress)
+    .filter((entry): entry is NodemailerAddress => entry !== undefined);
+  return mapped.length > 0 ? mapped : undefined;
 }
 
 export async function synthesizeEmlBuffer(
@@ -360,10 +373,10 @@ export async function synthesizeEmlBuffer(
 
   const compiled = await composer.sendMail({
     from: toNodemailerAddress(detail.from),
-    replyTo: detail.replyTo && detail.replyTo.length > 0 ? detail.replyTo.map(toNodemailerAddress) : undefined,
-    to: detail.to.length > 0 ? detail.to.map(toNodemailerAddress) : undefined,
-    cc: detail.cc && detail.cc.length > 0 ? detail.cc.map(toNodemailerAddress) : undefined,
-    bcc: detail.bcc && detail.bcc.length > 0 ? detail.bcc.map(toNodemailerAddress) : undefined,
+    replyTo: toNodemailerAddressList(detail.replyTo),
+    to: toNodemailerAddressList(detail.to),
+    cc: toNodemailerAddressList(detail.cc),
+    bcc: toNodemailerAddressList(detail.bcc),
     subject: stripCrLf(detail.subject),
     date: validDate,
     messageId,

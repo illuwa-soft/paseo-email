@@ -33,10 +33,12 @@ import {
   buildForwardSubject,
   buildQuotedBody,
   buildReplySubject,
+  formatAccountDisplayLabel,
   formatAddressFull,
   formatAddressShort,
   formatShortDate,
   resolveReplyRecipients,
+  resolveSmartReplyFrom,
 } from "../shared/format";
 import { AccountModal } from "./AccountModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
@@ -900,6 +902,21 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     () => (selectedAccountId ? accounts.find((a) => a.id === selectedAccountId) ?? null : null),
     [accounts, selectedAccountId],
   );
+  const allAccountsSmtpOnly = useMemo(
+    () => accounts.length > 0 && accounts.every((a) => a.receiveProtocol === "none"),
+    [accounts],
+  );
+
+  useEffect(() => {
+    if (folder !== "inbox") return;
+    if (
+      activeAccount?.receiveProtocol === "none" ||
+      (selectedAccountId === null && allAccountsSmtpOnly)
+    ) {
+      setFolder("sent");
+      updateSelectedMessageRef(null);
+    }
+  }, [folder, activeAccount, selectedAccountId, allAccountsSmtpOnly, updateSelectedMessageRef]);
   const activeCounts = useMemo<FolderCounts>(() => {
     if (selectedAccountId === null) {
       return stateQuery.data?.counts ?? messagesQuery.data?.counts ?? EMPTY_COUNTS;
@@ -1342,6 +1359,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         openComposeModal({
           mode: "draft",
           accountId: message.accountId,
+          fromAddress: message.from.address,
           draftId: message.id,
           to: message.to.map((a) => a.address).join(", "),
           cc: (message.cc ?? []).map((a) => a.address).join(", "),
@@ -1383,9 +1401,17 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const handleReply = useCallback(
     (msg: MessageDetail, all: boolean) => {
-      const account = accounts.find((a) => a.id === msg.accountId);
+      const owningAccount = accounts.find((a) => a.id === msg.accountId);
+      const smartFrom = resolveSmartReplyFrom(msg, accounts);
+      const matchedAccount = accounts.find((a) => a.id === smartFrom.accountId);
+      const selfAddresses = [
+        owningAccount?.email,
+        matchedAccount?.email,
+        smartFrom.fromAddress,
+      ].filter((addr): addr is string => Boolean(addr && !addr.startsWith("@")));
+
       const { to: toList, cc: ccList } = resolveReplyRecipients(msg, {
-        selfAddress: account?.email,
+        selfAddresses,
         all,
       });
 
@@ -1396,7 +1422,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
       openComposeModal({
         mode: all ? "replyAll" : "reply",
-        accountId: msg.accountId,
+        accountId: smartFrom.accountId,
+        fromAddress: smartFrom.fromAddress,
         to: toList.join(", "),
         cc: ccList.join(", "),
         subject: buildReplySubject(msg.subject),
@@ -1410,6 +1437,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const handleForward = useCallback(
     (msg: MessageDetail) => {
+      const smartFrom = resolveSmartReplyFrom(msg, accounts);
       const headerLines = [
         "----------",
         `${t("mail.from")}: ${formatAddressFull(msg.from)}`,
@@ -1426,12 +1454,13 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
       openComposeModal({
         mode: "forward",
-        accountId: msg.accountId,
+        accountId: smartFrom.accountId,
+        fromAddress: smartFrom.fromAddress,
         subject: buildForwardSubject(msg.subject),
         text: `\n\n${header}`,
       });
     },
-    [openComposeModal, t],
+    [accounts, openComposeModal, t],
   );
 
   const handleEditDraft = useCallback(
@@ -1439,6 +1468,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       openComposeModal({
         mode: "draft",
         accountId: msg.accountId,
+        fromAddress: msg.from.address,
         draftId: msg.id,
         to: msg.to.map((a) => a.address).join(", "),
         cc: (msg.cc ?? []).map((a) => a.address).join(", "),
@@ -1665,7 +1695,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
               >
                 {t("app.allAccounts")}
               </Text>
-              {!unifiedExpanded && globalCounts.inboxUnread > 0 && (
+              {!unifiedExpanded && !allAccountsSmtpOnly && globalCounts.inboxUnread > 0 && (
                 <View style={[styles.countBadge, { backgroundColor: theme.colors.accent }]}>
                   <Text
                     style={{
@@ -1681,7 +1711,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             </Pressable>
 
             {unifiedExpanded &&
-              FOLDERS.map((item) =>
+              (allAccountsSmtpOnly ? FOLDERS.filter((f) => f.id !== "inbox") : FOLDERS).map((item) =>
                 renderFolderTreeRow(item, null, badgeForFolder(globalCounts, item.id), true, inDrawer),
               )}
           </View>
@@ -1690,6 +1720,10 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         {/* Account Folder Trees */}
         {accounts.map((acc) => {
           const isCollapsed = Boolean(collapsedAccountIds[acc.id]);
+          const isSmtpOnly = acc.receiveProtocol === "none";
+          const accountFolders = isSmtpOnly
+            ? FOLDERS.filter((f) => f.id !== "inbox")
+            : FOLDERS;
           const accCounts = acc.folderCounts ?? {
             ...EMPTY_COUNTS,
             inboxUnread: acc.unreadCount,
@@ -1722,8 +1756,27 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                     color: theme.colors.foreground,
                   }}
                 >
-                  {acc.name || acc.email}
+                  {formatAccountDisplayLabel(acc)}
                 </Text>
+
+                {isSmtpOnly && (
+                  <View
+                    style={[
+                      styles.smtpBadge,
+                      { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 9,
+                        fontWeight: "700",
+                        color: theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {t("account.smtpOnlyTag")}
+                    </Text>
+                  </View>
+                )}
 
                 {acc.lastError ? (
                   <Pressable
@@ -1737,7 +1790,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                   >
                     <Icon name="AlertCircle" size={13} color={theme.colors.statusWarning} />
                   </Pressable>
-                ) : isCollapsed && accCounts.inboxUnread > 0 ? (
+                ) : !isSmtpOnly && isCollapsed && accCounts.inboxUnread > 0 ? (
                   <View style={[styles.countBadge, { backgroundColor: theme.colors.accent }]}>
                     <Text
                       style={{
@@ -1765,7 +1818,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
               </Pressable>
 
               {!isCollapsed &&
-                FOLDERS.map((item) =>
+                accountFolders.map((item) =>
                   renderFolderTreeRow(item, acc.id, badgeForFolder(accCounts, item.id), true, inDrawer),
                 )}
             </View>
@@ -2339,7 +2392,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                     flexShrink: 1,
                   }}
                 >
-                  · {activeAccount.name || activeAccount.email}
+                  · {formatAccountDisplayLabel(activeAccount)}
                 </Text>
               )}
               <Text
@@ -2899,7 +2952,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       const statusText = isSyncing
         ? t("app.syncing")
         : accountsWithError.length > 0
-          ? `${t("app.syncIssue")}: ${accountsWithError[0].name || accountsWithError[0].email}`
+          ? `${t("app.syncIssue")}: ${formatAccountDisplayLabel(accountsWithError[0])}`
           : lastSyncAt
             ? `${t("app.lastSynced")} ${formatShortDate(lastSyncAt, locale)}`
             : t("app.onlineReady");
@@ -3318,6 +3371,12 @@ const styles = StyleSheet.create({
   },
   treeRowIndented: {
     paddingLeft: 24,
+  },
+  smtpBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 3,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   countBadge: {
     minWidth: 20,

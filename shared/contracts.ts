@@ -1,7 +1,7 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const ReceiveProtocolSchema = z.enum(["imap", "pop3"]);
+export const ReceiveProtocolSchema = z.enum(["imap", "pop3", "none"]);
 export const SecurityModeSchema = z.enum(["tls", "starttls", "none"]);
 export const FolderIdSchema = z.enum(["inbox", "starred", "sent", "drafts", "trash"]);
 export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
@@ -49,12 +49,14 @@ export const AccountPublicSchema = z.object({
   presetId: z.string(),
   receiveProtocol: ReceiveProtocolSchema,
   receiveHost: z.string(),
-  receivePort: z.number().int().positive(),
+  receivePort: z.number().int().nonnegative(),
   receiveSecurity: SecurityModeSchema,
   smtpHost: z.string(),
   smtpPort: z.number().int().positive(),
   smtpSecurity: SecurityModeSchema,
   username: z.string(),
+  allowCustomFromPrefix: z.boolean().default(false),
+  recentFromPrefixes: z.array(z.string()).default([]),
   lastSyncAt: z.string().nullable(),
   lastError: z.string().nullable(),
   unreadCount: z.number().int().nonnegative(),
@@ -63,23 +65,43 @@ export const AccountPublicSchema = z.object({
 });
 export type AccountPublic = z.infer<typeof AccountPublicSchema>;
 
-export const AccountInputSchema = z.object({
-  id: SafeAccountIdSchema.optional(),
-  name: z.string().optional(),
-  email: z.string().trim().min(3),
-  password: z.string().optional(),
-  color: z.string().optional(),
-  presetId: z.string().optional(),
-  receiveProtocol: ReceiveProtocolSchema.default("imap"),
-  receiveHost: z.string().trim().min(1),
-  receivePort: z.number().int().min(1).max(65535),
-  receiveSecurity: SecurityModeSchema.default("tls"),
-  smtpHost: z.string().trim().min(1),
-  smtpPort: z.number().int().min(1).max(65535),
-  smtpSecurity: SecurityModeSchema.default("tls"),
-  username: z.string().trim().optional(),
-  skipVerify: z.boolean().optional(),
-});
+export const AccountInputSchema = z
+  .object({
+    id: SafeAccountIdSchema.optional(),
+    name: z.string().optional(),
+    email: z.string().trim().min(3),
+    password: z.string().optional(),
+    color: z.string().optional(),
+    presetId: z.string().optional(),
+    receiveProtocol: ReceiveProtocolSchema.default("imap"),
+    receiveHost: z.string().trim().default(""),
+    receivePort: z.number().int().min(0).max(65535).default(0),
+    receiveSecurity: SecurityModeSchema.default("tls"),
+    smtpHost: z.string().trim().min(1),
+    smtpPort: z.number().int().min(1).max(65535),
+    smtpSecurity: SecurityModeSchema.default("tls"),
+    username: z.string().trim().optional(),
+    allowCustomFromPrefix: z.boolean().optional(),
+    skipVerify: z.boolean().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.receiveProtocol !== "none") {
+      if (val.receiveHost.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["receiveHost"],
+          message: "Incoming server host is required",
+        });
+      }
+      if (val.receivePort < 1 || val.receivePort > 65535) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["receivePort"],
+          message: "Incoming server port must be between 1 and 65535",
+        });
+      }
+    }
+  });
 export type AccountInput = z.infer<typeof AccountInputSchema>;
 
 export const AttachmentMetaSchema = z.object({
@@ -287,6 +309,7 @@ export const sendEmailRpc = defineRpc({
   name: "email.send",
   input: z.object({
     accountId: SafeAccountIdSchema,
+    fromAddress: z.string().trim().optional(),
     to: z.array(z.string().trim().min(1)).min(1),
     cc: z.array(z.string().trim().min(1)).optional(),
     bcc: z.array(z.string().trim().min(1)).optional(),
@@ -311,6 +334,7 @@ export const saveDraftRpc = defineRpc({
     id: z.string().optional(),
     accountId: SafeAccountIdSchema,
     previousAccountId: SafeAccountIdSchema.optional(),
+    fromAddress: z.string().trim().optional(),
     to: z.array(z.string()).default([]),
     cc: z.array(z.string()).optional(),
     bcc: z.array(z.string()).optional(),

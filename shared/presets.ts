@@ -1,4 +1,5 @@
-export type ReceiveProtocol = "imap" | "pop3";
+export type ReceiveProtocol = "imap" | "pop3" | "none";
+export type IncomingReceiveProtocol = "imap" | "pop3";
 export type SecurityMode = "tls" | "starttls" | "none";
 
 export interface ProviderPreset {
@@ -7,7 +8,7 @@ export interface ProviderPreset {
   readonly shortName: string;
   readonly color: string;
   readonly domains: readonly string[];
-  readonly defaultProtocol: ReceiveProtocol;
+  readonly defaultProtocol: IncomingReceiveProtocol;
   readonly imap: {
     readonly host: string;
     readonly port: number;
@@ -194,7 +195,10 @@ export function findPresetById(id: string | undefined | null): ProviderPreset | 
 export function extractEmailDomain(email: string): string {
   const trimmed = email.trim().toLowerCase();
   const at = trimmed.lastIndexOf("@");
-  if (at < 0 || at === trimmed.length - 1) return "";
+  if (at < 0) {
+    return trimmed.includes(".") && !/\s/.test(trimmed) ? trimmed : "";
+  }
+  if (at === trimmed.length - 1) return "";
   return trimmed.slice(at + 1);
 }
 
@@ -203,12 +207,14 @@ export function resolveConfigFromPreset(
   protocol: ReceiveProtocol = preset.defaultProtocol,
   domain?: string,
 ): ResolvedServerConfig {
+  const effectiveRequested: IncomingReceiveProtocol =
+    protocol === "none" ? preset.defaultProtocol : protocol;
   // Handle yeah.net which shares the 126 preset family but has its own hostnames.
   if (preset.id === "126" && domain?.trim().toLowerCase() === "yeah.net") {
-    const usePop = protocol === "pop3";
+    const usePop = effectiveRequested === "pop3";
     return {
       presetId: preset.id,
-      receiveProtocol: protocol,
+      receiveProtocol: effectiveRequested,
       receiveHost: usePop ? "pop.yeah.net" : "imap.yeah.net",
       receivePort: usePop ? 995 : 993,
       receiveSecurity: "tls",
@@ -220,9 +226,9 @@ export function resolveConfigFromPreset(
     };
   }
 
-  const receive = protocol === "pop3" && preset.pop3 ? preset.pop3 : preset.imap;
-  const effectiveProtocol: ReceiveProtocol =
-    protocol === "pop3" && preset.pop3 ? "pop3" : "imap";
+  const receive = effectiveRequested === "pop3" && preset.pop3 ? preset.pop3 : preset.imap;
+  const effectiveProtocol: IncomingReceiveProtocol =
+    effectiveRequested === "pop3" && preset.pop3 ? "pop3" : "imap";
 
   return {
     presetId: preset.id,
@@ -259,6 +265,20 @@ export function guessCustomConfigForEmail(
   protocol: ReceiveProtocol = "imap",
 ): ResolvedServerConfig {
   const domain = extractEmailDomain(email);
+  if (protocol === "none") {
+    return {
+      presetId: "custom",
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+      receiveSecurity: "none",
+      smtpHost: domain ? `smtp.${domain}` : "",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      needsAppPassword: false,
+      color: ACCOUNT_COLORS[0],
+    };
+  }
   const receivePrefix = protocol === "pop3" ? "pop" : "imap";
   return {
     presetId: "custom",
@@ -275,6 +295,9 @@ export function guessCustomConfigForEmail(
 }
 
 export function defaultPortFor(protocol: ReceiveProtocol | "smtp", security: SecurityMode): number {
+  if (protocol === "none") {
+    return 0;
+  }
   if (protocol === "imap") {
     return security === "tls" ? 993 : 143;
   }
@@ -292,11 +315,25 @@ export type FriendlyErrorCode =
   | "timeout"
   | "dns_not_found"
   | "tls_error"
+  | "sender_rejected"
   | "unknown";
 
 export function classifyMailError(raw: string, presetId?: string): FriendlyErrorCode {
   const lower = raw.toLowerCase();
   if (lower.includes("unsafe login")) return "unsafe_login";
+  if (
+    lower.includes("sender address rejected") ||
+    lower.includes("mail from must equal") ||
+    lower.includes("not owned by user") ||
+    lower.includes("not allowed to send") ||
+    lower.includes("sender is not allowed") ||
+    lower.includes("sendasdenied") ||
+    lower.includes("domain is not verified") ||
+    ((lower.includes("553 ") || lower.includes("550 ")) &&
+      (lower.includes("sender") || lower.includes("mail from") || lower.includes("from address")))
+  ) {
+    return "sender_rejected";
+  }
   if (
     lower.includes("application-specific password") ||
     lower.includes("app password") ||

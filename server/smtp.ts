@@ -59,10 +59,14 @@ export async function sendSmtpMail(
 ): Promise<{ messageId: string; raw?: Buffer }> {
   const transporter = createTransporter(config);
   try {
-    const trimmedFromName = payload.fromName.trim();
+    const sanitizedFromEmail = stripCrLf(payload.fromEmail).trim();
+    if (!sanitizedFromEmail || /\s/.test(sanitizedFromEmail) || !sanitizedFromEmail.includes("@")) {
+      throw new Error("Invalid sender email address");
+    }
+    const trimmedFromName = stripCrLf(payload.fromName).trim();
     const fromHeader = trimmedFromName
-      ? { name: trimmedFromName, address: payload.fromEmail }
-      : payload.fromEmail;
+      ? { name: trimmedFromName, address: sanitizedFromEmail }
+      : sanitizedFromEmail;
 
     const sanitizedInReplyTo = payload.inReplyTo
       ? stripCrLf(payload.inReplyTo).trim() || undefined

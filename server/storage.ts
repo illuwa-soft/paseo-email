@@ -30,6 +30,8 @@ export interface StoredAccountRecord {
   smtpSecurity: SecurityMode;
   username: string;
   encryptedPassword: string;
+  allowCustomFromPrefix?: boolean;
+  recentFromPrefixes?: string[];
   lastSyncAt: string | null;
   lastError: string | null;
   createdAt: string;
@@ -193,10 +195,16 @@ export class EmailStorage {
     return this.withLock("accounts", async () => {
       const accounts = await this.listStoredAccounts();
       const idx = accounts.findIndex((a) => a.id === record.id);
-      let encryptedPassword = idx >= 0 ? accounts[idx].encryptedPassword : "";
+      const existingRecord = idx >= 0 ? accounts[idx] : undefined;
+      let encryptedPassword = existingRecord ? existingRecord.encryptedPassword : "";
       if (record.password !== undefined && record.password !== "") {
         encryptedPassword = await this.secretBox.encrypt(record.password);
       }
+
+      const recentFromPrefixes =
+        record.recentFromPrefixes !== undefined
+          ? record.recentFromPrefixes
+          : existingRecord?.recentFromPrefixes;
 
       const stored: StoredAccountRecord = {
         id: record.id,
@@ -213,6 +221,8 @@ export class EmailStorage {
         smtpSecurity: record.smtpSecurity,
         username: record.username,
         encryptedPassword,
+        allowCustomFromPrefix: Boolean(record.allowCustomFromPrefix),
+        recentFromPrefixes: Array.isArray(recentFromPrefixes) ? recentFromPrefixes : [],
         lastSyncAt: record.lastSyncAt,
         lastError: record.lastError,
         createdAt: record.createdAt,
@@ -241,6 +251,29 @@ export class EmailStorage {
         ...accounts[idx],
         ...(patch.lastSyncAt !== undefined ? { lastSyncAt: patch.lastSyncAt } : {}),
         ...(patch.lastError !== undefined ? { lastError: patch.lastError } : {}),
+      };
+      await atomicWriteFile(this.accountsPath(), JSON.stringify(accounts, null, 2), 0o600);
+    });
+  }
+
+  async recordRecentFromPrefix(accountId: string, prefix: string, maxItems = 12): Promise<void> {
+    const trimmed = prefix.trim();
+    if (!trimmed) return;
+    await this.withLock("accounts", async () => {
+      const accounts = await this.listStoredAccounts();
+      const idx = accounts.findIndex((a) => a.id === accountId);
+      if (idx < 0) return;
+      const prev = Array.isArray(accounts[idx].recentFromPrefixes)
+        ? accounts[idx].recentFromPrefixes!
+        : [];
+      const lower = trimmed.toLowerCase();
+      const next = [trimmed, ...prev.filter((item) => item.toLowerCase() !== lower)].slice(
+        0,
+        maxItems,
+      );
+      accounts[idx] = {
+        ...accounts[idx],
+        recentFromPrefixes: next,
       };
       await atomicWriteFile(this.accountsPath(), JSON.stringify(accounts, null, 2), 0o600);
     });
@@ -398,6 +431,7 @@ export class EmailStorage {
 
     for (const acc of storedAccounts) {
       const idx = await this.loadAccountIndex(acc.id);
+      const isSmtpOnly = acc.receiveProtocol === "none";
       const accCounts: FolderCounts = {
         inboxUnread: 0,
         inboxTotal: 0,
@@ -407,6 +441,7 @@ export class EmailStorage {
         trash: 0,
       };
       for (const msg of idx.messages) {
+        if (isSmtpOnly && msg.folder === "inbox") continue;
         if (msg.folder === "inbox") {
           counts.inboxTotal += 1;
           accCounts.inboxTotal += 1;
@@ -448,6 +483,8 @@ export class EmailStorage {
         smtpPort: acc.smtpPort,
         smtpSecurity: acc.smtpSecurity,
         username: acc.username,
+        allowCustomFromPrefix: Boolean(acc.allowCustomFromPrefix),
+        recentFromPrefixes: Array.isArray(acc.recentFromPrefixes) ? acc.recentFromPrefixes : [],
         lastSyncAt: acc.lastSyncAt,
         lastError: acc.lastError,
         unreadCount: accCounts.inboxUnread,
@@ -482,8 +519,10 @@ export class EmailStorage {
     };
 
     for (const acc of targetAccounts) {
+      const isSmtpOnly = acc.receiveProtocol === "none";
       const idx = await this.loadAccountIndex(acc.id);
       for (const msg of idx.messages) {
+        if (isSmtpOnly && msg.folder === "inbox") continue;
         if (msg.folder === "inbox") {
           counts.inboxTotal += 1;
           if (!msg.read) counts.inboxUnread += 1;

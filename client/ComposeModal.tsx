@@ -9,13 +9,23 @@ import {
   type AccountPublic,
   type AttachmentMeta,
 } from "../shared/contracts";
-import { formatFileSize, parseRecipientInput } from "../shared/format";
+import {
+  formatAccountEmailLabel,
+  formatFileSize,
+  isValidCustomFromAddress,
+  parseRecipientInput,
+  resolveComposePrefixForAccount,
+  splitEmailAddress,
+  stripMatchingDomainFromPrefix,
+} from "../shared/format";
+import { classifyMailError, extractEmailDomain } from "../shared/presets";
 import { useEmailTranslation } from "./i18n";
 import { canPickFiles, pickAttachmentFiles, type PickedAttachmentFile } from "./web";
 
 export interface ComposeSeed {
   mode: "new" | "reply" | "replyAll" | "forward" | "draft";
   accountId?: string;
+  fromAddress?: string;
   draftId?: string;
   to?: string;
   cc?: string;
@@ -55,6 +65,8 @@ export function ComposeModal({
   accountsRef.current = accounts;
 
   const [accountId, setAccountId] = useState("");
+  const [fromPrefix, setFromPrefix] = useState("");
+  const prefixByAccountRef = useRef<Record<string, string>>({});
   const [toText, setToText] = useState("");
   const [ccText, setCcText] = useState("");
   const [bccText, setBccText] = useState("");
@@ -73,7 +85,24 @@ export function ComposeModal({
       seed?.accountId && currentAccounts.some((a) => a.id === seed.accountId)
         ? seed.accountId
         : currentAccounts[0]?.id ?? "";
+    const defaultAccount = currentAccounts.find((a) => a.id === defaultAccountId);
+    const defaultAccountParts = defaultAccount ? splitEmailAddress(defaultAccount.email) : null;
+    const seedFromParts = seed?.fromAddress ? splitEmailAddress(seed.fromAddress) : null;
+    const seedMatchesDomain = Boolean(
+      seedFromParts &&
+        defaultAccountParts &&
+        seedFromParts.domain === defaultAccountParts.domain &&
+        seedFromParts.localPart,
+    );
+    const initialPrefix = seedMatchesDomain
+      ? seedFromParts!.localPart
+      : (defaultAccountParts?.localPart ?? "");
+    prefixByAccountRef.current =
+      defaultAccount?.allowCustomFromPrefix && defaultAccountId
+        ? { [defaultAccountId]: initialPrefix }
+        : {};
     setAccountId(defaultAccountId);
+    setFromPrefix(initialPrefix);
     setToText(seed?.to ?? "");
     setCcText(seed?.cc ?? "");
     setBccText(seed?.bcc ?? "");
@@ -85,13 +114,58 @@ export function ComposeModal({
   }, [open, seed]);
 
   useEffect(() => {
-    if (open && !accountId && accounts.length > 0) {
-      setAccountId(accounts[0].id);
+    if (!open || accounts.length === 0) return;
+    if (!accountId || !accounts.some((a) => a.id === accountId)) {
+      const fallbackAcc = accounts[0];
+      const fallbackPrefix = resolveComposePrefixForAccount(
+        fallbackAcc,
+        prefixByAccountRef.current,
+      );
+      setAccountId(fallbackAcc.id);
+      setFromPrefix(fallbackPrefix);
     }
   }, [open, accounts, accountId]);
 
+  const currentAccount = accounts.find((a) => a.id === accountId) ?? accounts[0];
+  const effectiveAccountId = currentAccount?.id ?? "";
+  const currentDomain = currentAccount ? extractEmailDomain(currentAccount.email) : "";
+  const canCustomizePrefix = Boolean(currentAccount?.allowCustomFromPrefix && currentDomain);
+  const trimmedPrefix = fromPrefix.trim();
+  const isPrefixInvalid = Boolean(
+    canCustomizePrefix &&
+      trimmedPrefix.length > 0 &&
+      !isValidCustomFromAddress(`${trimmedPrefix}@${currentDomain}`, currentDomain),
+  );
+
+  const handleSelectAccount = (acc: AccountPublic) => {
+    if (isBusy) return;
+    if (currentAccount?.allowCustomFromPrefix) {
+      prefixByAccountRef.current[currentAccount.id] = fromPrefix;
+    }
+    setAccountId(acc.id);
+    setErrorText(null);
+    setFromPrefix(resolveComposePrefixForAccount(acc, prefixByAccountRef.current));
+  };
+
+  const resolveSubmitFromAddress = (requirePrefix: boolean): string | undefined => {
+    if (!canCustomizePrefix) return undefined;
+    const prefix = fromPrefix.trim();
+    if (!prefix) {
+      if (requirePrefix) {
+        throw new Error(t("compose.missingFromPrefix"));
+      }
+      return undefined;
+    }
+    const candidate = `${prefix}@${currentDomain}`;
+    if (!isValidCustomFromAddress(candidate, currentDomain)) {
+      throw new Error(t("compose.invalidFromPrefix"));
+    }
+    return candidate;
+  };
+
   const sendMutation = useMutation({
     mutationFn: async () => {
+      const fromAddress = resolveSubmitFromAddress(true);
       const to = parseRecipientInput(toText);
       if (to.length === 0) {
         throw new Error(t("compose.missingRecipient"));
@@ -99,7 +173,8 @@ export function ComposeModal({
       const cc = parseRecipientInput(ccText);
       const bcc = parseRecipientInput(bccText);
       return sendEmail({
-        accountId,
+        accountId: effectiveAccountId,
+        fromAddress,
         to,
         cc: cc.length > 0 ? cc : undefined,
         bcc: bcc.length > 0 ? bcc : undefined,
@@ -127,16 +202,23 @@ export function ComposeModal({
       onOpenChange(false);
     },
     onError: (err) => {
-      setErrorText(err instanceof Error ? err.message : String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      if (classifyMailError(raw, currentAccount?.presetId) === "sender_rejected") {
+        setErrorText(`${t("compose.errSenderRejected")} (${raw})`);
+      } else {
+        setErrorText(raw);
+      }
     },
   });
 
   const draftMutation = useMutation({
     mutationFn: async () => {
+      const fromAddress = resolveSubmitFromAddress(false);
       return saveDraft({
         id: seed?.draftId,
-        accountId,
+        accountId: effectiveAccountId,
         previousAccountId: seed?.draftId ? seed.accountId : undefined,
+        fromAddress,
         to: parseRecipientInput(toText),
         cc: parseRecipientInput(ccText),
         bcc: parseRecipientInput(bccText),
@@ -191,7 +273,6 @@ export function ComposeModal({
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const totalAttachments = existingAttachments.length + attachments.length;
-  const currentAccount = accounts.find((a) => a.id === accountId) ?? accounts[0];
 
   return (
     <Modal
@@ -211,16 +292,16 @@ export function ComposeModal({
           <View style={styles.toolbarLeft}>
             <Pressable
               accessibilityRole="button"
-              disabled={!accountId || isBusy}
+              disabled={!effectiveAccountId || isBusy}
               onPress={() => {
-                if (!accountId || isBusy) return;
+                if (!effectiveAccountId || isBusy) return;
                 sendMutation.mutate();
               }}
               style={[
                 styles.sendBtn,
                 {
                   backgroundColor: theme.colors.accent,
-                  opacity: !accountId || isBusy ? 0.5 : 1,
+                  opacity: !effectiveAccountId || isBusy ? 0.5 : 1,
                 },
               ]}
             >
@@ -238,9 +319,9 @@ export function ComposeModal({
 
             <Pressable
               accessibilityRole="button"
-              disabled={!accountId || isBusy}
+              disabled={!effectiveAccountId || isBusy}
               onPress={() => {
-                if (!accountId || isBusy) return;
+                if (!effectiveAccountId || isBusy) return;
                 draftMutation.mutate();
               }}
               style={[
@@ -248,7 +329,7 @@ export function ComposeModal({
                 {
                   backgroundColor: theme.colors.surface0,
                   borderColor: theme.colors.border,
-                  opacity: !accountId || isBusy ? 0.5 : 1,
+                  opacity: !effectiveAccountId || isBusy ? 0.5 : 1,
                 },
               ]}
             >
@@ -307,68 +388,178 @@ export function ComposeModal({
           {/* From row */}
           {accounts.length > 0 && (
             <>
-              <View style={styles.lineRow}>
+              <View style={[styles.lineRow, styles.fromRowAlign]}>
                 <Text
                   style={[
                     styles.lineLabel,
+                    styles.fromLabelOffset,
                     { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
                   ]}
                 >
                   {t("compose.fromLabel")}
                 </Text>
-                {accounts.length > 1 ? (
-                  <View style={styles.accountRow}>
-                    {accounts.map((acc) => {
-                      const selected = acc.id === accountId;
-                      return (
-                        <Pressable
-                          key={acc.id}
-                          accessibilityRole="button"
-                          disabled={isBusy}
-                          onPress={() => {
-                            if (!isBusy) setAccountId(acc.id);
-                          }}
-                          style={[
-                            styles.accountTab,
-                            {
-                              backgroundColor: selected
-                                ? theme.colors.surface0
-                                : "transparent",
-                              borderColor: selected
-                                ? theme.colors.accent
-                                : theme.colors.border,
-                              opacity: isBusy ? 0.5 : 1,
-                            },
-                          ]}
-                        >
-                          <View style={[styles.dot, { backgroundColor: acc.color }]} />
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              fontSize: fontSizeSm - 1,
-                              fontWeight: selected ? "600" : "400",
-                              color: theme.colors.foreground,
-                            }}
+                <View style={styles.fromColumn}>
+                  {accounts.length > 1 ? (
+                    <View style={styles.accountRow}>
+                      {accounts.map((acc) => {
+                        const selected = acc.id === effectiveAccountId;
+                        return (
+                          <Pressable
+                            key={acc.id}
+                            accessibilityRole="button"
+                            disabled={isBusy}
+                            onPress={() => handleSelectAccount(acc)}
+                            style={[
+                              styles.accountTab,
+                              {
+                                backgroundColor: selected
+                                  ? theme.colors.surface0
+                                  : "transparent",
+                                borderColor: selected
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                                opacity: isBusy ? 0.5 : 1,
+                              },
+                            ]}
                           >
-                            {acc.email}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                ) : (
-                  <View style={styles.fromStatic}>
-                    {currentAccount && (
-                      <View style={[styles.dot, { backgroundColor: currentAccount.color }]} />
-                    )}
-                    <Text
-                      numberOfLines={1}
-                      style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}
-                    >
-                      {currentAccount?.email ?? ""}
-                    </Text>
-                  </View>
-                )}
+                            <View style={[styles.dot, { backgroundColor: acc.color }]} />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                fontSize: fontSizeSm - 1,
+                                fontWeight: selected ? "600" : "400",
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {formatAccountEmailLabel(acc.email)}
+                            </Text>
+                            {acc.receiveProtocol === "none" && (
+                              <Text
+                                style={{
+                                  fontSize: 9,
+                                  fontWeight: "700",
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {t("account.smtpOnlyTag")}
+                              </Text>
+                            )}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : !canCustomizePrefix ? (
+                    <View style={styles.fromStatic}>
+                      {currentAccount && (
+                        <View style={[styles.dot, { backgroundColor: currentAccount.color }]} />
+                      )}
+                      <Text
+                        numberOfLines={1}
+                        style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}
+                      >
+                        {currentAccount ? formatAccountEmailLabel(currentAccount.email) : ""}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {canCustomizePrefix && (
+                    <View style={styles.prefixEditorWrap}>
+                      <View
+                        style={[
+                          styles.prefixInputBox,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: isPrefixInvalid
+                              ? theme.colors.statusDanger
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        {accounts.length === 1 && currentAccount && (
+                          <View style={[styles.dot, { backgroundColor: currentAccount.color }]} />
+                        )}
+                        <TextInput
+                          value={fromPrefix}
+                          onChangeText={(val) => {
+                            const nextPrefix = stripMatchingDomainFromPrefix(val, currentDomain);
+                            if (effectiveAccountId && canCustomizePrefix) {
+                              prefixByAccountRef.current[effectiveAccountId] = nextPrefix;
+                            }
+                            setFromPrefix(nextPrefix);
+                            setErrorText(null);
+                          }}
+                          placeholder={t("compose.fromPrefixPlaceholder")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          editable={!isBusy}
+                          style={[
+                            styles.prefixInput,
+                            { color: theme.colors.foreground, fontSize: fontSizeSm + 1 },
+                          ]}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: fontSizeSm,
+                            fontWeight: "600",
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          @{currentDomain}
+                        </Text>
+                      </View>
+
+                      {currentAccount?.recentFromPrefixes &&
+                        currentAccount.recentFromPrefixes.length > 0 && (
+                          <View style={styles.recentPrefixRow}>
+                            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                              {t("compose.recentPrefixes")}:
+                            </Text>
+                            {currentAccount.recentFromPrefixes.slice(0, 6).map((prefix) => {
+                              const active = fromPrefix.trim().toLowerCase() === prefix.toLowerCase();
+                              return (
+                                <Pressable
+                                  key={prefix}
+                                  accessibilityRole="button"
+                                  disabled={isBusy}
+                                  onPress={() => {
+                                    if (isBusy) return;
+                                    if (effectiveAccountId) {
+                                      prefixByAccountRef.current[effectiveAccountId] = prefix;
+                                    }
+                                    setFromPrefix(prefix);
+                                    setErrorText(null);
+                                  }}
+                                  style={[
+                                    styles.recentChip,
+                                    {
+                                      backgroundColor: active
+                                        ? theme.colors.surface2
+                                        : theme.colors.surface0,
+                                      borderColor: active
+                                        ? theme.colors.accent
+                                        : theme.colors.border,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: active ? "600" : "400",
+                                      color: theme.colors.foreground,
+                                    }}
+                                  >
+                                    {prefix}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        )}
+                    </View>
+                  )}
+                </View>
               </View>
               <View style={[styles.hairline, { backgroundColor: theme.colors.border }]} />
             </>
@@ -672,10 +863,48 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   accountRow: {
-    flex: 1,
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 5,
+  },
+  fromRowAlign: {
+    alignItems: "flex-start",
+  },
+  fromLabelOffset: {
+    paddingTop: 4,
+  },
+  fromColumn: {
+    flex: 1,
+    gap: 6,
+  },
+  prefixEditorWrap: {
+    gap: 5,
+  },
+  prefixInputBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  prefixInput: {
+    flex: 1,
+    minWidth: 72,
+    paddingVertical: 1,
+  },
+  recentPrefixRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 4,
+  },
+  recentChip: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 3,
+    borderWidth: 1,
   },
   accountTab: {
     flexDirection: "row",
