@@ -139,6 +139,10 @@ export class EmailStorage {
     return join(this.accountDir(accountId), "bodies", `${safeArtifactKey(messageId)}.json`);
   }
 
+  private rawPath(accountId: string, messageId: string): string {
+    return join(this.accountDir(accountId), "raw", `${safeArtifactKey(messageId)}.eml`);
+  }
+
   private attachmentDir(accountId: string, messageId: string): string {
     return join(this.accountDir(accountId), "attachments", safeArtifactKey(messageId));
   }
@@ -294,8 +298,10 @@ export class EmailStorage {
     messageId: string,
     body: StoredMessageBody,
     attachments?: readonly { id: string; content: Buffer }[],
+    rawEml?: Buffer | string,
   ): Promise<void> {
     const bodyFile = this.bodyPath(accountId, messageId);
+    const rawFile = rawEml !== undefined ? this.rawPath(accountId, messageId) : null;
     const attachmentFiles = (attachments ?? []).map((att) => ({
       path: this.attachmentPath(accountId, messageId, att.id),
       content: att.content,
@@ -305,10 +311,36 @@ export class EmailStorage {
         return;
       }
       await atomicWriteFile(bodyFile, JSON.stringify(body), 0o600);
+      if (rawFile && rawEml !== undefined) {
+        await atomicWriteFile(rawFile, rawEml, 0o600);
+      }
       for (const att of attachmentFiles) {
         await atomicWriteFile(att.path, att.content, 0o600);
       }
     });
+  }
+
+  async saveMessageRaw(
+    accountId: string,
+    messageId: string,
+    rawEml: Buffer | string,
+  ): Promise<void> {
+    const rawFile = this.rawPath(accountId, messageId);
+    await this.withLock(`index:${accountId}`, async () => {
+      if (!(await this.accountExists(accountId))) {
+        return;
+      }
+      await atomicWriteFile(rawFile, rawEml, 0o600);
+    });
+  }
+
+  async loadMessageRaw(accountId: string, messageId: string): Promise<Buffer | null> {
+    try {
+      return await readFile(this.rawPath(accountId, messageId));
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return null;
+      throw error;
+    }
   }
 
   async loadMessageBody(accountId: string, messageId: string): Promise<StoredMessageBody | null> {
@@ -336,8 +368,10 @@ export class EmailStorage {
 
   async removeMessageArtifacts(accountId: string, messageId: string): Promise<void> {
     const bodyFile = this.bodyPath(accountId, messageId);
+    const rawFile = this.rawPath(accountId, messageId);
     const attDir = this.attachmentDir(accountId, messageId);
     await rm(bodyFile, { force: true }).catch(() => {});
+    await rm(rawFile, { force: true }).catch(() => {});
     await rm(attDir, {
       recursive: true,
       force: true,
@@ -484,6 +518,7 @@ export class EmailStorage {
             msg.snippet,
             msg.from.name ?? "",
             msg.from.address,
+            ...(msg.replyTo ?? []).map((r) => `${r.name ?? ""} ${r.address}`),
             ...msg.to.map((t) => `${t.name ?? ""} ${t.address}`),
           ]
             .join(" ")

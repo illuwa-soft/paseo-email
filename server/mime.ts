@@ -14,6 +14,7 @@ export interface ParsedEmailResult {
   references: string[];
   subject: string;
   from: EmailAddress;
+  replyTo: EmailAddress[];
   to: EmailAddress[];
   cc: EmailAddress[];
   bcc: EmailAddress[];
@@ -1166,6 +1167,7 @@ export async function parseRawEmail(raw: Buffer | string): Promise<ParsedEmailRe
 
   const fromList = normalizeAddressObject(parsed.from);
   const from: EmailAddress = fromList[0] ?? { address: "unknown@unknown" };
+  const replyTo = normalizeAddressObject(parsed.replyTo);
   const to = normalizeAddressObject(parsed.to);
   const cc = normalizeAddressObject(parsed.cc);
   const bcc = normalizeAddressObject(parsed.bcc);
@@ -1228,6 +1230,7 @@ export async function parseRawEmail(raw: Buffer | string): Promise<ParsedEmailRe
     references: normalizeReferences(parsed.references),
     subject: (parsed.subject ?? "").trim(),
     from,
+    replyTo,
     to,
     cc,
     bcc,

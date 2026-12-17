@@ -83,6 +83,26 @@ function ensureMessageDetailSize(detail: MessageDetail): MessageDetail {
 }
 
 const MAX_DELETED_REMOTE_UIDS = 2000;
+const MAX_EML_PREVIEW_BYTES = 512 * 1024;
+const MAX_EML_FULL_BYTES = 8 * 1024 * 1024;
+
+export function sliceUtf8Buffer(buf: Buffer, maxBytes: number): Buffer {
+  if (maxBytes <= 0) return Buffer.alloc(0);
+  if (buf.length <= maxBytes) return buf;
+  if ((buf[maxBytes] & 0xc0) !== 0x80) {
+    return buf.subarray(0, maxBytes);
+  }
+  let end = maxBytes;
+  let steps = 0;
+  while (end > 0 && steps < 3 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+    steps += 1;
+  }
+  if ((buf[end] & 0xc0) === 0x80) {
+    return buf.subarray(0, maxBytes);
+  }
+  return buf.subarray(0, end);
+}
 
 function encodeScopedUid(mailbox: string, uid: string): string {
   return `${mailbox}:${uid}`;
@@ -300,6 +320,7 @@ export class EmailService {
               references: parsed.references.length > 0 ? parsed.references : undefined,
             },
             nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+            raw,
           );
 
           await this.storage.mutateAccountIndex(accountId, (index) => {
@@ -309,11 +330,13 @@ export class EmailService {
               target.hasAttachments = nonInline.length > 0;
               target.attachmentCount = nonInline.length;
               target.size = raw.length;
+              target.replyTo = parsed.replyTo.length > 0 ? parsed.replyTo : undefined;
             }
           });
 
           return ensureMessageDetailSize({
             ...summary,
+            replyTo: parsed.replyTo.length > 0 ? parsed.replyTo : undefined,
             size: raw.length,
             snippet: parsed.snippet,
             hasAttachments: nonInline.length > 0,
@@ -339,6 +362,82 @@ export class EmailService {
       hasExternalImages: false,
       externalImageOrigins: [],
     });
+  }
+
+  async getMessageRaw(
+    accountId: string,
+    id: string,
+    options?: { full?: boolean; maxBytes?: number },
+  ): Promise<{ raw: string; size: number; truncated: boolean; available: boolean }> {
+    const idx = await this.storage.loadAccountIndex(accountId);
+    const summary = idx.messages.find((m) => m.id === id);
+    if (!summary) {
+      throw new Error("Message not found");
+    }
+
+    let rawBuf = await this.storage.loadMessageRaw(accountId, id);
+
+    if (!rawBuf && summary.remoteUid) {
+      const account = await this.storage.getDecryptedAccount(accountId);
+      if (account?.receiveProtocol === "imap" && summary.remoteMailbox) {
+        const fetched = await fetchImapRawMessage(
+          {
+            host: account.receiveHost,
+            port: account.receivePort,
+            security: account.receiveSecurity,
+            username: account.username,
+            password: account.password,
+          },
+          summary.remoteMailbox,
+          summary.remoteUid,
+        );
+        if (fetched) {
+          await this.storage.saveMessageRaw(accountId, id, fetched);
+          rawBuf = fetched;
+        }
+      } else if (account?.receiveProtocol === "pop3") {
+        const client = new Pop3Client({
+          host: account.receiveHost,
+          port: account.receivePort,
+          security: account.receiveSecurity,
+          username: account.username,
+          password: account.password,
+        });
+        try {
+          await client.connect();
+          const entries = await client.uidl();
+          const match = entries.find((entry) => entry.uid === summary.remoteUid);
+          if (match) {
+            const fetched = await client.retr(match.msgNum);
+            await this.storage.saveMessageRaw(accountId, id, fetched);
+            rawBuf = fetched;
+          }
+        } finally {
+          await client.quit();
+        }
+      }
+    }
+
+    if (!rawBuf) {
+      return { raw: "", size: 0, truncated: false, available: false };
+    }
+
+    const defaultLimit = options?.full ? MAX_EML_FULL_BYTES : MAX_EML_PREVIEW_BYTES;
+    const limit =
+      typeof options?.maxBytes === "number" &&
+      Number.isFinite(options.maxBytes) &&
+      options.maxBytes > 0
+        ? Math.min(Math.floor(options.maxBytes), MAX_EML_FULL_BYTES)
+        : defaultLimit;
+    const truncated = rawBuf.length > limit;
+    const slice = truncated ? sliceUtf8Buffer(rawBuf, limit) : rawBuf;
+
+    return {
+      raw: slice.toString("utf8"),
+      size: rawBuf.length,
+      truncated,
+      available: true,
+    };
   }
 
   private async resolvePasswordForInput(input: AccountInput): Promise<string> {
@@ -621,6 +720,7 @@ export class EmailService {
       const downloaded: Array<{
         summary: MessageSummary;
         parsed: Awaited<ReturnType<typeof parseRawEmail>>;
+        raw: Buffer;
       }> = [];
 
       try {
@@ -642,6 +742,7 @@ export class EmailService {
             messageId: parsed.messageId,
             subject: parsed.subject,
             from: parsed.from,
+            replyTo: parsed.replyTo.length > 0 ? parsed.replyTo : undefined,
             to: parsed.to,
             cc: parsed.cc.length > 0 ? parsed.cc : undefined,
             date: parsed.date,
@@ -652,7 +753,7 @@ export class EmailService {
             attachmentCount: nonInline.length,
             size: raw.length,
           };
-          downloaded.push({ summary, parsed });
+          downloaded.push({ summary, parsed, raw });
         }
       } finally {
         await client.quit();
@@ -678,6 +779,7 @@ export class EmailService {
             references: item.parsed.references.length > 0 ? item.parsed.references : undefined,
           },
           nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+          item.raw,
         );
       }
 
@@ -754,6 +856,7 @@ export class EmailService {
           references: item.parsed.references.length > 0 ? item.parsed.references : undefined,
         },
         nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+        item.raw,
       );
     }
 
@@ -798,6 +901,9 @@ export class EmailService {
             msg.starred = upd.starred;
             if (upd.size !== undefined) {
               msg.size = upd.size;
+            }
+            if (msg.replyTo === undefined && upd.replyTo !== undefined) {
+              msg.replyTo = upd.replyTo;
             }
           }
         }
@@ -1090,7 +1196,7 @@ export class EmailService {
 
     const mergedAttachments = [...draftAttachments, ...(input.attachments ?? [])];
 
-    const { messageId } = await sendSmtpMail(
+    const { messageId, raw: sentRaw } = await sendSmtpMail(
       {
         host: account.smtpHost,
         port: account.smtpPort,
@@ -1164,6 +1270,7 @@ export class EmailService {
         references: input.references,
       },
       savedAttachments.map((a) => ({ id: a.meta.id, content: a.content })),
+      sentRaw,
     );
 
     await this.storage.mutateAccountIndex(account.id, (idx) => {

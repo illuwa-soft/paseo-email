@@ -7,6 +7,7 @@ import {
   EmailSettings,
   emptyTrashRpc,
   getAttachmentRpc,
+  getMessageRawRpc,
   getMessageRpc,
   listMessagesRpc,
   listStateRpc,
@@ -44,6 +45,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getMessageRpc, async (input) => ({
     message: await service.getMessage(input.accountId, input.id),
   }));
+
+  server.handle(getMessageRawRpc, async (input) =>
+    service.getMessageRaw(input.accountId, input.id, { full: input.full }),
+  );
 
   server.handle(testAccountRpc, async (input) => service.testAccount(input));
 

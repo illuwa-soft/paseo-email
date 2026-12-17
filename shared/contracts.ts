@@ -7,7 +7,7 @@ export const FolderIdSchema = z.enum(["inbox", "starred", "sent", "drafts", "tra
 export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
 export const LayoutModeSchema = z.enum(["classic", "vertical"]);
 export const MessageListStyleSchema = z.enum(["table", "cards"]);
-export const MailFormatSchema = z.enum(["html", "txt"]);
+export const MailFormatSchema = z.enum(["html", "txt", "eml"]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -99,6 +99,7 @@ export const MessageSummarySchema = z.object({
   messageId: z.string().optional(),
   subject: z.string(),
   from: EmailAddressSchema,
+  replyTo: z.array(EmailAddressSchema).optional(),
   to: z.array(EmailAddressSchema),
   cc: z.array(EmailAddressSchema).optional(),
   date: z.string(),
@@ -180,6 +181,21 @@ export const getMessageRpc = defineRpc({
   }),
   output: z.object({
     message: MessageDetailSchema,
+  }),
+});
+
+export const getMessageRawRpc = defineRpc({
+  name: "email.messages.raw",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string(),
+    full: z.boolean().optional(),
+  }),
+  output: z.object({
+    raw: z.string(),
+    size: z.number().int().nonnegative(),
+    truncated: z.boolean(),
+    available: z.boolean(),
   }),
 });
 

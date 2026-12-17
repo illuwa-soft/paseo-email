@@ -56,7 +56,7 @@ function stripCrLf(value: string): string {
 export async function sendSmtpMail(
   config: SmtpConfig,
   payload: SendMailPayload,
-): Promise<{ messageId: string }> {
+): Promise<{ messageId: string; raw?: Buffer }> {
   const transporter = createTransporter(config);
   try {
     const trimmedFromName = payload.fromName.trim();
@@ -71,7 +71,7 @@ export async function sendSmtpMail(
       ?.map((ref) => stripCrLf(ref).trim())
       .filter(Boolean);
 
-    const info = await transporter.sendMail({
+    const mailOptions = {
       from: fromHeader,
       to: payload.to.join(", "),
       cc: payload.cc && payload.cc.length > 0 ? payload.cc.join(", ") : undefined,
@@ -86,11 +86,30 @@ export async function sendSmtpMail(
         content: Buffer.from(att.contentBase64, "base64"),
         contentType: att.contentType,
       })),
-    });
-
-    return {
-      messageId: info.messageId || `<${Date.now()}.${Math.random().toString(36).slice(2)}@paseo-email>`,
     };
+
+    const info = await transporter.sendMail(mailOptions);
+    const messageId =
+      info.messageId || `<${Date.now()}.${Math.random().toString(36).slice(2)}@paseo-email>`;
+
+    let raw: Buffer | undefined;
+    try {
+      const composer = nodemailer.createTransport({
+        streamTransport: true,
+        buffer: true,
+        newline: "windows",
+      });
+      const compiled = await composer.sendMail({ ...mailOptions, messageId });
+      if (Buffer.isBuffer(compiled.message)) {
+        raw = compiled.message;
+      } else if (typeof compiled.message === "string") {
+        raw = Buffer.from(compiled.message, "utf8");
+      }
+    } catch {
+      // Best-effort RFC 5322 raw copy for local Sent archive
+    }
+
+    return { messageId, raw };
   } finally {
     transporter.close();
   }

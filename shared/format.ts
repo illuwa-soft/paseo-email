@@ -136,6 +136,61 @@ export function buildReplySubject(subject: string): string {
   return `Re: ${trimmed}`;
 }
 
+export function resolveReplyRecipients(
+  msg: {
+    folder: string;
+    from: EmailAddress;
+    replyTo?: EmailAddress[];
+    to: EmailAddress[];
+    cc?: EmailAddress[];
+  },
+  options: { selfAddress?: string; all: boolean },
+): { to: string[]; cc: string[] } {
+  const selfAddr = options.selfAddress?.trim().toLowerCase() || undefined;
+  const isFromSelf =
+    msg.folder === "sent" ||
+    (Boolean(selfAddr) && msg.from.address.toLowerCase() === selfAddr);
+  const replyTargets =
+    msg.replyTo && msg.replyTo.length > 0
+      ? msg.replyTo.map((r) => r.address)
+      : [msg.from.address];
+  const rawTo =
+    isFromSelf && msg.to.length > 0
+      ? msg.to.map((r) => r.address)
+      : replyTargets;
+
+  const toSeen = new Set<string>();
+  const to: string[] = [];
+  for (const addr of rawTo) {
+    const trimmed = addr.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (!toSeen.has(lower)) {
+      toSeen.add(lower);
+      to.push(trimmed);
+    }
+  }
+
+  const cc: string[] = [];
+  if (options.all) {
+    const seen = new Set<string>(toSeen);
+    if (selfAddr) {
+      seen.add(selfAddr);
+    }
+    for (const recipient of [...msg.to, ...(msg.cc ?? [])]) {
+      const trimmed = recipient.address.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        cc.push(trimmed);
+      }
+    }
+  }
+
+  return { to, cc };
+}
+
 export function buildForwardSubject(subject: string): string {
   const trimmed = subject.trim();
   if (/^(fwd|fw|转发)\s*[:：]/i.test(trimmed)) return trimmed;

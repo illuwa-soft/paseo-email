@@ -1,5 +1,5 @@
-import { ImapFlow, type ListResponse } from "imapflow";
-import type { MessageSummary, SecurityMode, StoredFolder } from "../shared/contracts";
+import { ImapFlow, type ListResponse, type MessageEnvelopeObject } from "imapflow";
+import type { EmailAddress, MessageSummary, SecurityMode, StoredFolder } from "../shared/contracts";
 import { parseRawEmail, type ParsedEmailResult } from "./mime";
 
 export interface ImapConfig {
@@ -13,6 +13,7 @@ export interface ImapConfig {
 export interface ImapSyncedMessage {
   summary: MessageSummary;
   parsed?: ParsedEmailResult;
+  raw?: Buffer;
 }
 
 export interface ImapFlagUpdate {
@@ -21,6 +22,7 @@ export interface ImapFlagUpdate {
   read: boolean;
   starred: boolean;
   size?: number;
+  replyTo?: EmailAddress[];
 }
 
 export interface ImapSyncedWindow {
@@ -74,6 +76,41 @@ export function safeIsoDate(raw: Date | string | undefined): string {
     }
   }
   return new Date().toISOString();
+}
+
+export function extractEnvelopeReplyTo(
+  env: MessageEnvelopeObject | undefined,
+): EmailAddress[] | undefined {
+  const rawReplyTo = (env?.replyTo ?? [])
+    .filter((a) => Boolean(a.address?.trim()))
+    .map((a) => ({
+      name: a.name?.trim() || undefined,
+      address: a.address!.trim(),
+    }));
+  if (rawReplyTo.length === 0) return undefined;
+
+  const rawFrom = (env?.from ?? [])
+    .filter((a) => Boolean(a.address?.trim()))
+    .map((a) => ({
+      name: a.name?.trim() || undefined,
+      address: a.address!.trim(),
+    }));
+
+  // RFC 3501 requires IMAP servers to populate ENVELOPE reply-to with from
+  // when the Reply-To header is absent. Only keep ENVELOPE reply-to when it
+  // differs from From so emails without a Reply-To header stay clean.
+  if (
+    rawReplyTo.length === rawFrom.length &&
+    rawReplyTo.every(
+      (addr, idx) =>
+        addr.address.toLowerCase() === rawFrom[idx].address.toLowerCase() &&
+        (addr.name ?? "") === (rawFrom[idx].name ?? ""),
+    )
+  ) {
+    return undefined;
+  }
+
+  return rawReplyTo;
 }
 
 function parsePositiveUid(uid: string): number | null {
@@ -251,6 +288,7 @@ export async function syncImapAccount(
               read,
               starred,
               size,
+              replyTo: extractEnvelopeReplyTo(msg.envelope),
             });
             continue;
           }
@@ -274,6 +312,7 @@ export async function syncImapAccount(
                   name: fromAddr?.name?.trim() || undefined,
                   address: fromAddr?.address?.trim() || "unknown@unknown",
                 },
+                replyTo: extractEnvelopeReplyTo(env),
                 to: (env?.to ?? [])
                   .filter((a) => Boolean(a.address))
                   .map((a) => ({
@@ -332,6 +371,7 @@ export async function syncImapAccount(
                 messageId: parsed.messageId,
                 subject: parsed.subject,
                 from: parsed.from,
+                replyTo: parsed.replyTo.length > 0 ? parsed.replyTo : undefined,
                 to: parsed.to,
                 cc: parsed.cc.length > 0 ? parsed.cc : undefined,
                 date: parsed.date,
@@ -343,6 +383,7 @@ export async function syncImapAccount(
                 size: msg.source.length,
               },
               parsed,
+              raw: msg.source,
             });
           }
         }
