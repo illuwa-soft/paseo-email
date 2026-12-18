@@ -34,11 +34,13 @@ import { renderEmailPdfBuffer, synthesizeEmlBuffer, type ExportAttachmentInput }
 import {
   deleteImapMessagePermanently,
   deleteImapMessagesBatch,
+  emptyImapTrashMailbox,
   fetchImapRawMessage,
   moveImapMessage,
   syncImapAccount,
   testImapConnection,
   updateImapFlags,
+  type ImapConfig,
 } from "./imap";
 import { parseRawEmail } from "./mime";
 import { Pop3Client, testPop3Connection } from "./pop3";
@@ -238,14 +240,39 @@ async function writeUniqueDownloadFile(filename: string, buffer: Buffer): Promis
   throw new Error("Failed to save attachment to a unique path");
 }
 
+export interface ImapOperations {
+  testImapConnection: typeof testImapConnection;
+  syncImapAccount: typeof syncImapAccount;
+  fetchImapRawMessage: typeof fetchImapRawMessage;
+  updateImapFlags: typeof updateImapFlags;
+  moveImapMessage: typeof moveImapMessage;
+  deleteImapMessagesBatch: typeof deleteImapMessagesBatch;
+  deleteImapMessagePermanently: typeof deleteImapMessagePermanently;
+  emptyImapTrashMailbox: typeof emptyImapTrashMailbox;
+}
+
+const DEFAULT_IMAP_OPERATIONS: ImapOperations = {
+  testImapConnection,
+  syncImapAccount,
+  fetchImapRawMessage,
+  updateImapFlags,
+  moveImapMessage,
+  deleteImapMessagesBatch,
+  deleteImapMessagePermanently,
+  emptyImapTrashMailbox,
+};
+
 export class EmailService {
   readonly storage: EmailStorage;
   private readonly notifications?: PluginNotifications;
+  private readonly imapOps: ImapOperations;
   private readonly listeners = new Set<EventListener>();
   private readonly syncingPromises = new Map<
     string,
     Promise<{ newCount: number; error?: string; deleted?: boolean }>
   >();
+  private readonly pendingImapMovesByAccount = new Map<string, Set<Promise<void>>>();
+  private readonly pendingImapMovesByMessage = new Map<string, Set<Promise<void>>>();
   private readonly pollIntervalUnitMs: number;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private syncIntervalMinutes = 5;
@@ -256,15 +283,64 @@ export class EmailService {
     dataDir?: string;
     notifications?: PluginNotifications;
     pollIntervalUnitMs?: number;
+    imapOps?: Partial<ImapOperations>;
   }) {
     this.storage = new EmailStorage(options?.dataDir);
     this.notifications = options?.notifications;
+    this.imapOps = {
+      ...DEFAULT_IMAP_OPERATIONS,
+      ...options?.imapOps,
+    };
     this.pollIntervalUnitMs =
       typeof options?.pollIntervalUnitMs === "number" &&
       Number.isFinite(options.pollIntervalUnitMs) &&
       options.pollIntervalUnitMs > 0
         ? options.pollIntervalUnitMs
         : 60_000;
+  }
+
+  private trackPendingImapMove(accountId: string, messageId: string, promise: Promise<void>): void {
+    let accountSet = this.pendingImapMovesByAccount.get(accountId);
+    if (!accountSet) {
+      accountSet = new Set();
+      this.pendingImapMovesByAccount.set(accountId, accountSet);
+    }
+
+    const msgKey = `${accountId}\0${messageId}`;
+    let msgSet = this.pendingImapMovesByMessage.get(msgKey);
+    if (!msgSet) {
+      msgSet = new Set();
+      this.pendingImapMovesByMessage.set(msgKey, msgSet);
+    }
+
+    let tracked!: Promise<void>;
+    tracked = promise
+      .catch(() => {})
+      .then(() => {
+        accountSet.delete(tracked);
+        if (accountSet.size === 0 && this.pendingImapMovesByAccount.get(accountId) === accountSet) {
+          this.pendingImapMovesByAccount.delete(accountId);
+        }
+        msgSet.delete(tracked);
+        if (msgSet.size === 0 && this.pendingImapMovesByMessage.get(msgKey) === msgSet) {
+          this.pendingImapMovesByMessage.delete(msgKey);
+        }
+      });
+
+    accountSet.add(tracked);
+    msgSet.add(tracked);
+  }
+
+  private async waitForPendingImapMoves(accountId: string, messageId?: string): Promise<void> {
+    while (true) {
+      const set =
+        messageId !== undefined
+          ? this.pendingImapMovesByMessage.get(`${accountId}\0${messageId}`)
+          : this.pendingImapMovesByAccount.get(accountId);
+      if (!set || set.size === 0) return;
+      const snapshot = Array.from(set);
+      await Promise.allSettled(snapshot);
+    }
   }
 
   getConfig(): { syncIntervalMinutes: number; notifyNewMail: boolean; pollingActive: boolean } {
@@ -366,7 +442,7 @@ export class EmailService {
     if (summary.remoteMailbox && summary.remoteUid) {
       const account = await this.storage.getDecryptedAccount(accountId);
       if (account && account.receiveProtocol === "imap") {
-        const raw = await fetchImapRawMessage(
+        const raw = await this.imapOps.fetchImapRawMessage(
           {
             host: account.receiveHost,
             port: account.receivePort,
@@ -453,7 +529,7 @@ export class EmailService {
     if (!rawBuf && summary.remoteUid) {
       const account = await this.storage.getDecryptedAccount(accountId);
       if (account?.receiveProtocol === "imap" && summary.remoteMailbox) {
-        const fetched = await fetchImapRawMessage(
+        const fetched = await this.imapOps.fetchImapRawMessage(
           {
             host: account.receiveHost,
             port: account.receivePort,
@@ -638,7 +714,7 @@ export class EmailService {
             password,
           });
         } else {
-          await testImapConnection({
+          await this.imapOps.testImapConnection({
             host: input.receiveHost,
             port: input.receivePort,
             security: input.receiveSecurity,
@@ -1001,6 +1077,8 @@ export class EmailService {
     }
 
     // IMAP sync
+    await this.waitForPendingImapMoves(account.id);
+    const imapIndex = await this.storage.loadAccountIndex(account.id);
     const knownUidsByMailbox = new Map<string, Set<string>>();
     const addKnownUid = (mailbox: string, uid: string) => {
       let set = knownUidsByMailbox.get(mailbox);
@@ -1011,18 +1089,18 @@ export class EmailService {
       set.add(uid);
     };
 
-    for (const msg of existingIndex.messages) {
+    for (const msg of imapIndex.messages) {
       if (!msg.remoteMailbox || !msg.remoteUid) continue;
       addKnownUid(msg.remoteMailbox, msg.remoteUid);
     }
-    for (const entry of existingIndex.deletedRemoteUids) {
+    for (const entry of imapIndex.deletedRemoteUids) {
       const parsed = parseScopedUid(entry);
       if (parsed) {
         addKnownUid(parsed.mailbox, parsed.uid);
       }
     }
 
-    const { downloaded, flagUpdates, syncedWindows } = await syncImapAccount(
+    const { downloaded, flagUpdates, syncedWindows } = await this.imapOps.syncImapAccount(
       account.id,
       {
         host: account.receiveHost,
@@ -1185,18 +1263,20 @@ export class EmailService {
         };
         const flagPromise =
           input.read !== undefined || input.starred !== undefined
-            ? updateImapFlags(imapConfig, previousMailbox, remoteUid, {
-                read: input.read,
-                starred: input.starred,
-              }).catch(() => {})
+            ? this.imapOps
+                .updateImapFlags(imapConfig, previousMailbox, remoteUid, {
+                  read: input.read,
+                  starred: input.starred,
+                })
+                .catch(() => {})
             : Promise.resolve();
 
         if (input.folder === "trash" || input.folder === "inbox") {
           const oldMailbox = previousMailbox;
           const oldUid = remoteUid;
           const targetFolder = input.folder;
-          void flagPromise
-            .then(() => moveImapMessage(imapConfig, oldMailbox, oldUid, targetFolder))
+          const moveTask = flagPromise
+            .then(() => this.imapOps.moveImapMessage(imapConfig, oldMailbox, oldUid, targetFolder))
             .then(async (res) => {
               if (!res) return;
               await this.storage.mutateAccountIndex(input.accountId, (idx) => {
@@ -1217,6 +1297,7 @@ export class EmailService {
               });
             })
             .catch(() => {});
+          this.trackPendingImapMove(input.accountId, input.id, moveTask);
         }
       }
     }
@@ -1227,35 +1308,20 @@ export class EmailService {
   }
 
   async deleteMessagePermanently(accountId: string, id: string): Promise<void> {
+    await this.waitForPendingImapMoves(accountId, id);
+
     const account = await this.storage.getDecryptedAccount(accountId);
-    let removed: MessageSummary | undefined;
-
-    await this.storage.mutateAccountIndex(accountId, (idx) => {
-      const pos = idx.messages.findIndex((m) => m.id === id);
-      if (pos >= 0) {
-        removed = idx.messages[pos];
-        idx.messages.splice(pos, 1);
-        if (removed.remoteUid) {
-          const isImap = account?.receiveProtocol === "imap" && !removed.id.startsWith("pop3:");
-          const key =
-            isImap && removed.remoteMailbox
-              ? encodeScopedUid(removed.remoteMailbox, removed.remoteUid)
-              : removed.remoteUid;
-          idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, key);
-        }
-      }
-    });
-
-    await this.storage.removeMessageArtifacts(accountId, id);
+    const idx = await this.storage.loadAccountIndex(accountId);
+    const target = idx.messages.find((m) => m.id === id);
 
     if (
-      removed?.remoteUid &&
-      removed.remoteMailbox &&
+      target?.remoteUid &&
+      target.remoteMailbox &&
       account &&
       account.receiveProtocol === "imap" &&
-      !removed.id.startsWith("pop3:")
+      !target.id.startsWith("pop3:")
     ) {
-      void deleteImapMessagePermanently(
+      await this.imapOps.deleteImapMessagePermanently(
         {
           host: account.receiveHost,
           port: account.receivePort,
@@ -1263,10 +1329,28 @@ export class EmailService {
           username: account.username,
           password: account.password,
         },
-        removed.remoteMailbox,
-        removed.remoteUid,
-      ).catch(() => {});
+        target.remoteMailbox,
+        target.remoteUid,
+      );
     }
+
+    await this.storage.mutateAccountIndex(accountId, (currentIdx) => {
+      const pos = currentIdx.messages.findIndex((m) => m.id === id);
+      if (pos >= 0) {
+        const removed = currentIdx.messages[pos];
+        currentIdx.messages.splice(pos, 1);
+        if (removed.remoteUid) {
+          const isImap = account?.receiveProtocol === "imap" && !removed.id.startsWith("pop3:");
+          const key =
+            isImap && removed.remoteMailbox
+              ? encodeScopedUid(removed.remoteMailbox, removed.remoteUid)
+              : removed.remoteUid;
+          currentIdx.deletedRemoteUids = appendDeletedRemoteUid(currentIdx.deletedRemoteUids, key);
+        }
+      }
+    });
+
+    await this.storage.removeMessageArtifacts(accountId, id);
 
     const { counts } = await this.storage.computeCountsAndAccounts();
     this.emit({ type: "updated", accountId, unreadCount: counts.inboxUnread });
@@ -1278,6 +1362,110 @@ export class EmailService {
     let deleted = 0;
 
     for (const acc of targets) {
+      await this.waitForPendingImapMoves(acc.id);
+
+      if (acc.receiveProtocol === "imap") {
+        const decrypted = await this.storage.getDecryptedAccount(acc.id);
+        if (!decrypted) continue;
+
+        const idx = await this.storage.loadAccountIndex(acc.id);
+        const localTrashMessages = idx.messages.filter((m) => m.folder === "trash");
+        const targetTrashIds = new Set(localTrashMessages.map((m) => m.id));
+
+        const imapConfig: ImapConfig = {
+          host: decrypted.receiveHost,
+          port: decrypted.receivePort,
+          security: decrypted.receiveSecurity,
+          username: decrypted.username,
+          password: decrypted.password,
+        };
+
+        const remoteTrashResult = await this.imapOps.emptyImapTrashMailbox(imapConfig);
+
+        const nonTrashUidsByMailbox = new Map<string, string[]>();
+        for (const msg of localTrashMessages) {
+          if (!msg.remoteMailbox || !msg.remoteUid || msg.id.startsWith("pop3:")) continue;
+          if (remoteTrashResult.mailbox && msg.remoteMailbox === remoteTrashResult.mailbox) {
+            continue;
+          }
+          let uids = nonTrashUidsByMailbox.get(msg.remoteMailbox);
+          if (!uids) {
+            uids = [];
+            nonTrashUidsByMailbox.set(msg.remoteMailbox, uids);
+          }
+          uids.push(msg.remoteUid);
+        }
+
+        for (const [mailbox, uids] of nonTrashUidsByMailbox) {
+          await this.imapOps.deleteImapMessagesBatch(imapConfig, mailbox, uids);
+        }
+
+        const hasStaleTrashDeletedUids =
+          remoteTrashResult.mailbox !== null &&
+          idx.deletedRemoteUids.some((entry) => {
+            const parsed = parseScopedUid(entry);
+            return parsed !== null && parsed.mailbox === remoteTrashResult.mailbox;
+          });
+
+        const removed: MessageSummary[] = [];
+        if (localTrashMessages.length > 0 || hasStaleTrashDeletedUids) {
+          await this.storage.mutateAccountIndex(acc.id, (currentIdx) => {
+            if (remoteTrashResult.mailbox) {
+              const emptiedMailbox = remoteTrashResult.mailbox;
+              currentIdx.deletedRemoteUids = currentIdx.deletedRemoteUids.filter((entry) => {
+                const parsed = parseScopedUid(entry);
+                return !(parsed && parsed.mailbox === emptiedMailbox);
+              });
+            }
+
+            const remaining: MessageSummary[] = [];
+            for (const msg of currentIdx.messages) {
+              if (msg.folder === "trash" && targetTrashIds.has(msg.id)) {
+                removed.push(msg);
+                if (msg.remoteUid) {
+                  const isImap = !msg.id.startsWith("pop3:");
+                  if (
+                    isImap &&
+                    msg.remoteMailbox &&
+                    remoteTrashResult.mailbox &&
+                    msg.remoteMailbox === remoteTrashResult.mailbox
+                  ) {
+                    continue;
+                  }
+                  const key =
+                    isImap && msg.remoteMailbox
+                      ? encodeScopedUid(msg.remoteMailbox, msg.remoteUid)
+                      : msg.remoteUid;
+                  currentIdx.deletedRemoteUids = appendDeletedRemoteUid(
+                    currentIdx.deletedRemoteUids,
+                    key,
+                  );
+                }
+              } else {
+                remaining.push(msg);
+              }
+            }
+            currentIdx.messages = remaining;
+          });
+        }
+
+        for (const msg of removed) {
+          await this.storage.removeMessageArtifacts(acc.id, msg.id);
+        }
+
+        const localInTrashMailboxCount = removed.filter(
+          (msg) =>
+            remoteTrashResult.mailbox !== null &&
+            (msg.remoteMailbox === remoteTrashResult.mailbox ||
+              (!msg.remoteMailbox && msg.id.startsWith("imap:"))),
+        ).length;
+        const localNonTrashMailboxCount = removed.length - localInTrashMailboxCount;
+        deleted +=
+          localNonTrashMailboxCount +
+          Math.max(localInTrashMailboxCount, remoteTrashResult.deletedCount);
+        continue;
+      }
+
       const removed: MessageSummary[] = [];
 
       await this.storage.mutateAccountIndex(acc.id, (idx) => {
@@ -1286,12 +1474,7 @@ export class EmailService {
           if (msg.folder === "trash") {
             removed.push(msg);
             if (msg.remoteUid) {
-              const isImap = acc.receiveProtocol === "imap" && !msg.id.startsWith("pop3:");
-              const key =
-                isImap && msg.remoteMailbox
-                  ? encodeScopedUid(msg.remoteMailbox, msg.remoteUid)
-                  : msg.remoteUid;
-              idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, key);
+              idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, msg.remoteUid);
             }
           } else {
             remaining.push(msg);
@@ -1305,35 +1488,6 @@ export class EmailService {
 
       for (const msg of removed) {
         await this.storage.removeMessageArtifacts(acc.id, msg.id);
-      }
-
-      if (acc.receiveProtocol === "imap") {
-        const uidsByMailbox = new Map<string, string[]>();
-        for (const msg of removed) {
-          if (!msg.remoteMailbox || !msg.remoteUid || msg.id.startsWith("pop3:")) continue;
-          let uids = uidsByMailbox.get(msg.remoteMailbox);
-          if (!uids) {
-            uids = [];
-            uidsByMailbox.set(msg.remoteMailbox, uids);
-          }
-          uids.push(msg.remoteUid);
-        }
-
-        if (uidsByMailbox.size > 0) {
-          const decrypted = await this.storage.getDecryptedAccount(acc.id);
-          if (decrypted) {
-            const imapConfig = {
-              host: decrypted.receiveHost,
-              port: decrypted.receivePort,
-              security: decrypted.receiveSecurity,
-              username: decrypted.username,
-              password: decrypted.password,
-            };
-            for (const [mailbox, uids] of uidsByMailbox) {
-              void deleteImapMessagesBatch(imapConfig, mailbox, uids).catch(() => {});
-            }
-          }
-        }
       }
     }
 

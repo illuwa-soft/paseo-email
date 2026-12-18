@@ -48,6 +48,11 @@ export interface ImapMoveResult {
   newUid?: string;
 }
 
+export interface ImapEmptyTrashResult {
+  mailbox: string | null;
+  deletedCount: number;
+}
+
 export const SENT_FALLBACK_NAMES: readonly string[] = [
   "Sent",
   "Sent Messages",
@@ -536,7 +541,10 @@ export async function deleteImapMessagesBatch(
   try {
     const lock = await client.getMailboxLock(mailbox);
     try {
-      await client.messageDelete(uidRange, { uid: true });
+      const deleted = await client.messageDelete(uidRange, { uid: true });
+      if (!deleted) {
+        throw new Error(`Failed to delete IMAP messages (${uidRange}) from "${mailbox}"`);
+      }
     } finally {
       lock.release();
     }
@@ -551,4 +559,40 @@ export async function deleteImapMessagePermanently(
   uid: string,
 ): Promise<void> {
   await deleteImapMessagesBatch(config, mailbox, [uid]);
+}
+
+export async function emptyImapTrashMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
+  const client = createImapClient(config);
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    const mailboxes = await client.list();
+    const trashPath = findMailboxBySpecialUse(mailboxes, "\\Trash", TRASH_FALLBACK_NAMES);
+    if (!trashPath || trashPath.toUpperCase() === "INBOX") {
+      return { mailbox: null, deletedCount: 0 };
+    }
+
+    const lock = await client.getMailboxLock(trashPath);
+    try {
+      const mailboxInfo = client.mailbox;
+      const exists =
+        mailboxInfo && typeof mailboxInfo !== "boolean" && typeof mailboxInfo.exists === "number"
+          ? mailboxInfo.exists
+          : 0;
+      if (exists <= 0) {
+        return { mailbox: trashPath, deletedCount: 0 };
+      }
+
+      const deleted = await client.messageDelete("1:*");
+      if (!deleted) {
+        throw new Error(`Failed to empty IMAP trash mailbox "${trashPath}"`);
+      }
+
+      return { mailbox: trashPath, deletedCount: exists };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await client.logout().catch(() => client.close());
+  }
 }
