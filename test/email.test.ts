@@ -1199,6 +1199,33 @@ test("sendSmtpMail handles quotes, backslashes, and CJK in fromName and strips C
   }
 });
 
+test("sendSmtpMail rejects ambiguous recipients instead of delivering to an unintended domain", async () => {
+  const smtp = await startMockSmtpServer();
+  try {
+    await assert.rejects(
+      sendSmtpMail(
+        {
+          host: "127.0.0.1",
+          port: smtp.port,
+          security: "none",
+          username: "sender@example.com",
+          password: "secret",
+        },
+        {
+          fromName: "Sender",
+          fromEmail: "sender@example.com",
+          to: ["user@evil.example @company.example"],
+          subject: "Ambiguous recipient hardening test",
+          text: "This message must not be sent",
+        },
+      ),
+    );
+    assert.equal(smtp.received.length, 0);
+  } finally {
+    smtp.server.close();
+  }
+});
+
 // ============================================================================
 // 6. EmailService flows
 // ============================================================================
