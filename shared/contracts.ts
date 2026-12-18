@@ -1,4 +1,10 @@
-import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import {
+  defineAttachmentSource,
+  defineRpc,
+  defineSettings,
+  defineSubscription,
+  PluginAttachmentSearchPayloadSchema,
+} from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const ReceiveProtocolSchema = z.enum(["imap", "pop3", "none"]);
@@ -26,6 +32,7 @@ export const LayoutModeSchema = z.enum(["classic", "vertical"]);
 export const MessageListStyleSchema = z.enum(["table", "cards"]);
 export const MailFormatSchema = z.enum(["html", "txt", "eml"]);
 export const ExportFormatSchema = z.enum(["eml"]);
+export const AiPermissionModeSchema = z.enum(["read_only", "draft_only", "full"]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -41,6 +48,7 @@ export type LayoutMode = z.infer<typeof LayoutModeSchema>;
 export type MessageListStyle = z.infer<typeof MessageListStyleSchema>;
 export type MailFormat = z.infer<typeof MailFormatSchema>;
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
+export type AiPermissionMode = z.infer<typeof AiPermissionModeSchema>;
 
 export const FolderCountsSchema = z.object({
   inboxUnread: z.number().int().nonnegative(),
@@ -218,6 +226,10 @@ export const EmailSettings = defineSettings({
     layoutMode: LayoutModeSchema.default("vertical"),
     messageListStyle: MessageListStyleSchema.default("cards"),
     unifiedFolders: z.boolean().default(false),
+    aiToolsEnabled: z.boolean().default(true),
+    aiPermissionMode: AiPermissionModeSchema.default("draft_only"),
+    aiAllowBackgroundAgents: z.boolean().default(false),
+    aiAllowedAccountIds: z.array(SafeAccountIdSchema).default([]),
   }),
 });
 
@@ -461,6 +473,23 @@ export const exportMessageRpc = defineRpc({
     savedPath: z.string().optional(),
     contentBase64: z.string().optional(),
   }),
+});
+
+export const searchEmailAttachmentsRpc = defineRpc({
+  name: "email.attachments.search",
+  input: z.object({
+    query: z.string(),
+  }),
+  output: PluginAttachmentSearchPayloadSchema,
+});
+
+export const emailAttachmentSource = defineAttachmentSource({
+  id: "email-messages",
+  title: "Email",
+  icon: "Mail",
+  pickerTitle: "Attach Email",
+  searchPlaceholder: "Search emails by subject, sender, or content",
+  search: searchEmailAttachmentsRpc,
 });
 
 export const emailEventsSub = defineSubscription({

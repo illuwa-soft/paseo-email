@@ -1,6 +1,7 @@
 import {
   type PluginHostProps,
   type PluginSurfaceProps,
+  useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
 import {
@@ -16,9 +17,15 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { EmailSettings } from "../shared/contracts";
+import { EmailSettings, listStateRpc, type AiPermissionMode } from "../shared/contracts";
+import { formatAccountDisplayLabel, formatAccountEmailLabel } from "../shared/format";
+import {
+  computeNextAiAllowedAccountIds,
+  resolveAiAccountWhitelistState,
+} from "./aiAccountWhitelist";
 import { useEmailTranslation } from "./i18n";
 
 const PRESET_INTERVALS = [0, 1, 3, 5, 10, 15, 30, 60] as const;
@@ -39,7 +46,14 @@ interface EmailSettingsFormProps {
 export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
   const { t } = useEmailTranslation();
   const toast = useToast();
+  const fetchState = useRpc(listStateRpc);
   const settings = useSettings(EmailSettings);
+  const stateQuery = useQuery({
+    queryKey: ["email", "state"],
+    queryFn: () => fetchState({}),
+    staleTime: 30_000,
+  });
+  const accounts = stateQuery.data?.accounts ?? [];
 
   const [customMode, setCustomMode] = useState(false);
   const [customInput, setCustomInput] = useState("10");
@@ -245,6 +259,36 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
     values.syncIntervalMinutes === 0 && values.notifyNewMail
       ? t("settings.notifyManualWarning")
       : t("settings.notifyNewMailHint");
+
+  const availableAccountIds = accounts.map((a) => a.id);
+  const isAccountsLoading = stateQuery.isLoading && !stateQuery.data;
+  const { activeWhitelist, isAllAccountsAllowed, hasStaleEmptyWhitelist } =
+    resolveAiAccountWhitelistState(
+      values.aiAllowedAccountIds,
+      availableAccountIds,
+      isAccountsLoading,
+    );
+  const aiControlsDisabled = settings.saving || !values.aiToolsEnabled;
+  const aiAllowedAccountsHint =
+    hasStaleEmptyWhitelist && accounts.length === 0
+      ? t("settings.aiAllowedAccountsStaleWarning")
+      : t("settings.aiAllowedAccountsHint");
+
+  const handleSelectAllAiAccounts = () => {
+    if (aiControlsDisabled || isAllAccountsAllowed) return;
+    void persist({ ...values, aiAllowedAccountIds: [] });
+  };
+
+  const handleToggleAiAccount = (accountId: string) => {
+    if (aiControlsDisabled) return;
+    const next = computeNextAiAllowedAccountIds(
+      values.aiAllowedAccountIds,
+      availableAccountIds,
+      accountId,
+    );
+    if (next === null) return;
+    void persist({ ...values, aiAllowedAccountIds: next });
+  };
 
   return (
     <View style={styles.formWrap}>
@@ -454,6 +498,184 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title={t("settings.sectionAi")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("settings.aiToolsEnabled")}
+            hint={t("settings.aiToolsEnabledHint")}
+            value={values.aiToolsEnabled}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving) return;
+              void persist({ ...values, aiToolsEnabled: next });
+            }}
+          />
+
+          <SettingsSelect<AiPermissionMode>
+            label={t("settings.aiPermissionMode")}
+            hint={t("settings.aiPermissionModeHint")}
+            value={values.aiPermissionMode}
+            options={[
+              { label: t("settings.aiModeReadOnly"), value: "read_only" },
+              { label: t("settings.aiModeDraftOnly"), value: "draft_only" },
+              { label: t("settings.aiModeFull"), value: "full" },
+            ]}
+            disabled={aiControlsDisabled}
+            onValueChange={(next) => {
+              if (aiControlsDisabled) return;
+              if (
+                (next === "read_only" || next === "draft_only" || next === "full") &&
+                next !== values.aiPermissionMode
+              ) {
+                void persist({ ...values, aiPermissionMode: next });
+              }
+            }}
+          />
+
+          <SettingsSwitch
+            label={t("settings.aiAllowBackgroundAgents")}
+            hint={t("settings.aiAllowBackgroundAgentsHint")}
+            value={values.aiAllowBackgroundAgents}
+            disabled={aiControlsDisabled}
+            onValueChange={(next) => {
+              if (aiControlsDisabled) return;
+              void persist({ ...values, aiAllowBackgroundAgents: next });
+            }}
+          />
+
+          <SettingsRow
+            label={t("settings.aiAllowedAccounts")}
+            hint={aiAllowedAccountsHint}
+          >
+            {isAccountsLoading ? (
+              <View style={styles.accountsLoadingRow}>
+                <Loading />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                  {t("app.loading")}
+                </Text>
+              </View>
+            ) : accounts.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                {t("settings.aiAllowedAccountsEmpty")}
+              </Text>
+            ) : (
+              <View style={styles.accountSelectorCol}>
+                <View style={[styles.accountChipWrap, { opacity: aiControlsDisabled ? 0.5 : 1 }]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={aiControlsDisabled}
+                    onPress={handleSelectAllAiAccounts}
+                    style={[
+                      styles.accountChip,
+                      {
+                        backgroundColor: isAllAccountsAllowed
+                          ? theme.colors.accent
+                          : theme.colors.surface0,
+                        borderColor: isAllAccountsAllowed
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={isAllAccountsAllowed ? "Check" : "Layers"}
+                      size={13}
+                      color={
+                        isAllAccountsAllowed
+                          ? theme.colors.accentForeground
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      style={{
+                        color: isAllAccountsAllowed
+                          ? theme.colors.accentForeground
+                          : theme.colors.foreground,
+                        fontSize: fontSizeSm,
+                        fontWeight: isAllAccountsAllowed ? "600" : "500",
+                      }}
+                    >
+                      {t("settings.aiAllAccounts")}
+                    </Text>
+                  </Pressable>
+
+                  {accounts.map((acc) => {
+                    const selected = !isAllAccountsAllowed && activeWhitelist.includes(acc.id);
+                    const displayName = formatAccountDisplayLabel(acc);
+                    const emailLabel = formatAccountEmailLabel(acc.email);
+                    const chipLabel =
+                      displayName.toLowerCase() === emailLabel.toLowerCase()
+                        ? emailLabel
+                        : `${displayName} (${emailLabel})`;
+                    return (
+                      <Pressable
+                        key={acc.id}
+                        accessibilityRole="button"
+                        disabled={aiControlsDisabled}
+                        onPress={() => handleToggleAiAccount(acc.id)}
+                        style={[
+                          styles.accountChip,
+                          {
+                            backgroundColor: selected
+                              ? theme.colors.accent
+                              : theme.colors.surface0,
+                            borderColor: selected ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.accountDot,
+                            {
+                              backgroundColor: selected
+                                ? theme.colors.accentForeground
+                                : acc.color || theme.colors.accent,
+                            },
+                          ]}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: selected
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
+                            fontSize: fontSizeSm,
+                            fontWeight: selected ? "600" : "400",
+                            maxWidth: 220,
+                          }}
+                        >
+                          {chipLabel}
+                        </Text>
+                        {selected ? (
+                          <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                {hasStaleEmptyWhitelist ? (
+                  <View
+                    style={[
+                      styles.staleWarningBanner,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.statusWarning,
+                      },
+                    ]}
+                  >
+                    <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                    <Text style={{ flex: 1, fontSize: fontSizeSm, color: theme.colors.statusWarning }}>
+                      {t("settings.aiAllowedAccountsStaleWarning")}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            )}
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settings.sectionReset")}>
         <SettingsCard>
           <SettingsAction
@@ -553,6 +775,47 @@ const styles = StyleSheet.create({
   applyBtn: {
     paddingHorizontal: 12,
     paddingVertical: 6,
+    borderRadius: 4,
+  },
+  accountsLoadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  accountSelectorCol: {
+    gap: 8,
+    alignItems: "flex-end",
+    maxWidth: 360,
+  },
+  accountChipWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    justifyContent: "flex-end",
+    maxWidth: 360,
+  },
+  staleWarningBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 5,
+    borderWidth: 1,
+    width: "100%",
+  },
+  accountChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  accountDot: {
+    width: 7,
+    height: 7,
     borderRadius: 4,
   },
 });

@@ -299,6 +299,8 @@ const en = {
     aiAllowedAccountsHint: "Choose whether AI agents can access all configured accounts or only selected ones",
     aiAllAccounts: "All Accounts",
     aiAllowedAccountsEmpty: "No email accounts configured yet",
+    aiAllowedAccountsStaleWarning:
+      "Previously allowed accounts no longer exist. AI currently has no access to any account until you select an account or choose All Accounts.",
     resetLabel: "Restore Default Settings",
     resetHint: "Reset layout, polling interval, notifications, reading, and AI preferences to defaults",
     resetAction: "Reset",
@@ -698,6 +700,8 @@ const zhCN: EmailMessages = {
     aiAllowedAccountsHint: "选择允许 AI 访问全部邮箱账号，或仅限勾选的账号",
     aiAllAccounts: "全部账号",
     aiAllowedAccountsEmpty: "尚未配置任何邮箱账号",
+    aiAllowedAccountsStaleWarning:
+      "先前允许的账号已不存在。在您重新选择账号或切换为“全部账号”前，AI 当前无法访问任何邮箱账号。",
     resetLabel: "恢复默认设置",
     resetHint: "将布局、轮询间隔、新邮件通知、阅读与 AI 选项重置为默认值",
     resetAction: "恢复默认",

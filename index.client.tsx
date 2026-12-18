@@ -3,6 +3,7 @@ import { EmailScreen } from "./client/EmailScreen";
 import { emailTranslations } from "./client/i18n";
 import { EmailSettingsScreen } from "./client/SettingsScreen";
 import { EmailSidebarItem } from "./client/SidebarEntry";
+import { emailAttachmentSource } from "./shared/contracts";
 
 export default function contribute(client: PluginClientContext) {
   const removeScreen = client.addScreen({
@@ -81,7 +82,15 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeAttachmentSource = client.addAttachmentSource({
+    ...emailAttachmentSource,
+    title: emailTranslations.message("attachments.title"),
+    pickerTitle: emailTranslations.message("attachments.pickerTitle"),
+    searchPlaceholder: emailTranslations.message("attachments.searchPlaceholder"),
+  });
+
   return () => {
+    removeAttachmentSource();
     removeSlash();
     removeSettingsCmd();
     removeComposeCmd();

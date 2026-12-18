@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { EmailAgentTools } from "./server/agent-tools";
 import { EmailService } from "./server/service";
 import {
   deleteAccountRpc,
@@ -16,6 +17,7 @@ import {
   listStateRpc,
   saveAccountRpc,
   saveDraftRpc,
+  searchEmailAttachmentsRpc,
   sendEmailRpc,
   syncAccountsRpc,
   testAccountRpc,
@@ -25,6 +27,7 @@ import {
 export default function contribute(server: PluginServerContext) {
   const service = new EmailService({ notifications: server.notifications });
   service.configure({ syncIntervalMinutes: 5, notifyNewMail: true });
+  const agentTools = new EmailAgentTools(service);
   const settings = server.registerSettings(EmailSettings);
 
   const applySettings = (state: Awaited<ReturnType<typeof settings.read>>) => {
@@ -33,13 +36,20 @@ export default function contribute(server: PluginServerContext) {
         syncIntervalMinutes: state.values.syncIntervalMinutes,
         notifyNewMail: state.values.notifyNewMail,
       });
+      agentTools.configure({
+        aiToolsEnabled: state.values.aiToolsEnabled,
+        aiPermissionMode: state.values.aiPermissionMode,
+        aiAllowBackgroundAgents: state.values.aiAllowBackgroundAgents,
+        aiAllowedAccountIds: state.values.aiAllowedAccountIds,
+      });
     }
   };
 
-  void settings.read().then(applySettings).catch(() => {});
+  const settingsReady = settings.read().then(applySettings).catch(() => {});
   const stopSettings = settings.subscribe((state) => {
     applySettings(state);
   });
+  const stopAgentTools = agentTools.install(server, { ready: settingsReady });
 
   server.handle(listStateRpc, async () => service.getState());
 
@@ -99,6 +109,10 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(exportMessageRpc, async (input) => service.exportMessage(input));
 
+  server.handle(searchEmailAttachmentsRpc, async (input) =>
+    agentTools.searchAttachments(input.query),
+  );
+
   server.handle(emailEventsSub, (_input, context) => {
     const unsubscribe = service.subscribe((event) => {
       void context.push(event).catch(() => {});
@@ -107,6 +121,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    stopAgentTools();
     stopSettings();
     service.dispose();
   };
