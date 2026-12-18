@@ -59,12 +59,26 @@ export interface ImapEmptyTrashResult {
   deletedCount: number;
 }
 
+export interface ImapAppendDraftResult {
+  mailbox: string;
+  uid?: string;
+  replacedDeleted?: boolean;
+}
+
 export const SENT_FALLBACK_NAMES: readonly string[] = [
   "Sent",
   "Sent Messages",
   "Sent Items",
   "已发送",
   "[Gmail]/Sent Mail",
+];
+
+export const DRAFTS_FALLBACK_NAMES: readonly string[] = [
+  "Drafts",
+  "Draft",
+  "草稿箱",
+  "草稿",
+  "[Gmail]/Drafts",
 ];
 
 export const ARCHIVE_FALLBACK_NAMES: readonly string[] = [
@@ -240,6 +254,7 @@ function findMailboxBySpecialUse(
 
 export interface ResolvedSystemMailboxes {
   sent: string | null;
+  drafts: string | null;
   archive: string | null;
   spam: string | null;
   trash: string | null;
@@ -265,6 +280,12 @@ export function resolveSystemMailboxes(list: ListResponse[]): ResolvedSystemMail
     pathToFolder.set(sent, "sent");
   }
 
+  const drafts = findMailboxBySpecialUse(list, "\\Drafts", DRAFTS_FALLBACK_NAMES, used);
+  if (drafts) {
+    used.add(drafts);
+    pathToFolder.set(drafts, "drafts");
+  }
+
   const archive = findMailboxBySpecialUse(list, "\\Archive", ARCHIVE_FALLBACK_NAMES, used);
   if (archive) {
     used.add(archive);
@@ -283,7 +304,7 @@ export function resolveSystemMailboxes(list: ListResponse[]): ResolvedSystemMail
     pathToFolder.set(trash, "trash");
   }
 
-  return { sent, archive, spam, trash, pathToFolder };
+  return { sent, drafts, archive, spam, trash, pathToFolder };
 }
 
 export async function listImapMailboxes(config: ImapConfig): Promise<RemoteMailboxInfo[]> {
@@ -351,6 +372,7 @@ export async function syncImapAccount(
   limits: {
     inbox?: number;
     sent?: number;
+    drafts?: number;
     archive?: number;
     spam?: number;
     trash?: number;
@@ -377,6 +399,10 @@ export async function syncImapAccount(
     if (resolved.sent) {
       seenPaths.add(resolved.sent);
       targets.push({ path: resolved.sent, folder: "sent", max: limits.sent ?? 25 });
+    }
+    if (resolved.drafts) {
+      seenPaths.add(resolved.drafts);
+      targets.push({ path: resolved.drafts, folder: "drafts", max: limits.drafts ?? 25 });
     }
     if (resolved.archive) {
       seenPaths.add(resolved.archive);
@@ -454,7 +480,7 @@ export async function syncImapAccount(
           }
 
           const flags = msg.flags ?? new Set<string>();
-          const read = flags.has("\\Seen");
+          const read = target.folder === "drafts" ? true : flags.has("\\Seen");
           const starred = flags.has("\\Flagged");
           const size =
             typeof msg.size === "number" && Number.isFinite(msg.size) && msg.size >= 0
@@ -556,7 +582,7 @@ export async function syncImapAccount(
                 cc: parsed.cc.length > 0 ? parsed.cc : undefined,
                 date: parsed.date,
                 snippet: parsed.snippet,
-                read: flags.has("\\Seen"),
+                read: target.folder === "drafts" ? true : flags.has("\\Seen"),
                 starred: flags.has("\\Flagged"),
                 hasAttachments: nonInlineAttachments.length > 0,
                 attachmentCount: nonInlineAttachments.length,
@@ -805,4 +831,92 @@ export async function emptyImapTrashMailbox(config: ImapConfig): Promise<ImapEmp
 
 export async function emptyImapSpamMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
   return emptyImapSpecialMailbox(config, "spam");
+}
+
+export async function appendImapDraft(
+  config: ImapConfig,
+  raw: Buffer,
+  options?: {
+    replace?: { mailbox: string; uid: string };
+    date?: Date;
+    starred?: boolean;
+  },
+): Promise<ImapAppendDraftResult | null> {
+  const client = createImapClient(config);
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    const mailboxes = await client.list();
+    const resolved = resolveSystemMailboxes(mailboxes);
+    const targetPath = resolved.drafts;
+    if (!targetPath || targetPath.toUpperCase() === "INBOX") {
+      return null;
+    }
+
+    const flags = options?.starred
+      ? ["\\Draft", "\\Seen", "\\Flagged"]
+      : ["\\Draft", "\\Seen"];
+
+    let appendedUid: string | undefined;
+    let replacedDeleted: boolean | undefined;
+    const replaceMailbox = options?.replace?.mailbox;
+    const replaceNumericUid = options?.replace ? parsePositiveUid(options.replace.uid) : null;
+
+    const lock = await client.getMailboxLock(targetPath);
+    try {
+      const appendRes = await client.append(targetPath, raw, flags, options?.date);
+      if (!appendRes) {
+        throw new Error(`Failed to save draft to "${targetPath}" on IMAP server`);
+      }
+      if (
+        typeof appendRes.uid === "number" &&
+        Number.isSafeInteger(appendRes.uid) &&
+        appendRes.uid > 0
+      ) {
+        appendedUid = String(appendRes.uid);
+      }
+
+      if (
+        replaceMailbox === targetPath &&
+        replaceNumericUid !== null &&
+        String(replaceNumericUid) !== appendedUid
+      ) {
+        try {
+          const deleted = await client.messageDelete(String(replaceNumericUid), { uid: true });
+          replacedDeleted = Boolean(deleted);
+        } catch {
+          // Best-effort cleanup of replaced remote draft after the new draft is already stored.
+          replacedDeleted = false;
+        }
+      }
+    } finally {
+      lock.release();
+    }
+
+    if (replaceMailbox && replaceMailbox !== targetPath && replaceNumericUid !== null) {
+      try {
+        const oldLock = await client.getMailboxLock(replaceMailbox);
+        try {
+          const deleted = await client.messageDelete(String(replaceNumericUid), { uid: true });
+          replacedDeleted = Boolean(deleted);
+        } finally {
+          oldLock.release();
+        }
+      } catch {
+        // Best-effort cleanup of replaced remote draft after the new draft is already stored.
+        replacedDeleted = false;
+      }
+    }
+
+    const result: ImapAppendDraftResult = { mailbox: targetPath };
+    if (appendedUid !== undefined) {
+      result.uid = appendedUid;
+    }
+    if (replacedDeleted !== undefined) {
+      result.replacedDeleted = replacedDeleted;
+    }
+    return result;
+  } finally {
+    await client.logout().catch(() => client.close());
+  }
 }

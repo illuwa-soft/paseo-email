@@ -34,6 +34,7 @@ import {
 } from "../shared/presets";
 import { renderEmailPdfBuffer, synthesizeEmlBuffer, type ExportAttachmentInput } from "./export";
 import {
+  appendImapDraft,
   deleteImapMessagePermanently,
   deleteImapMessagesBatch,
   emptyImapSpamMailbox,
@@ -252,6 +253,7 @@ export interface ImapOperations {
   fetchImapRawMessage: typeof fetchImapRawMessage;
   updateImapFlags: typeof updateImapFlags;
   moveImapMessage: typeof moveImapMessage;
+  appendImapDraft: typeof appendImapDraft;
   deleteImapMessagesBatch: typeof deleteImapMessagesBatch;
   deleteImapMessagePermanently: typeof deleteImapMessagePermanently;
   emptyImapTrashMailbox: typeof emptyImapTrashMailbox;
@@ -265,6 +267,7 @@ const DEFAULT_IMAP_OPERATIONS: ImapOperations = {
   fetchImapRawMessage,
   updateImapFlags,
   moveImapMessage,
+  appendImapDraft,
   deleteImapMessagesBatch,
   deleteImapMessagePermanently,
   emptyImapTrashMailbox,
@@ -1202,6 +1205,7 @@ export class EmailService {
     await this.waitForPendingImapMoves(account.id);
     const imapIndex = await this.storage.loadAccountIndex(account.id);
     const knownUidsByMailbox = new Map<string, Set<string>>();
+    const preSyncRemoteScopedUids = new Set<string>();
     const addKnownUid = (mailbox: string, uid: string) => {
       let set = knownUidsByMailbox.get(mailbox);
       if (!set) {
@@ -1214,6 +1218,7 @@ export class EmailService {
     for (const msg of imapIndex.messages) {
       if (!msg.remoteMailbox || !msg.remoteUid) continue;
       addKnownUid(msg.remoteMailbox, msg.remoteUid);
+      preSyncRemoteScopedUids.add(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
     }
     for (const entry of imapIndex.deletedRemoteUids) {
       const parsed = parseScopedUid(entry);
@@ -1282,7 +1287,7 @@ export class EmailService {
         const windowByMailbox = new Map(
           syncedWindows.map((w) => [
             w.remoteMailbox,
-            { minUid: w.minUid, presentSet: new Set(w.presentUids) },
+            { folder: w.folder, minUid: w.minUid, presentSet: new Set(w.presentUids) },
           ]),
         );
         const remaining: MessageSummary[] = [];
@@ -1290,12 +1295,22 @@ export class EmailService {
           const win = msg.remoteMailbox ? windowByMailbox.get(msg.remoteMailbox) : undefined;
           if (
             win &&
+            msg.remoteMailbox &&
             msg.remoteUid &&
+            preSyncRemoteScopedUids.has(encodeScopedUid(msg.remoteMailbox, msg.remoteUid)) &&
             (win.minUid === null || Number.parseInt(msg.remoteUid, 10) >= win.minUid) &&
             !win.presentSet.has(msg.remoteUid)
           ) {
             removedArtifactIds.push(msg.id);
             continue;
+          }
+          // If a previously custom-subscribed mailbox (e.g. Drafts) is now mapped to a
+          // built-in system folder, migrate its cached messages to the built-in folder.
+          if (win && win.folder !== "custom" && msg.folder === "custom") {
+            msg.folder = win.folder;
+            if (win.folder === "drafts") {
+              msg.read = true;
+            }
           }
           remaining.push(msg);
         }
@@ -1323,9 +1338,22 @@ export class EmailService {
         }
       }
 
+      const deletedRemoteUidSet = new Set(idx.deletedRemoteUids);
       const existingIds = new Set(idx.messages.map((m) => m.id));
       for (const item of filteredDownloaded) {
         if (existingIds.has(item.summary.id)) continue;
+        if (
+          item.summary.remoteMailbox &&
+          item.summary.remoteUid &&
+          deletedRemoteUidSet.has(
+            encodeScopedUid(item.summary.remoteMailbox, item.summary.remoteUid),
+          )
+        ) {
+          if (item.parsed) {
+            removedArtifactIds.push(item.summary.id);
+          }
+          continue;
+        }
 
         // Deduplicate UID-less local copies across all folders (e.g. locally sent messages or
         // messages moved on non-UIDPLUS servers) when the remote copy arrives in the same folder.
@@ -1367,6 +1395,16 @@ export class EmailService {
 
     for (const removedId of removedArtifactIds) {
       await this.storage.removeMessageArtifacts(account.id, removedId);
+    }
+
+    const mappedSystemPathsToPrune = new Set<string>();
+    for (const win of syncedWindows) {
+      if (win.folder !== "custom" && activeSubscribedPaths.has(win.remoteMailbox)) {
+        mappedSystemPathsToPrune.add(win.remoteMailbox);
+      }
+    }
+    if (mappedSystemPathsToPrune.size > 0) {
+      await this.storage.pruneSubscribedMailboxes(account.id, mappedSystemPathsToPrune);
     }
 
     return { newInboxMessages };
@@ -1876,16 +1914,26 @@ export class EmailService {
     const resolvedFrom = resolveOutgoingFrom(account, input.fromAddress);
 
     const draftOwnerId = input.draftAccountId ?? account.id;
+    let draftSummary: MessageSummary | undefined;
+    if (input.draftId) {
+      await this.waitForPendingImapMoves(draftOwnerId, input.draftId);
+      const draftIdx = await this.storage.loadAccountIndex(draftOwnerId);
+      const candidate = draftIdx.messages.find((m) => m.id === input.draftId);
+      if (candidate?.folder === "drafts") {
+        draftSummary = candidate;
+      }
+    }
+    const validDraftId = draftSummary?.id;
     const draftAttachments: OutgoingAttachment[] = [];
-    if (input.draftId && input.draftAttachmentIds && input.draftAttachmentIds.length > 0) {
-      const draftBody = await this.storage.loadMessageBody(draftOwnerId, input.draftId);
+    if (validDraftId && input.draftAttachmentIds && input.draftAttachmentIds.length > 0) {
+      const draftBody = await this.storage.loadMessageBody(draftOwnerId, validDraftId);
       if (draftBody) {
         const keepSet = new Set(input.draftAttachmentIds);
         for (const meta of draftBody.attachments) {
           if (!keepSet.has(meta.id)) continue;
           const content = await this.storage.loadAttachmentBuffer(
             draftOwnerId,
-            input.draftId,
+            validDraftId,
             meta.id,
           );
           if (content) {
@@ -1980,21 +2028,109 @@ export class EmailService {
       sentRaw,
     );
 
-    await this.storage.mutateAccountIndex(account.id, (idx) => {
-      idx.messages.unshift(summary);
-      if (input.draftId && draftOwnerId === account.id) {
-        idx.messages = idx.messages.filter((m) => m.id !== input.draftId);
-      }
-    });
-
-    if (input.draftId) {
-      if (draftOwnerId !== account.id) {
-        const draftId = input.draftId;
-        await this.storage.mutateAccountIndex(draftOwnerId, (idx) => {
-          idx.messages = idx.messages.filter((m) => m.id !== draftId);
+    let draftOwnerAccount: DecryptedAccount | null = null;
+    let finishTrackedDraftDelete: (() => void) | null = null;
+    if (
+      validDraftId &&
+      draftSummary?.folder === "drafts" &&
+      draftSummary.remoteMailbox &&
+      draftSummary.remoteUid &&
+      !draftSummary.id.startsWith("pop3:")
+    ) {
+      draftOwnerAccount =
+        draftOwnerId === account.id
+          ? account
+          : await this.storage.getDecryptedAccount(draftOwnerId);
+      if (draftOwnerAccount?.receiveProtocol === "imap") {
+        const trackedDelete = new Promise<void>((resolve) => {
+          finishTrackedDraftDelete = resolve;
         });
+        this.trackPendingImapMove(draftOwnerId, validDraftId, trackedDelete);
       }
-      await this.storage.removeMessageArtifacts(draftOwnerId, input.draftId);
+    }
+
+    try {
+      let remoteDraftDeleted = false;
+      if (
+        validDraftId &&
+        draftSummary?.folder === "drafts" &&
+        draftSummary.remoteMailbox &&
+        draftSummary.remoteUid &&
+        draftOwnerAccount?.receiveProtocol === "imap"
+      ) {
+        remoteDraftDeleted = await this.imapOps
+          .deleteImapMessagePermanently(
+            {
+              host: draftOwnerAccount.receiveHost,
+              port: draftOwnerAccount.receivePort,
+              security: draftOwnerAccount.receiveSecurity,
+              username: draftOwnerAccount.username,
+              password: draftOwnerAccount.password,
+            },
+            draftSummary.remoteMailbox,
+            draftSummary.remoteUid,
+          )
+          .then(
+            () => true,
+            () => false,
+          );
+      }
+
+      let removedLocalDraft = false;
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        idx.messages.unshift(summary);
+        if (validDraftId && draftOwnerId === account.id) {
+          const removedDraft = idx.messages.find((m) => m.id === validDraftId);
+          if (removedDraft?.folder === "drafts") {
+            removedLocalDraft = true;
+            idx.messages = idx.messages.filter((m) => m.id !== validDraftId);
+            if (
+              remoteDraftDeleted &&
+              removedDraft.remoteMailbox &&
+              removedDraft.remoteUid &&
+              account.receiveProtocol === "imap" &&
+              !removedDraft.id.startsWith("pop3:")
+            ) {
+              idx.deletedRemoteUids = appendDeletedRemoteUid(
+                idx.deletedRemoteUids,
+                encodeScopedUid(removedDraft.remoteMailbox, removedDraft.remoteUid),
+              );
+            }
+          }
+        }
+      });
+
+      if (validDraftId) {
+        if (draftOwnerId !== account.id) {
+          const isImapDraftOwner = draftOwnerAccount?.receiveProtocol === "imap";
+          await this.storage.mutateAccountIndex(draftOwnerId, (idx) => {
+            const removedDraft = idx.messages.find((m) => m.id === validDraftId);
+            if (removedDraft?.folder === "drafts") {
+              removedLocalDraft = true;
+              idx.messages = idx.messages.filter((m) => m.id !== validDraftId);
+              if (
+                remoteDraftDeleted &&
+                removedDraft.remoteMailbox &&
+                removedDraft.remoteUid &&
+                isImapDraftOwner &&
+                !removedDraft.id.startsWith("pop3:")
+              ) {
+                idx.deletedRemoteUids = appendDeletedRemoteUid(
+                  idx.deletedRemoteUids,
+                  encodeScopedUid(removedDraft.remoteMailbox, removedDraft.remoteUid),
+                );
+              }
+            }
+          });
+        }
+        if (removedLocalDraft) {
+          await this.storage.removeMessageArtifacts(draftOwnerId, validDraftId);
+        }
+      }
+    } finally {
+      if (finishTrackedDraftDelete) {
+        (finishTrackedDraftDelete as () => void)();
+      }
     }
 
     if (account.allowCustomFromPrefix && resolvedFrom.localPart) {
@@ -2020,8 +2156,7 @@ export class EmailService {
     attachments?: OutgoingAttachment[];
     keepAttachmentIds?: string[];
   }): Promise<MessageSummary> {
-    const accounts = await this.storage.listStoredAccounts();
-    const account = accounts.find((a) => a.id === input.accountId);
+    const account = await this.storage.getDecryptedAccount(input.accountId);
     if (!account) {
       throw new Error("Account not found");
     }
@@ -2037,19 +2172,28 @@ export class EmailService {
         : { address: resolved.fromEmail };
     }
 
-    const id = input.id?.startsWith("local:draft:") ? input.id : `local:draft:${randomUUID()}`;
+    const sourceAccountId = input.previousAccountId ?? account.id;
+    let existingDraft: MessageSummary | undefined;
+    if (input.id) {
+      await this.waitForPendingImapMoves(sourceAccountId, input.id);
+      const sourceIdx = await this.storage.loadAccountIndex(sourceAccountId);
+      const candidate = sourceIdx.messages.find((m) => m.id === input.id);
+      if (candidate?.folder === "drafts") {
+        existingDraft = candidate;
+      }
+    }
+    const existingDraftId = existingDraft?.id;
 
     const keptAttachments: Array<{ meta: AttachmentMeta; content: Buffer }> = [];
-    if (input.id && input.keepAttachmentIds && input.keepAttachmentIds.length > 0) {
-      const sourceAccountId = input.previousAccountId ?? account.id;
-      const existingBody = await this.storage.loadMessageBody(sourceAccountId, input.id);
+    if (existingDraftId && input.keepAttachmentIds && input.keepAttachmentIds.length > 0) {
+      const existingBody = await this.storage.loadMessageBody(sourceAccountId, existingDraftId);
       if (existingBody) {
         const keepSet = new Set(input.keepAttachmentIds);
         for (const meta of existingBody.attachments) {
           if (!keepSet.has(meta.id)) continue;
           const content = await this.storage.loadAttachmentBuffer(
             sourceAccountId,
-            input.id,
+            existingDraftId,
             meta.id,
           );
           if (content) {
@@ -2073,56 +2217,259 @@ export class EmailService {
     });
 
     const allAttachments = [...keptAttachments, ...newAttachments];
-
     const now = new Date().toISOString();
-    const summary: MessageSummary = {
-      id,
-      accountId: account.id,
-      folder: "drafts",
-      subject: input.subject.trim(),
-      from: draftFrom,
-      to: input.to.map(parseSimpleAddress),
-      cc: input.cc && input.cc.length > 0 ? input.cc.map(parseSimpleAddress) : undefined,
-      date: now,
-      snippet: makeSnippet(input.text || input.subject),
-      read: true,
-      starred: false,
-      hasAttachments: allAttachments.length > 0,
-      attachmentCount: allAttachments.length,
-      size: estimateMessageSize(input.text, null, allAttachments.map((a) => a.meta)),
-    };
+    const toList = input.to.map(parseSimpleAddress);
+    const ccList = input.cc && input.cc.length > 0 ? input.cc.map(parseSimpleAddress) : undefined;
+    const bccList =
+      input.bcc && input.bcc.length > 0 ? input.bcc.map(parseSimpleAddress) : undefined;
+    const starred = existingDraft?.starred ?? false;
 
-    await this.storage.saveMessageBody(
-      account.id,
-      id,
-      {
-        bcc: input.bcc && input.bcc.length > 0 ? input.bcc.map(parseSimpleAddress) : undefined,
-        text: input.text,
-        html: null,
-        attachments: allAttachments.map((a) => a.meta),
-        hasExternalImages: false,
-        externalImageOrigins: [],
-        inReplyTo: input.inReplyTo,
-        references: input.references,
-      },
-      allAttachments.map((a) => ({ id: a.meta.id, content: a.content })),
-    );
+    const sameAccountReplace =
+      account.receiveProtocol === "imap" &&
+      sourceAccountId === account.id &&
+      existingDraft?.folder === "drafts" &&
+      existingDraft.remoteMailbox &&
+      existingDraft.remoteUid &&
+      !existingDraft.id.startsWith("pop3:")
+        ? { mailbox: existingDraft.remoteMailbox, uid: existingDraft.remoteUid }
+        : undefined;
 
-    await this.storage.mutateAccountIndex(account.id, (idx) => {
-      const existingIdx = idx.messages.findIndex((m) => m.id === id);
-      if (existingIdx >= 0) {
-        idx.messages[existingIdx] = summary;
-      } else {
-        idx.messages.unshift(summary);
-      }
-    });
+    let id =
+      sourceAccountId === account.id && existingDraftId?.startsWith("local:draft:")
+        ? existingDraftId
+        : `local:draft:${randomUUID()}`;
+    let remoteMailbox: string | undefined;
+    let remoteUid: string | undefined;
+    let messageId: string | undefined;
+    let rawDraftBuf: Buffer | undefined;
 
-    if (input.previousAccountId && input.previousAccountId !== account.id && input.id) {
-      const oldId = input.id;
-      await this.storage.mutateAccountIndex(input.previousAccountId, (idx) => {
-        idx.messages = idx.messages.filter((m) => m.id !== oldId);
+    let finishTrackedSave: (() => void) | null = null;
+    if (account.receiveProtocol === "imap") {
+      const trackedSave = new Promise<void>((resolve) => {
+        finishTrackedSave = resolve;
       });
-      await this.storage.removeMessageArtifacts(input.previousAccountId, oldId);
+      this.trackPendingImapMove(account.id, existingDraftId ?? id, trackedSave);
+    }
+
+    let summary!: MessageSummary;
+    try {
+      let replacedRemoteDeleted = false;
+      if (account.receiveProtocol === "imap") {
+        const domain = extractEmailDomain(draftFrom.address) || "local.paseo";
+        const draftMessageId = `<draft-${randomUUID()}@${domain}>`;
+        const draftDetailForEml: MessageDetail = {
+          id,
+          accountId: account.id,
+          folder: "drafts",
+          messageId: draftMessageId,
+          subject: input.subject.trim(),
+          from: draftFrom,
+          to: toList,
+          cc: ccList,
+          bcc: bccList,
+          date: now,
+          snippet: makeSnippet(input.text || input.subject),
+          read: true,
+          starred,
+          hasAttachments: allAttachments.length > 0,
+          attachmentCount: allAttachments.length,
+          text: input.text,
+          html: null,
+          attachments: allAttachments.map((a) => a.meta),
+          hasExternalImages: false,
+          externalImageOrigins: [],
+          inReplyTo: input.inReplyTo,
+          references: input.references,
+        };
+        const synthesized = await synthesizeEmlBuffer(
+          draftDetailForEml,
+          allAttachments.map((a) => ({
+            filename: a.meta.filename,
+            contentType: a.meta.contentType,
+            content: a.content,
+          })),
+        );
+
+        const remoteResult = await this.imapOps.appendImapDraft(
+          {
+            host: account.receiveHost,
+            port: account.receivePort,
+            security: account.receiveSecurity,
+            username: account.username,
+            password: account.password,
+          },
+          synthesized,
+          {
+            replace: sameAccountReplace,
+            date: new Date(now),
+            starred,
+          },
+        );
+
+        if (remoteResult) {
+          replacedRemoteDeleted = remoteResult.replacedDeleted === true;
+          messageId = draftMessageId;
+          rawDraftBuf = synthesized;
+          if (remoteResult.uid) {
+            id = `imap:${remoteResult.mailbox}:${remoteResult.uid}`;
+            remoteMailbox = remoteResult.mailbox;
+            remoteUid = remoteResult.uid;
+          } else {
+            id = `local:draft:${randomUUID()}`;
+            remoteMailbox = undefined;
+            remoteUid = undefined;
+          }
+        }
+      }
+
+      summary = {
+        id,
+        accountId: account.id,
+        folder: "drafts",
+        ...(remoteUid ? { remoteUid } : {}),
+        ...(remoteMailbox ? { remoteMailbox } : {}),
+        ...(messageId ? { messageId } : {}),
+        subject: input.subject.trim(),
+        from: draftFrom,
+        to: toList,
+        cc: ccList,
+        date: now,
+        snippet: makeSnippet(input.text || input.subject),
+        read: true,
+        starred,
+        hasAttachments: allAttachments.length > 0,
+        attachmentCount: allAttachments.length,
+        size: rawDraftBuf
+          ? rawDraftBuf.length
+          : estimateMessageSize(input.text, null, allAttachments.map((a) => a.meta)),
+      };
+
+      await this.storage.saveMessageBody(
+        account.id,
+        id,
+        {
+          bcc: bccList,
+          text: input.text,
+          html: null,
+          attachments: allAttachments.map((a) => a.meta),
+          hasExternalImages: false,
+          externalImageOrigins: [],
+          inReplyTo: input.inReplyTo,
+          references: input.references,
+        },
+        allAttachments.map((a) => ({ id: a.meta.id, content: a.content })),
+        rawDraftBuf,
+      );
+
+      let removedOldSameAccountDraft = false;
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        if (sourceAccountId === account.id && existingDraftId && existingDraftId !== id) {
+          const oldEntry = idx.messages.find((m) => m.id === existingDraftId);
+          if (oldEntry?.folder === "drafts") {
+            removedOldSameAccountDraft = true;
+            idx.messages = idx.messages.filter((m) => m.id !== existingDraftId);
+          }
+        }
+        if (
+          replacedRemoteDeleted &&
+          sameAccountReplace &&
+          (remoteMailbox !== sameAccountReplace.mailbox || remoteUid !== sameAccountReplace.uid)
+        ) {
+          idx.deletedRemoteUids = appendDeletedRemoteUid(
+            idx.deletedRemoteUids,
+            encodeScopedUid(sameAccountReplace.mailbox, sameAccountReplace.uid),
+          );
+        }
+        const existingIdx = idx.messages.findIndex((m) => m.id === id);
+        if (existingIdx >= 0) {
+          idx.messages[existingIdx] = summary;
+        } else {
+          idx.messages.unshift(summary);
+        }
+      });
+
+      if (removedOldSameAccountDraft && existingDraftId) {
+        await this.storage.removeMessageArtifacts(account.id, existingDraftId);
+      }
+    } finally {
+      if (finishTrackedSave) {
+        (finishTrackedSave as () => void)();
+      }
+    }
+
+    if (
+      input.previousAccountId &&
+      input.previousAccountId !== account.id &&
+      existingDraftId &&
+      existingDraft?.folder === "drafts"
+    ) {
+      const oldId = existingDraftId;
+      let prevRemoteDeleted = false;
+      let finishTrackedPrevDelete: (() => void) | null = null;
+      const prevAccount =
+        existingDraft.remoteMailbox &&
+        existingDraft.remoteUid &&
+        !existingDraft.id.startsWith("pop3:")
+          ? await this.storage.getDecryptedAccount(input.previousAccountId)
+          : null;
+
+      if (prevAccount?.receiveProtocol === "imap") {
+        const trackedPrevDelete = new Promise<void>((resolve) => {
+          finishTrackedPrevDelete = resolve;
+        });
+        this.trackPendingImapMove(input.previousAccountId, oldId, trackedPrevDelete);
+      }
+
+      try {
+        if (
+          prevAccount?.receiveProtocol === "imap" &&
+          existingDraft.remoteMailbox &&
+          existingDraft.remoteUid
+        ) {
+          prevRemoteDeleted = await this.imapOps
+            .deleteImapMessagePermanently(
+              {
+                host: prevAccount.receiveHost,
+                port: prevAccount.receivePort,
+                security: prevAccount.receiveSecurity,
+                username: prevAccount.username,
+                password: prevAccount.password,
+              },
+              existingDraft.remoteMailbox,
+              existingDraft.remoteUid,
+            )
+            .then(
+              () => true,
+              () => false,
+            );
+        }
+
+        let removedPrevDraft = false;
+        await this.storage.mutateAccountIndex(input.previousAccountId, (idx) => {
+          const oldEntry = idx.messages.find((m) => m.id === oldId);
+          if (oldEntry?.folder === "drafts") {
+            removedPrevDraft = true;
+            idx.messages = idx.messages.filter((m) => m.id !== oldId);
+            if (
+              prevRemoteDeleted &&
+              oldEntry.remoteMailbox &&
+              oldEntry.remoteUid
+            ) {
+              idx.deletedRemoteUids = appendDeletedRemoteUid(
+                idx.deletedRemoteUids,
+                encodeScopedUid(oldEntry.remoteMailbox, oldEntry.remoteUid),
+              );
+            }
+          }
+        });
+        if (removedPrevDraft) {
+          await this.storage.removeMessageArtifacts(input.previousAccountId, oldId);
+        }
+      } finally {
+        if (finishTrackedPrevDelete) {
+          (finishTrackedPrevDelete as () => void)();
+        }
+      }
     }
 
     this.emit({ type: "updated", accountId: account.id });

@@ -35,9 +35,11 @@ import {
   synthesizeEmlBuffer,
 } from "../server/export";
 import {
+  appendImapDraft,
   deleteImapMessagesBatch,
   emptyImapTrashMailbox,
   extractEnvelopeReplyTo,
+  listImapMailboxes,
   resolveSystemMailboxes,
   type ImapConfig,
 } from "../server/imap";
@@ -6643,10 +6645,12 @@ interface MockImapServerOptions {
   uidplus?: boolean;
   failStore?: boolean;
   failExpunge?: boolean;
+  failAppend?: boolean;
 }
 
 function startMockImapServer(options: MockImapServerOptions) {
   const commands: string[] = [];
+  const appendedMessages: Array<{ mailbox: string; raw: string; flags: string; uid: number }> = [];
   const mailboxes = new Map<string, { specialUse?: string; uids: number[] }>(
     Object.entries(options.mailboxes).map(([name, info]) => [
       name,
@@ -6665,19 +6669,67 @@ function startMockImapServer(options: MockImapServerOptions) {
     server: net.Server;
     port: number;
     commands: string[];
+    appendedMessages: Array<{ mailbox: string; raw: string; flags: string; uid: number }>;
     mailboxes: Map<string, { specialUse?: string; uids: number[] }>;
   }>((resolve) => {
     const server = net.createServer((socket) => {
       socket.write(`* OK [CAPABILITY ${capList}] Mock IMAP ready\r\n`);
-      let buf = "";
+      let buf = Buffer.alloc(0);
       let selectedMailbox: string | null = null;
+      let pendingAppend: {
+        tag: string;
+        mailbox: string;
+        flags: string;
+        remainingBytes: number;
+        chunks: Buffer[];
+      } | null = null;
 
-      socket.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        let idx: number;
-        while ((idx = buf.indexOf("\r\n")) !== -1) {
-          const line = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
+      const processBuffer = () => {
+        while (true) {
+          if (pendingAppend) {
+            if (buf.length < pendingAppend.remainingBytes) {
+              return;
+            }
+            const literal = buf.subarray(0, pendingAppend.remainingBytes);
+            buf = buf.subarray(pendingAppend.remainingBytes);
+            // Consume trailing CRLF after literal if present
+            if (buf.length >= 2 && buf[0] === 13 && buf[1] === 10) {
+              buf = buf.subarray(2);
+            } else if (buf.length < 2) {
+              // Wait for trailing CRLF before completing
+              pendingAppend.chunks.push(literal);
+              pendingAppend.remainingBytes = 0;
+              return;
+            }
+
+            pendingAppend.chunks.push(literal);
+            const rawStr = Buffer.concat(pendingAppend.chunks).toString("utf8");
+            const { tag, mailbox, flags } = pendingAppend;
+            pendingAppend = null;
+
+            const mb = mailboxes.get(mailbox);
+            if (!mb || options.failAppend) {
+              socket.write(`${tag} NO APPEND failed\r\n`);
+            } else {
+              const newUid = mb.uids.length > 0 ? Math.max(...mb.uids) + 1 : 1;
+              mb.uids.push(newUid);
+              appendedMessages.push({ mailbox, raw: rawStr, flags, uid: newUid });
+              if (selectedMailbox === mailbox) {
+                socket.write(`* ${mb.uids.length} EXISTS\r\n`);
+              }
+              if (options.uidplus) {
+                socket.write(`${tag} OK [APPENDUID 1 ${newUid}] APPEND completed\r\n`);
+              } else {
+                socket.write(`${tag} OK APPEND completed\r\n`);
+              }
+            }
+            continue;
+          }
+
+          const crlfIdx = buf.indexOf("\r\n");
+          if (crlfIdx === -1) return;
+          const line = buf.subarray(0, crlfIdx).toString("utf8");
+          buf = buf.subarray(crlfIdx + 2);
           if (!line.trim()) continue;
 
           const firstSpace = line.indexOf(" ");
@@ -6718,7 +6770,7 @@ function startMockImapServer(options: MockImapServerOptions) {
                   `* ${mb.uids.length} EXISTS`,
                   `* 0 RECENT`,
                   `* FLAGS (\\Seen \\Flagged \\Deleted \\Answered \\Draft)`,
-                  `* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\*)] Flags permitted`,
+                  `* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\Draft \\*)] Flags permitted`,
                   `* OK [UIDVALIDITY 1] UIDs valid`,
                   `* OK [UIDNEXT ${nextUid}] Predicted next UID`,
                   `${tag} OK [READ-WRITE] SELECT completed`,
@@ -6726,6 +6778,38 @@ function startMockImapServer(options: MockImapServerOptions) {
                 ].join("\r\n"),
               );
             }
+          } else if (upper.startsWith("APPEND ")) {
+            const match = rest.match(/^APPEND\s+(?:"([^"]+)"|(\S+))\s*(\([^)]*\))?(?:\s+"[^"]*")?\s+\{(\d+)\}$/i);
+            if (!match) {
+              socket.write(`${tag} BAD Invalid APPEND syntax\r\n`);
+            } else {
+              const mailbox = match[1] ?? match[2] ?? "";
+              const flags = match[3] ?? "";
+              const literalBytes = Number.parseInt(match[4], 10);
+              pendingAppend = {
+                tag,
+                mailbox,
+                flags,
+                remainingBytes: literalBytes,
+                chunks: [],
+              };
+              socket.write(`+ Ready for literal data\r\n`);
+            }
+          } else if (upper.startsWith("UID SEARCH ")) {
+            const mb = selectedMailbox ? mailboxes.get(selectedMailbox) : undefined;
+            const seqMatch = rest.match(/UID SEARCH\s+(\d+)/i);
+            if (mb && seqMatch) {
+              const seq = Number.parseInt(seqMatch[1], 10);
+              const uid = mb.uids[seq - 1];
+              if (uid !== undefined) {
+                socket.write(`* SEARCH ${uid}\r\n`);
+              } else {
+                socket.write(`* SEARCH\r\n`);
+              }
+            } else {
+              socket.write(`* SEARCH\r\n`);
+            }
+            socket.write(`${tag} OK SEARCH completed\r\n`);
           } else if (upper.startsWith("STORE ") || upper.startsWith("UID STORE ")) {
             if (options.failStore) {
               socket.write(`${tag} NO STORE rejected\r\n`);
@@ -6767,12 +6851,18 @@ function startMockImapServer(options: MockImapServerOptions) {
             socket.write(`${tag} OK completed\r\n`);
           }
         }
+      };
+
+      socket.on("data", (chunk) => {
+        const piece = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        buf = Buffer.concat([buf, piece]);
+        processBuffer();
       });
     });
 
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as net.AddressInfo;
-      resolve({ server, port: addr.port, commands, mailboxes });
+      resolve({ server, port: addr.port, commands, appendedMessages, mailboxes });
     });
   });
 }
@@ -7252,12 +7342,13 @@ test("EmailService awaits in-flight IMAP move-to-trash before deleteMessagePerma
   }
 });
 
-test("resolveSystemMailboxes maps Archive/Spam/Sent/Trash, skips Noselect, and leaves Gmail All Mail unmapped", () => {
+test("resolveSystemMailboxes maps Drafts/Archive/Spam/Sent/Trash, skips Noselect, and leaves Gmail All Mail unmapped", () => {
   const fakeList = [
     { path: "INBOX", name: "INBOX", flags: new Set<string>() },
     { path: "[Gmail]", name: "[Gmail]", flags: new Set(["\\Noselect"]) },
     { path: "[Gmail]/All Mail", name: "All Mail", specialUse: "\\All", flags: new Set<string>() },
     { path: "[Gmail]/Sent Mail", name: "Sent Mail", specialUse: "\\Sent", flags: new Set<string>() },
+    { path: "[Gmail]/Drafts", name: "Drafts", specialUse: "\\Drafts", flags: new Set<string>() },
     { path: "[Gmail]/Spam", name: "Spam", specialUse: "\\Junk", flags: new Set<string>() },
     { path: "[Gmail]/Trash", name: "Trash", specialUse: "\\Trash", flags: new Set<string>() },
     { path: "Archive", name: "Archive", flags: new Set(["\\Noselect"]) },
@@ -7266,24 +7357,36 @@ test("resolveSystemMailboxes maps Archive/Spam/Sent/Trash, skips Noselect, and l
 
   const resolved = resolveSystemMailboxes(fakeList);
   assert.equal(resolved.sent, "[Gmail]/Sent Mail");
+  assert.equal(resolved.drafts, "[Gmail]/Drafts");
   assert.equal(resolved.spam, "[Gmail]/Spam");
   assert.equal(resolved.trash, "[Gmail]/Trash");
   assert.equal(resolved.archive, null, "Must skip \\Noselect Archive and must not map [Gmail]/All Mail as Archive");
+  assert.equal(resolved.pathToFolder.get("[Gmail]/Drafts"), "drafts");
   assert.equal(resolved.pathToFolder.get("[Gmail]/All Mail"), undefined);
   assert.equal(resolved.pathToFolder.get("Work/Receipts"), undefined);
 
   const fallbackList = [
     { path: "INBOX", name: "INBOX", flags: new Set<string>() },
+    { path: "草稿箱", name: "草稿箱", flags: new Set<string>() },
     { path: "已归档", name: "已归档", flags: new Set<string>() },
     { path: "垃圾邮件", name: "垃圾邮件", flags: new Set<string>() },
     { path: "已发送", name: "已发送", flags: new Set<string>() },
     { path: "已删除", name: "已删除", flags: new Set<string>() },
   ] as unknown as Parameters<typeof resolveSystemMailboxes>[0];
   const resolvedZh = resolveSystemMailboxes(fallbackList);
+  assert.equal(resolvedZh.drafts, "草稿箱");
   assert.equal(resolvedZh.archive, "已归档");
   assert.equal(resolvedZh.spam, "垃圾邮件");
   assert.equal(resolvedZh.sent, "已发送");
   assert.equal(resolvedZh.trash, "已删除");
+
+  const noDraftsList = [
+    { path: "INBOX", name: "INBOX", flags: new Set<string>() },
+    { path: "Drafts", name: "Drafts", flags: new Set(["\\Noselect"]) },
+    { path: "Sent", name: "Sent", specialUse: "\\Sent", flags: new Set<string>() },
+  ] as unknown as Parameters<typeof resolveSystemMailboxes>[0];
+  const resolvedNoDrafts = resolveSystemMailboxes(noDraftsList);
+  assert.equal(resolvedNoDrafts.drafts, null, "Must leave drafts unmapped when remote has no selectable Drafts mailbox");
 });
 
 test("EmailStorage tracks Archive, Spam, and subscribed custom folders while excluding Spam from Starred", async () => {
@@ -8463,4 +8566,897 @@ test("Client UI wiring: SMTP-only restore/move options, actionable Move dropdown
       .includes("resetRemoteMailboxes("),
     "AccountModal receiveHost input onChangeText must reset stale remoteMailboxes",
   );
+});
+
+test("listImapMailboxes and appendImapDraft map remote Drafts when present and return null when absent", async () => {
+  // 1. Server WITH Drafts mailbox (both UIDPLUS and non-UIDPLUS)
+  for (const uidplus of [true, false]) {
+    const server = await startMockImapServer({
+      mailboxes: {
+        INBOX: { uids: [1] },
+        Drafts: { specialUse: "\\Drafts", uids: [10] },
+        Work: { uids: [2] },
+      },
+      uidplus,
+    });
+    try {
+      const config: ImapConfig = {
+        host: "127.0.0.1",
+        port: server.port,
+        security: "none",
+        username: "me@example.com",
+        password: "secret",
+      };
+
+      const mailboxes = await listImapMailboxes(config);
+      const draftsMb = mailboxes.find((m) => m.path === "Drafts");
+      assert.equal(draftsMb?.mappedSystemFolder, "drafts");
+      assert.equal(mailboxes.find((m) => m.path === "Work")?.mappedSystemFolder, undefined);
+
+      // Append new draft
+      const raw1 = Buffer.from(
+        "From: me@example.com\r\nTo: peer@example.com\r\nSubject: Draft v1\r\n\r\nHello v1\r\n",
+        "utf8",
+      );
+      const appended1 = await appendImapDraft(config, raw1, { starred: true });
+      assert.ok(appended1);
+      assert.equal(appended1.mailbox, "Drafts");
+      assert.equal(appended1.uid, "11");
+      assert.equal("replacedDeleted" in appended1, false);
+      assert.equal(server.appendedMessages.length, 1);
+      assert.ok(server.appendedMessages[0].flags.includes("\\Draft"));
+      assert.ok(server.appendedMessages[0].flags.includes("\\Seen"));
+      assert.ok(server.appendedMessages[0].flags.includes("\\Flagged"));
+      assert.ok(server.appendedMessages[0].raw.includes("Hello v1"));
+
+      // Edit draft (replace uid 11 with uid 12)
+      const raw2 = Buffer.from(
+        "From: me@example.com\r\nTo: peer@example.com\r\nSubject: Draft v2\r\n\r\nHello v2\r\n",
+        "utf8",
+      );
+      const appended2 = await appendImapDraft(config, raw2, {
+        replace: { mailbox: "Drafts", uid: "11" },
+      });
+      assert.ok(appended2);
+      assert.equal(appended2.mailbox, "Drafts");
+      assert.equal(appended2.uid, "12");
+      assert.equal(appended2.replacedDeleted, true);
+      if (uidplus) {
+        assert.deepEqual(server.mailboxes.get("Drafts")?.uids, [10, 12]);
+      } else {
+        // Non-UIDPLUS EXPUNGE clears selected mailbox in mock server; verify STORE/EXPUNGE ran
+        assert.ok(server.commands.some((cmd) => /STORE/i.test(cmd)));
+      }
+    } finally {
+      server.server.close();
+    }
+  }
+
+  // 1b. appendImapDraft reports replacedDeleted: false when remote deletion of the replaced draft fails
+  for (const failure of [
+    { name: "failStore", opts: { failStore: true } },
+    { name: "failExpunge", opts: { failExpunge: true } },
+  ]) {
+    const failingDeleteServer = await startMockImapServer({
+      mailboxes: {
+        INBOX: { uids: [1] },
+        Drafts: { specialUse: "\\Drafts", uids: [10] },
+        OldDrafts: { uids: [5] },
+      },
+      uidplus: true,
+      ...failure.opts,
+    });
+    try {
+      const config: ImapConfig = {
+        host: "127.0.0.1",
+        port: failingDeleteServer.port,
+        security: "none",
+        username: "me@example.com",
+        password: "secret",
+      };
+      const rawSame = Buffer.from(
+        `From: me@example.com\r\nSubject: Same mailbox (${failure.name})\r\n\r\nBody\r\n`,
+        "utf8",
+      );
+      const resSame = await appendImapDraft(config, rawSame, {
+        replace: { mailbox: "Drafts", uid: "10" },
+      });
+      assert.ok(resSame);
+      assert.equal(resSame.mailbox, "Drafts");
+      assert.equal(resSame.uid, "11");
+      assert.equal(resSame.replacedDeleted, false);
+      assert.deepEqual(failingDeleteServer.mailboxes.get("Drafts")?.uids, [10, 11]);
+
+      const rawCross = Buffer.from(
+        `From: me@example.com\r\nSubject: Cross mailbox (${failure.name})\r\n\r\nBody\r\n`,
+        "utf8",
+      );
+      const resCross = await appendImapDraft(config, rawCross, {
+        replace: { mailbox: "OldDrafts", uid: "5" },
+      });
+      assert.ok(resCross);
+      assert.equal(resCross.mailbox, "Drafts");
+      assert.equal(resCross.uid, "12");
+      assert.equal(resCross.replacedDeleted, false);
+      assert.deepEqual(failingDeleteServer.mailboxes.get("OldDrafts")?.uids, [5]);
+    } finally {
+      failingDeleteServer.server.close();
+    }
+  }
+
+  // 2. Server WITHOUT Drafts mailbox -> unmapped in listImapMailboxes and appendImapDraft returns null
+  const noDraftsServer = await startMockImapServer({
+    mailboxes: {
+      INBOX: { uids: [1] },
+      Sent: { specialUse: "\\Sent", uids: [2] },
+    },
+    uidplus: true,
+  });
+  try {
+    const config: ImapConfig = {
+      host: "127.0.0.1",
+      port: noDraftsServer.port,
+      security: "none",
+      username: "me@example.com",
+      password: "secret",
+    };
+    const mailboxes = await listImapMailboxes(config);
+    assert.equal(
+      mailboxes.some((m) => m.mappedSystemFolder === "drafts"),
+      false,
+    );
+    const res = await appendImapDraft(
+      config,
+      Buffer.from("From: me@example.com\r\nSubject: Local only\r\n\r\nBody\r\n", "utf8"),
+    );
+    assert.equal(res, null);
+  } finally {
+    noDraftsServer.server.close();
+  }
+});
+
+test("EmailService maps IMAP drafts on save, edit, send, cross-account move, non-UIDPLUS sync, and falls back locally when server has no Drafts", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-imap-drafts-"));
+  const smtp = await startMockSmtpServer();
+  const appendCalls: Array<{
+    host: string;
+    raw: string;
+    replace?: { mailbox: string; uid: string };
+    starred?: boolean;
+  }> = [];
+  const deleteCalls: Array<{ host: string; mailbox: string; uid: string }> = [];
+  let nextUid = 100;
+  let appendMode: "uidplus" | "non-uidplus" | "no-drafts" | "fail" = "uidplus";
+  let replaceDeleteSucceeds = true;
+  let lastNonUidplusMsgId = "";
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      appendImapDraft: async (config, raw, options) => {
+        appendCalls.push({
+          host: config.host,
+          raw: raw.toString("utf8"),
+          replace: options?.replace,
+          starred: options?.starred,
+        });
+        if (appendMode === "fail") {
+          throw new Error("IMAP APPEND failed");
+        }
+        if (appendMode === "no-drafts") {
+          return null;
+        }
+        const parsed = await parseRawEmail(raw);
+        if (appendMode === "non-uidplus") {
+          lastNonUidplusMsgId = parsed.messageId ?? "";
+          return {
+            mailbox: "Drafts",
+            ...(options?.replace ? { replacedDeleted: replaceDeleteSucceeds } : {}),
+          };
+        }
+        nextUid += 1;
+        return {
+          mailbox: "Drafts",
+          uid: String(nextUid),
+          ...(options?.replace ? { replacedDeleted: replaceDeleteSucceeds } : {}),
+        };
+      },
+      deleteImapMessagePermanently: async (config, mailbox, uid) => {
+        deleteCalls.push({ host: config.host, mailbox, uid });
+      },
+      syncImapAccount: async (accountId) => {
+        if (!lastNonUidplusMsgId) {
+          return { downloaded: [], flagUpdates: [], syncedWindows: [] };
+        }
+        const syncedUid = "250";
+        const msgId = lastNonUidplusMsgId;
+        lastNonUidplusMsgId = "";
+        return {
+          downloaded: [
+            {
+              summary: makeImapTestMessage(accountId, {
+                id: `imap:Drafts:${syncedUid}`,
+                folder: "drafts",
+                remoteMailbox: "Drafts",
+                remoteUid: syncedUid,
+                messageId: msgId,
+                subject: "Non-UIDPLUS Draft",
+                read: true,
+              }),
+            },
+          ],
+          flagUpdates: [],
+          syncedWindows: [
+            {
+              remoteMailbox: "Drafts",
+              folder: "drafts",
+              minUid: null,
+              presentUids: [syncedUid],
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  try {
+    const imapAcc = await service.saveAccount({
+      name: "IMAP User",
+      email: "imap@example.com",
+      password: "secret",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    const pop3Acc = await service.saveAccount({
+      name: "POP3 User",
+      email: "pop3@example.com",
+      password: "secret",
+      receiveProtocol: "pop3",
+      receiveHost: "pop3.example.com",
+      receivePort: 995,
+      receiveSecurity: "tls",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    // 1. Save new draft on UIDPLUS IMAP server -> uploaded to Drafts with remoteMailbox/remoteUid & raw EML
+    const draft1 = await service.saveDraft({
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      cc: ["cc@example.com"],
+      bcc: ["bcc@example.com"],
+      subject: "Remote Draft v1",
+      text: "Body v1",
+      attachments: [
+        {
+          filename: "spec.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("spec-bytes", "utf8").toString("base64"),
+        },
+      ],
+    });
+    assert.equal(draft1.id, "imap:Drafts:101");
+    assert.equal(draft1.folder, "drafts");
+    assert.equal(draft1.remoteMailbox, "Drafts");
+    assert.equal(draft1.remoteUid, "101");
+    assert.ok(draft1.messageId);
+    assert.equal(appendCalls.length, 1);
+    assert.equal(appendCalls[0].replace, undefined);
+    const parsedAppended1 = await parseRawEmail(Buffer.from(appendCalls[0].raw, "utf8"));
+    assert.equal(parsedAppended1.subject, "Remote Draft v1");
+    assert.equal(parsedAppended1.bcc[0]?.address, "bcc@example.com");
+    assert.equal(parsedAppended1.attachments[0]?.meta.filename, "spec.txt");
+
+    // Star the draft and edit it -> replace passes old mailbox/uid, preserves starred & attachment, removes old artifacts
+    await service.storage.mutateAccountIndex(imapAcc.id, (idx) => {
+      const target = idx.messages.find((m) => m.id === draft1.id);
+      if (target) target.starred = true;
+    });
+    const detail1 = await service.getMessage(imapAcc.id, draft1.id);
+    const att1 = detail1.attachments[0]!;
+
+    const draft2 = await service.saveDraft({
+      id: draft1.id,
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Remote Draft v2",
+      text: "Body v2",
+      keepAttachmentIds: [att1.id],
+    });
+    assert.equal(draft2.id, "imap:Drafts:102");
+    assert.equal(draft2.remoteMailbox, "Drafts");
+    assert.equal(draft2.remoteUid, "102");
+    assert.equal(draft2.starred, true);
+    assert.equal(draft2.attachmentCount, 1);
+    assert.deepEqual(appendCalls[1].replace, { mailbox: "Drafts", uid: "101" });
+    assert.equal(appendCalls[1].starred, true);
+    assert.equal(await service.storage.loadMessageBody(imapAcc.id, draft1.id), null);
+    const idxAfterEdit = await service.storage.loadAccountIndex(imapAcc.id);
+    assert.equal(
+      idxAfterEdit.messages.filter((m) => m.folder === "drafts").length,
+      1,
+    );
+    assert.ok(idxAfterEdit.deletedRemoteUids.includes("Drafts:101"));
+
+    // 2. IMAP append failure rejects and preserves existing local draft intact
+    appendMode = "fail";
+    await assert.rejects(
+      () =>
+        service.saveDraft({
+          id: draft2.id,
+          accountId: imapAcc.id,
+          to: ["dest@example.com"],
+          subject: "Should Fail",
+          text: "Should Fail",
+        }),
+      /IMAP APPEND failed/,
+    );
+    const draftsAfterFail = await service.listMessages({ folder: "drafts", accountId: imapAcc.id });
+    assert.equal(draftsAfterFail.messages.length, 1);
+    assert.equal(draftsAfterFail.messages[0].id, draft2.id);
+
+    // 3. Send remote draft -> sends via SMTP and deletes remote draft from IMAP Drafts
+    appendMode = "uidplus";
+    await service.sendEmail({
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Remote Draft v2",
+      text: "Final sent text",
+      draftId: draft2.id,
+      draftAccountId: imapAcc.id,
+      draftAttachmentIds: [att1.id],
+    });
+    assert.equal(smtp.received.length, 1);
+    assert.deepEqual(deleteCalls, [{ host: "imap.example.com", mailbox: "Drafts", uid: "102" }]);
+    const idxAfterSend = await service.storage.loadAccountIndex(imapAcc.id);
+    assert.equal(idxAfterSend.messages.filter((m) => m.folder === "drafts").length, 0);
+    assert.ok(idxAfterSend.deletedRemoteUids.includes("Drafts:102"));
+
+    // 4. Cross-account move from IMAP draft to POP3 account deletes old remote draft on IMAP
+    const draftForMove = await service.saveDraft({
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Move Me",
+      text: "Move body",
+    });
+    assert.equal(draftForMove.id, "imap:Drafts:103");
+    const movedToPop3 = await service.saveDraft({
+      id: draftForMove.id,
+      accountId: pop3Acc.id,
+      previousAccountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Moved to POP3",
+      text: "Moved body",
+    });
+    assert.ok(movedToPop3.id.startsWith("local:draft:"));
+    assert.equal(movedToPop3.remoteMailbox, undefined);
+    assert.equal(movedToPop3.remoteUid, undefined);
+    assert.deepEqual(deleteCalls[deleteCalls.length - 1], {
+      host: "imap.example.com",
+      mailbox: "Drafts",
+      uid: "103",
+    });
+    const imapDraftsAfterMove = await service.listMessages({
+      folder: "drafts",
+      accountId: imapAcc.id,
+    });
+    assert.equal(imapDraftsAfterMove.messages.length, 0);
+
+    // 5. Non-UIDPLUS IMAP draft save deduplicates cleanly when next sync fetches the remote copy
+    appendMode = "non-uidplus";
+    const nonUidDraft = await service.saveDraft({
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Non-UIDPLUS Draft",
+      text: "Non-UIDPLUS body",
+    });
+    assert.ok(nonUidDraft.id.startsWith("local:draft:"));
+    assert.equal(nonUidDraft.remoteUid, undefined);
+    assert.ok(nonUidDraft.messageId);
+
+    await service.syncAccounts({ accountId: imapAcc.id });
+    const draftsAfterNonUidSync = await service.listMessages({
+      folder: "drafts",
+      accountId: imapAcc.id,
+    });
+    assert.equal(draftsAfterNonUidSync.messages.length, 1);
+    assert.equal(draftsAfterNonUidSync.messages[0].id, "imap:Drafts:250");
+    assert.equal(draftsAfterNonUidSync.messages[0].remoteUid, "250");
+    assert.equal(await service.storage.loadMessageBody(imapAcc.id, nonUidDraft.id), null);
+
+    // 6. Server WITHOUT remote Drafts folder -> falls back seamlessly to local draft
+    appendMode = "no-drafts";
+    const localFallback = await service.saveDraft({
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Local Fallback Draft",
+      text: "Server has no Drafts folder",
+    });
+    assert.ok(localFallback.id.startsWith("local:draft:"));
+    assert.equal(localFallback.remoteMailbox, undefined);
+    assert.equal(localFallback.remoteUid, undefined);
+
+    // Syncing does NOT remove the local-only fallback draft
+    await service.syncAccounts({ accountId: imapAcc.id });
+    const draftsAfterNoDraftsSync = await service.listMessages({
+      folder: "drafts",
+      accountId: imapAcc.id,
+    });
+    assert.ok(draftsAfterNoDraftsSync.messages.some((m) => m.id === localFallback.id));
+
+    // 7. When appendImapDraft succeeds but replacedDeleted is false, do NOT record old draft in deletedRemoteUids
+    appendMode = "uidplus";
+    replaceDeleteSucceeds = true;
+    const draftKeepOld = await service.saveDraft({
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Keep Old Remote If Delete Fails v1",
+      text: "v1",
+    });
+    assert.equal(draftKeepOld.remoteUid, "104");
+
+    replaceDeleteSucceeds = false;
+    const draftKeepOldV2 = await service.saveDraft({
+      id: draftKeepOld.id,
+      accountId: imapAcc.id,
+      to: ["dest@example.com"],
+      subject: "Keep Old Remote If Delete Fails v2",
+      text: "v2",
+    });
+    assert.equal(draftKeepOldV2.remoteUid, "105");
+    const idxAfterFailedReplaceDelete = await service.storage.loadAccountIndex(imapAcc.id);
+    assert.equal(
+      idxAfterFailedReplaceDelete.deletedRemoteUids.includes("Drafts:104"),
+      false,
+      "Must not record replaced draft in deletedRemoteUids when remote delete failed",
+    );
+  } finally {
+    service.dispose();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService.sendEmail and EmailService.saveDraft refuse to delete or replace non-draft remote IMAP messages", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-nondraft-guard-"));
+  const smtp = await startMockSmtpServer();
+  const deleteCalls: Array<{ mailbox: string; uid: string }> = [];
+  const appendReplaces: Array<{ mailbox: string; uid: string } | undefined> = [];
+  let nextUid = 300;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      appendImapDraft: async (_config, _raw, options) => {
+        appendReplaces.push(options?.replace);
+        nextUid += 1;
+        return {
+          mailbox: "Drafts",
+          uid: String(nextUid),
+          ...(options?.replace ? { replacedDeleted: true } : {}),
+        };
+      },
+      deleteImapMessagePermanently: async (_config, mailbox, uid) => {
+        deleteCalls.push({ mailbox, uid });
+      },
+    },
+  });
+
+  try {
+    const acc1 = await service.saveAccount({
+      name: "IMAP Primary",
+      email: "primary@example.com",
+      password: "secret",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    const acc2 = await service.saveAccount({
+      name: "IMAP Secondary",
+      email: "secondary@example.com",
+      password: "secret",
+      receiveProtocol: "imap",
+      receiveHost: "imap2.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    const inboxMsg = makeImapTestMessage(acc1.id, {
+      id: "imap:INBOX:55",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "55",
+      subject: "Important Inbox Mail",
+    });
+    await service.storage.saveMessageBody(acc1.id, inboxMsg.id, makeEmptyStoredBody("Inbox body"));
+    await service.storage.mutateAccountIndex(acc1.id, (idx) => {
+      idx.messages.push(inboxMsg);
+    });
+
+    // 1. sendEmail with a non-draft ID passed as draftId must NOT touch the inbox message
+    await service.sendEmail({
+      accountId: acc1.id,
+      to: ["peer@example.com"],
+      subject: "Sent with bogus draftId",
+      text: "Hello",
+      draftId: inboxMsg.id,
+      draftAccountId: acc1.id,
+    });
+    assert.equal(smtp.received.length, 1);
+    assert.deepEqual(deleteCalls, []);
+
+    let idx1 = await service.storage.loadAccountIndex(acc1.id);
+    assert.ok(idx1.messages.some((m) => m.id === inboxMsg.id && m.folder === "inbox"));
+    assert.equal(idx1.deletedRemoteUids.includes("INBOX:55"), false);
+    assert.notEqual(await service.storage.loadMessageBody(acc1.id, inboxMsg.id), null);
+
+    // 2. Cross-account sendEmail with non-draft ID passed as draftId must NOT touch the inbox message
+    await service.sendEmail({
+      accountId: acc2.id,
+      to: ["peer@example.com"],
+      subject: "Cross-account send with bogus draftId",
+      text: "Hello",
+      draftId: inboxMsg.id,
+      draftAccountId: acc1.id,
+    });
+    assert.deepEqual(deleteCalls, []);
+    idx1 = await service.storage.loadAccountIndex(acc1.id);
+    assert.ok(idx1.messages.some((m) => m.id === inboxMsg.id && m.folder === "inbox"));
+    assert.equal(idx1.deletedRemoteUids.includes("INBOX:55"), false);
+    assert.notEqual(await service.storage.loadMessageBody(acc1.id, inboxMsg.id), null);
+
+    // 3. Same-account saveDraft with non-draft ID passed as id must NOT replace/delete inbox message
+    const savedSame = await service.saveDraft({
+      id: inboxMsg.id,
+      accountId: acc1.id,
+      to: ["peer@example.com"],
+      subject: "New Draft",
+      text: "Draft text",
+    });
+    assert.notEqual(savedSame.id, inboxMsg.id);
+    assert.equal(savedSame.folder, "drafts");
+    assert.equal(appendReplaces[0], undefined);
+    assert.deepEqual(deleteCalls, []);
+    idx1 = await service.storage.loadAccountIndex(acc1.id);
+    assert.ok(idx1.messages.some((m) => m.id === inboxMsg.id && m.folder === "inbox"));
+    assert.equal(idx1.deletedRemoteUids.includes("INBOX:55"), false);
+    assert.notEqual(await service.storage.loadMessageBody(acc1.id, inboxMsg.id), null);
+
+    // 4. Cross-account saveDraft with non-draft ID passed as id must NOT delete inbox message on previousAccountId
+    const savedCross = await service.saveDraft({
+      id: inboxMsg.id,
+      accountId: acc2.id,
+      previousAccountId: acc1.id,
+      to: ["peer@example.com"],
+      subject: "Cross Account Draft",
+      text: "Draft text",
+    });
+    assert.notEqual(savedCross.id, inboxMsg.id);
+    assert.equal(savedCross.folder, "drafts");
+    assert.equal(appendReplaces[1], undefined);
+    assert.deepEqual(deleteCalls, []);
+    idx1 = await service.storage.loadAccountIndex(acc1.id);
+    assert.ok(idx1.messages.some((m) => m.id === inboxMsg.id && m.folder === "inbox"));
+    assert.equal(idx1.deletedRemoteUids.includes("INBOX:55"), false);
+    assert.notEqual(await service.storage.loadMessageBody(acc1.id, inboxMsg.id), null);
+  } finally {
+    service.dispose();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService preserves drafts saved while IMAP sync is mid-flight and does not resurrect replaced drafts", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-drafts-sync-race-"));
+  let syncStartedResolve!: () => void;
+  let syncStartedPromise!: Promise<void>;
+  let finishSyncResolve!: (result: {
+    downloaded: Array<{
+      summary: MessageSummary;
+      parsed?: Awaited<ReturnType<typeof parseRawEmail>>;
+      raw?: Buffer;
+    }>;
+    flagUpdates: Array<{ remoteMailbox: string; remoteUid: string; read: boolean; starred: boolean }>;
+    syncedWindows: Array<{
+      remoteMailbox: string;
+      folder: MessageSummary["folder"];
+      minUid: number | null;
+      presentUids: string[];
+    }>;
+  }) => void;
+  let finishSyncPromise!: Promise<{
+    downloaded: Array<{
+      summary: MessageSummary;
+      parsed?: Awaited<ReturnType<typeof parseRawEmail>>;
+      raw?: Buffer;
+    }>;
+    flagUpdates: Array<{ remoteMailbox: string; remoteUid: string; read: boolean; starred: boolean }>;
+    syncedWindows: Array<{
+      remoteMailbox: string;
+      folder: MessageSummary["folder"];
+      minUid: number | null;
+      presentUids: string[];
+    }>;
+  }>;
+  const resetSyncDeferred = () => {
+    syncStartedPromise = new Promise<void>((resolve) => {
+      syncStartedResolve = resolve;
+    });
+    finishSyncPromise = new Promise((resolve) => {
+      finishSyncResolve = resolve;
+    });
+  };
+  let deferSync = false;
+  let nextUid = 500;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      syncImapAccount: async () => {
+        if (!deferSync) {
+          return { downloaded: [], flagUpdates: [], syncedWindows: [] };
+        }
+        syncStartedResolve();
+        return finishSyncPromise;
+      },
+      appendImapDraft: async (_config, _raw, options) => {
+        nextUid += 1;
+        return {
+          mailbox: "Drafts",
+          uid: String(nextUid),
+          ...(options?.replace ? { replacedDeleted: true } : {}),
+        };
+      },
+    },
+  });
+
+  try {
+    const account = await service.saveAccount({
+      name: "Race User",
+      email: "race@example.com",
+      password: "secret",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      skipVerify: true,
+    });
+    // Wait for initial background sync from saveAccount
+    await service.syncAccounts({ accountId: account.id, notify: false });
+
+    // Scenario A: Empty remote Drafts (minUid: null, presentUids: []) while saveDraft runs mid-flight
+    deferSync = true;
+    resetSyncDeferred();
+    const syncA = service.syncAccounts({ accountId: account.id, notify: false });
+    await syncStartedPromise;
+
+    const draftA = await service.saveDraft({
+      accountId: account.id,
+      to: ["dest@example.com"],
+      subject: "Created During Empty Sync",
+      text: "Must survive stale empty Drafts window",
+    });
+    assert.equal(draftA.id, "imap:Drafts:501");
+
+    finishSyncResolve({
+      downloaded: [],
+      flagUpdates: [],
+      syncedWindows: [
+        {
+          remoteMailbox: "Drafts",
+          folder: "drafts",
+          minUid: null,
+          presentUids: [],
+        },
+      ],
+    });
+    await syncA;
+
+    const draftsAfterA = await service.listMessages({ folder: "drafts", accountId: account.id });
+    assert.deepEqual(
+      draftsAfterA.messages.map((m) => m.id),
+      ["imap:Drafts:501"],
+    );
+    assert.notEqual(await service.storage.loadMessageBody(account.id, draftA.id), null);
+
+    // Scenario B: Non-empty Drafts where an existing draft is edited during sync, another draft is
+    // created+replaced during sync while stale sync downloads the replaced old UID, and a third
+    // pre-existing draft genuinely deleted on the server is still reconciled out.
+    const remotelyDeletedDraft = makeImapTestMessage(account.id, {
+      id: "imap:Drafts:400",
+      folder: "drafts",
+      remoteMailbox: "Drafts",
+      remoteUid: "400",
+      subject: "Deleted Remotely",
+    });
+    await service.storage.saveMessageBody(
+      account.id,
+      remotelyDeletedDraft.id,
+      makeEmptyStoredBody("Gone remotely"),
+    );
+    await service.storage.mutateAccountIndex(account.id, (idx) => {
+      idx.messages.push(remotelyDeletedDraft);
+    });
+
+    resetSyncDeferred();
+    const syncB = service.syncAccounts({ accountId: account.id, notify: false });
+    await syncStartedPromise;
+
+    // Edit pre-existing draft 501 -> 502 while sync is in-flight
+    const editedA = await service.saveDraft({
+      id: draftA.id,
+      accountId: account.id,
+      to: ["dest@example.com"],
+      subject: "Edited During Sync",
+      text: "Updated body",
+    });
+    assert.equal(editedA.id, "imap:Drafts:502");
+
+    // Also create draft 503 and immediately replace it with 504 while sync is in-flight
+    const transientV1 = await service.saveDraft({
+      accountId: account.id,
+      to: ["dest@example.com"],
+      subject: "Transient v1",
+      text: "v1 body",
+    });
+    assert.equal(transientV1.id, "imap:Drafts:503");
+    const transientV2 = await service.saveDraft({
+      id: transientV1.id,
+      accountId: account.id,
+      to: ["dest@example.com"],
+      subject: "Transient v2",
+      text: "v2 body",
+    });
+    assert.equal(transientV2.id, "imap:Drafts:504");
+
+    // Stale sync finishes: saw old UIDs 501 and 503 (without 400, 502, or 504) and downloaded stale 503
+    const staleRaw503 = Buffer.from(
+      "From: race@example.com\r\nTo: dest@example.com\r\nSubject: Transient v1\r\n\r\nv1 body\r\n",
+      "utf8",
+    );
+    const staleParsed503 = await parseRawEmail(staleRaw503);
+    finishSyncResolve({
+      downloaded: [
+        {
+          summary: makeImapTestMessage(account.id, {
+            id: "imap:Drafts:503",
+            folder: "drafts",
+            remoteMailbox: "Drafts",
+            remoteUid: "503",
+            subject: "Transient v1",
+          }),
+          parsed: staleParsed503,
+          raw: staleRaw503,
+        },
+      ],
+      flagUpdates: [],
+      syncedWindows: [
+        {
+          remoteMailbox: "Drafts",
+          folder: "drafts",
+          minUid: null,
+          presentUids: ["501", "503"],
+        },
+      ],
+    });
+    await syncB;
+
+    const draftsAfterB = await service.listMessages({ folder: "drafts", accountId: account.id });
+    assert.deepEqual(
+      draftsAfterB.messages.map((m) => m.id).sort(),
+      ["imap:Drafts:502", "imap:Drafts:504"],
+    );
+    assert.notEqual(await service.storage.loadMessageBody(account.id, "imap:Drafts:502"), null);
+    assert.notEqual(await service.storage.loadMessageBody(account.id, "imap:Drafts:504"), null);
+    assert.equal(
+      await service.storage.loadMessageBody(account.id, "imap:Drafts:503"),
+      null,
+      "Skipped stale downloaded draft must not leave orphan body artifacts",
+    );
+    assert.equal(
+      await service.storage.loadMessageBody(account.id, "imap:Drafts:400"),
+      null,
+      "Pre-existing draft genuinely deleted on server must still be reconciled out",
+    );
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService sync migrates previously custom-subscribed Drafts mailbox into built-in drafts and prunes subscription", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-drafts-migrate-"));
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      syncImapAccount: async () => ({
+        downloaded: [],
+        flagUpdates: [
+          {
+            remoteMailbox: "Drafts",
+            remoteUid: "7",
+            read: true,
+            starred: false,
+          },
+        ],
+        syncedWindows: [
+          {
+            remoteMailbox: "Drafts",
+            folder: "drafts",
+            minUid: null,
+            presentUids: ["7"],
+          },
+        ],
+      }),
+    },
+  });
+
+  try {
+    const account = await service.saveAccount({
+      name: "Legacy Drafts Sub",
+      email: "legacy@example.com",
+      password: "secret",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      subscribedMailboxes: [
+        { path: "Drafts", name: "Drafts", delimiter: "/" },
+        { path: "Work", name: "Work", delimiter: "/" },
+      ],
+      skipVerify: true,
+    });
+
+    await service.storage.mutateAccountIndex(account.id, (idx) => {
+      idx.messages.push(
+        makeImapTestMessage(account.id, {
+          id: "imap:Drafts:7",
+          folder: "custom",
+          remoteMailbox: "Drafts",
+          remoteUid: "7",
+          read: false,
+        }),
+      );
+    });
+
+    await service.syncAccounts({ accountId: account.id });
+
+    const drafts = await service.listMessages({ folder: "drafts", accountId: account.id });
+    assert.equal(drafts.messages.length, 1);
+    assert.equal(drafts.messages[0].id, "imap:Drafts:7");
+    assert.equal(drafts.messages[0].read, true);
+
+    const state = await service.getState();
+    const updatedAcc = state.accounts.find((a) => a.id === account.id)!;
+    assert.deepEqual(
+      updatedAcc.subscribedMailboxes.map((m) => m.path),
+      ["Work"],
+    );
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });
