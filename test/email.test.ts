@@ -50,6 +50,7 @@ import {
   type PrintIframeElementLike,
   type PrintIframeWindowLike,
 } from "../client/printSession";
+import { emailTranslations } from "../client/i18n";
 import {
   formatRemoteOpFailedToast,
   type RemoteSyncTranslator,
@@ -12954,6 +12955,15 @@ test("formatRemoteOpFailedToast formats single, batch, and empty-folder rollback
     ),
     "Sync failed (reverted): Could not empty Trash — Connection reset",
   );
+});
+
+test("emailTranslations passes Paseo defineTranslations placeholder validation across all locales", () => {
+  const zhMail = emailTranslations.resources["zh-CN"].mail;
+  assert.ok(typeof zhMail === "object" && zhMail !== null);
+  assert.ok(emailTranslations.resources.en.mail.remoteSyncFailedMoveBatch.includes("{{others}}"));
+  assert.ok(String(zhMail.remoteSyncFailedMoveBatch).includes("{{others}}"));
+  assert.ok(String(zhMail.remoteSyncFailedDeleteBatch).includes("{{others}}"));
+  assert.ok(String(zhMail.remoteSyncFailedFlagBatch).includes("{{others}}"));
 });
 
 test("EmailService failed optimistic move to trash followed by queued emptyTrash never deletes unmoved message from INBOX", async () => {

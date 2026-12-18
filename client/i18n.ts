@@ -552,13 +552,13 @@ const zhCN: EmailMessages = {
     batchActionFailed: "批量操作失败",
     remoteSyncFailedMove: "同步失败，已恢复：无法将「{{subject}}」移至{{folder}} — {{error}}",
     remoteSyncFailedMoveBatch:
-      "同步失败，已恢复：无法将「{{subject}}」等 {{count}} 封邮件移至{{folder}} — {{error}}",
+      "同步失败，已恢复：无法将「{{subject}}」及另外 {{others}} 封邮件移至{{folder}} — {{error}}",
     remoteSyncFailedDelete: "同步失败，已恢复：无法彻底删除「{{subject}}」— {{error}}",
     remoteSyncFailedDeleteBatch:
-      "同步失败，已恢复：无法彻底删除「{{subject}}」等 {{count}} 封邮件 — {{error}}",
+      "同步失败，已恢复：无法彻底删除「{{subject}}」及另外 {{others}} 封邮件 — {{error}}",
     remoteSyncFailedFlag: "同步失败，已恢复：无法更新「{{subject}}」状态 — {{error}}",
     remoteSyncFailedFlagBatch:
-      "同步失败，已恢复：无法更新「{{subject}}」等 {{count}} 封邮件状态 — {{error}}",
+      "同步失败，已恢复：无法更新「{{subject}}」及另外 {{others}} 封邮件状态 — {{error}}",
     remoteSyncFailedEmptyTrash: "同步失败，已恢复：无法清空废纸篓 — {{error}}",
     remoteSyncFailedEmptySpam: "同步失败，已恢复：无法清空垃圾邮件 — {{error}}",
   },

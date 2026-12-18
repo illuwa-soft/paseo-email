@@ -30,7 +30,7 @@ export interface RemoteSyncTranslator {
   ): string;
   (
     key: "mail.remoteSyncFailedMoveBatch",
-    params: { subject: string; count: number; others: number; folder: string; error: string },
+    params: { subject: string; others: number; folder: string; error: string },
   ): string;
   (
     key: "mail.remoteSyncFailedDelete" | "mail.remoteSyncFailedFlag",
@@ -38,7 +38,7 @@ export interface RemoteSyncTranslator {
   ): string;
   (
     key: "mail.remoteSyncFailedDeleteBatch" | "mail.remoteSyncFailedFlagBatch",
-    params: { subject: string; count: number; others: number; error: string },
+    params: { subject: string; others: number; error: string },
   ): string;
 }
 
@@ -62,7 +62,6 @@ export function formatRemoteOpFailedToast(
     if (count > 1) {
       return t("mail.remoteSyncFailedMoveBatch", {
         subject,
-        count,
         others: count - 1,
         folder,
         error,
@@ -74,7 +73,6 @@ export function formatRemoteOpFailedToast(
     if (count > 1) {
       return t("mail.remoteSyncFailedDeleteBatch", {
         subject,
-        count,
         others: count - 1,
         error,
       });
@@ -85,7 +83,6 @@ export function formatRemoteOpFailedToast(
   if (count > 1) {
     return t("mail.remoteSyncFailedFlagBatch", {
       subject,
-      count,
       others: count - 1,
       error,
     });
