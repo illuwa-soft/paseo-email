@@ -9678,3 +9678,54 @@ test("EmailService sync migrates previously custom-subscribed Drafts mailbox int
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("MailDetail and SelectedMessagesPane action toolbars order Move/Spam, Mark Unread/Delete, and right-align Star/Export/Print", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [mailDetailSrc, selectedPaneSrc] = await Promise.all([
+    readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+    readFile(join(rootDir, "client/SelectedMessagesPane.tsx"), "utf8"),
+  ]);
+
+  const assertToolbarOrder = (source: string, label: string, startMarker: string, endMarker: string) => {
+    const start = source.indexOf(startMarker);
+    const end = source.indexOf(endMarker, start);
+    assert.ok(start > 0 && end > start, `${label}: failed to locate actionBar block`);
+    const bar = source.slice(start, end);
+
+    const idxArchive = bar.indexOf('icon="Archive"');
+    const idxMove = bar.indexOf('icon="FolderInput"');
+    const idxSpam = bar.indexOf('icon="ShieldAlert"');
+    const idxMarkUnread = bar.indexOf('t("mail.markUnread")');
+    const idxDelete = bar.indexOf('icon="Trash2"');
+    const idxTrailing = bar.indexOf("styles.actionBarTrailing");
+    const idxStar = bar.indexOf('icon="Star"');
+    const idxExport = bar.indexOf('icon="Download"');
+    const idxPrint = bar.indexOf('icon="Printer"');
+
+    assert.ok(idxArchive >= 0 && idxMove > idxArchive, `${label}: Move must follow Archive`);
+    assert.ok(idxSpam > idxMove, `${label}: Move must come before Spam`);
+    assert.ok(idxMarkUnread > idxSpam, `${label}: Mark Unread must follow Spam`);
+    assert.ok(idxDelete > idxMarkUnread, `${label}: Mark Unread must come before Delete`);
+    assert.ok(idxTrailing > idxDelete, `${label}: trailing group must follow Delete`);
+    assert.ok(idxStar > idxTrailing, `${label}: Star must be inside trailing right group`);
+    assert.ok(idxExport > idxStar, `${label}: Export must follow Star`);
+    assert.ok(idxPrint > idxExport, `${label}: Print must follow Export`);
+    assert.ok(
+      source.includes('marginLeft: "auto"'),
+      `${label}: trailing action group must push to the right edge`,
+    );
+  };
+
+  assertToolbarOrder(
+    mailDetailSrc,
+    "MailDetail",
+    "style={styles.actionBar}",
+    "/* Full-width wrapping Subject row */",
+  );
+  assertToolbarOrder(
+    selectedPaneSrc,
+    "SelectedMessagesPane",
+    "style={[styles.actionBar, { zIndex: anyActionMenuOpen ? 30 : 1 }]}",
+    "{anyActionMenuOpen && (",
+  );
+});

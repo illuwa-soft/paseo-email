@@ -474,64 +474,6 @@ export function SelectedMessagesPane({
           onLayout={(e) => setActionBarWidth(e.nativeEvent.layout.width)}
           style={[styles.actionBar, { zIndex: anyActionMenuOpen ? 30 : 1 }]}
         >
-          <BatchActionButton
-            icon="Star"
-            label={allStarred ? t("mail.unstar") : t("mail.star")}
-            showLabel={showActionLabels}
-            color={allStarred ? "#D97706" : undefined}
-            disabled={busy}
-            theme={theme}
-            onPress={() => onBatchStar(!allStarred)}
-          />
-
-          {hasUnread && (
-            <BatchActionButton
-              icon="MailOpen"
-              label={t("mail.markRead")}
-              showLabel={showActionLabels}
-              disabled={busy}
-              theme={theme}
-              onPress={() => onBatchRead(true)}
-            />
-          )}
-
-          {hasRead && (
-            <BatchActionButton
-              icon="Mail"
-              label={t("mail.markUnread")}
-              showLabel={showActionLabels}
-              disabled={busy}
-              theme={theme}
-              onPress={() => onBatchRead(false)}
-            />
-          )}
-
-          {canPrint() && onBatchPrint && (
-            <BatchActionButton
-              icon="Printer"
-              label={printing ? t("mail.printing") : t("mail.print")}
-              showLabel={showActionLabels}
-              disabled={busy || printing || messages.length === 0}
-              theme={theme}
-              onPress={() => {
-                setMoveMenuOpen(false);
-                onBatchPrint();
-              }}
-            />
-          )}
-
-          <BatchActionButton
-            icon="Download"
-            label={exporting ? t("mail.exporting") : t("mail.exportEml")}
-            showLabel={showActionLabels}
-            disabled={busy || exporting || messages.length === 0}
-            theme={theme}
-            onPress={() => {
-              setMoveMenuOpen(false);
-              onBatchExportEml();
-            }}
-          />
-
           {!allDrafts &&
             allowIncomingFolderActions &&
             !isArchive &&
@@ -546,17 +488,6 @@ export function SelectedMessagesPane({
                 onPress={onBatchArchive}
               />
             )}
-
-          {!allDrafts && allowIncomingFolderActions && !isPermanentDeleteView && onBatchMarkSpam && (
-            <BatchActionButton
-              icon="ShieldAlert"
-              label={t("mail.markSpam")}
-              showLabel={showActionLabels}
-              disabled={busy}
-              theme={theme}
-              onPress={onBatchMarkSpam}
-            />
-          )}
 
           {!allDrafts && onBatchMoveToFolder && hasActionableMoveOptions && (
             <View
@@ -697,56 +628,90 @@ export function SelectedMessagesPane({
             </View>
           )}
 
+          {!allDrafts && allowIncomingFolderActions && !isPermanentDeleteView && onBatchMarkSpam && (
+            <BatchActionButton
+              icon="ShieldAlert"
+              label={t("mail.markSpam")}
+              showLabel={showActionLabels}
+              disabled={busy}
+              theme={theme}
+              onPress={onBatchMarkSpam}
+            />
+          )}
+
+          {isPermanentDeleteView && (
+            <BatchActionButton
+              icon="RotateCcw"
+              label={isSpam ? t("mail.notSpam") : t("mail.restore")}
+              showLabel={showActionLabels}
+              disabled={busy}
+              theme={theme}
+              onPress={() => (isSpam && onBatchNotSpam ? onBatchNotSpam() : onBatchRestore())}
+            />
+          )}
+
+          {hasUnread && (
+            <BatchActionButton
+              icon="MailOpen"
+              label={t("mail.markRead")}
+              showLabel={showActionLabels}
+              disabled={busy}
+              theme={theme}
+              onPress={() => onBatchRead(true)}
+            />
+          )}
+
+          {hasRead && (
+            <BatchActionButton
+              icon="Mail"
+              label={t("mail.markUnread")}
+              showLabel={showActionLabels}
+              disabled={busy}
+              theme={theme}
+              onPress={() => onBatchRead(false)}
+            />
+          )}
+
           {isPermanentDeleteView ? (
-            <>
+            confirmDelete ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("mail.confirmDeleteForever")}
+                disabled={busy}
+                onPress={() => {
+                  setConfirmDelete(false);
+                  onBatchDeleteForever();
+                }}
+                style={[
+                  styles.primaryDangerBtn,
+                  {
+                    backgroundColor: theme.colors.statusDanger,
+                    opacity: busy ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="Trash2" size={13} color={theme.colors.accentForeground} />
+                <Text
+                  style={{
+                    fontSize: fontSizeSm - 1,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {t("mail.confirmDeleteForever")}
+                </Text>
+              </Pressable>
+            ) : (
               <BatchActionButton
-                icon="RotateCcw"
-                label={isSpam ? t("mail.notSpam") : t("mail.restore")}
+                icon="Trash2"
+                label={t("mail.deleteForever")}
                 showLabel={showActionLabels}
+                danger
                 disabled={busy}
                 theme={theme}
-                onPress={() => (isSpam && onBatchNotSpam ? onBatchNotSpam() : onBatchRestore())}
+                onPress={() => setConfirmDelete(true)}
               />
-              {confirmDelete ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.confirmDeleteForever")}
-                  disabled={busy}
-                  onPress={() => {
-                    setConfirmDelete(false);
-                    onBatchDeleteForever();
-                  }}
-                  style={[
-                    styles.primaryDangerBtn,
-                    {
-                      backgroundColor: theme.colors.statusDanger,
-                      opacity: busy ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Icon name="Trash2" size={13} color={theme.colors.accentForeground} />
-                  <Text
-                    style={{
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: "600",
-                      color: theme.colors.accentForeground,
-                    }}
-                  >
-                    {t("mail.confirmDeleteForever")}
-                  </Text>
-                </Pressable>
-              ) : (
-                <BatchActionButton
-                  icon="Trash2"
-                  label={t("mail.deleteForever")}
-                  showLabel={showActionLabels}
-                  danger
-                  disabled={busy}
-                  theme={theme}
-                  onPress={() => setConfirmDelete(true)}
-                />
-              )}
-            </>
+            )
           ) : hasDrafts ? (
             confirmDelete ? (
               <Pressable
@@ -799,6 +764,44 @@ export function SelectedMessagesPane({
               onPress={onBatchMoveTrash}
             />
           )}
+
+          <View style={styles.actionBarTrailing}>
+            <BatchActionButton
+              icon="Star"
+              label={allStarred ? t("mail.unstar") : t("mail.star")}
+              showLabel={showActionLabels}
+              color={allStarred ? "#D97706" : undefined}
+              disabled={busy}
+              theme={theme}
+              onPress={() => onBatchStar(!allStarred)}
+            />
+
+            <BatchActionButton
+              icon="Download"
+              label={exporting ? t("mail.exporting") : t("mail.exportEml")}
+              showLabel={showActionLabels}
+              disabled={busy || exporting || messages.length === 0}
+              theme={theme}
+              onPress={() => {
+                setMoveMenuOpen(false);
+                onBatchExportEml();
+              }}
+            />
+
+            {canPrint() && onBatchPrint && (
+              <BatchActionButton
+                icon="Printer"
+                label={printing ? t("mail.printing") : t("mail.print")}
+                showLabel={showActionLabels}
+                disabled={busy || printing || messages.length === 0}
+                theme={theme}
+                onPress={() => {
+                  setMoveMenuOpen(false);
+                  onBatchPrint();
+                }}
+              />
+            )}
+          </View>
         </View>
       </View>
 
@@ -871,6 +874,14 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
+  },
+  actionBarTrailing: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 6,
+    marginLeft: "auto",
   },
   actionBtn: {
     flexDirection: "row",

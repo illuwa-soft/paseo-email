@@ -915,45 +915,6 @@ export function MailDetail({
               </>
             )}
 
-            <HeaderActionButton
-              icon="Star"
-              label={message.starred ? t("mail.unstar") : t("mail.star")}
-              showLabel={showActionLabels}
-              color={message.starred ? "#D97706" : undefined}
-              theme={theme}
-              onPress={() => onToggleStar(message)}
-            />
-
-            {!isDraft && (
-              <HeaderActionButton
-                icon={message.read ? "Mail" : "MailOpen"}
-                label={message.read ? t("mail.markUnread") : t("mail.markRead")}
-                showLabel={showActionLabels}
-                theme={theme}
-                onPress={() => onToggleRead(message)}
-              />
-            )}
-
-            {canPrint() && (
-              <HeaderActionButton
-                icon="Printer"
-                label={printMutation.isPending ? t("mail.printing") : t("mail.print")}
-                showLabel={showActionLabels}
-                disabled={printMutation.isPending}
-                theme={theme}
-                onPress={handlePrint}
-              />
-            )}
-
-            <HeaderActionButton
-              icon="Download"
-              label={exportMutation.isPending ? t("mail.exporting") : t("mail.exportEml")}
-              showLabel={showActionLabels}
-              disabled={exportMutation.isPending}
-              theme={theme}
-              onPress={handleExportEml}
-            />
-
             {!isDraft && !isSmtpOnlyAccount && !isArchive && !isTrash && !isSpam && onArchive && (
               <HeaderActionButton
                 icon="Archive"
@@ -962,17 +923,6 @@ export function MailDetail({
                 disabled={deleting}
                 theme={theme}
                 onPress={() => onArchive(message)}
-              />
-            )}
-
-            {!isDraft && !isSmtpOnlyAccount && !isSpam && !isTrash && onMarkSpam && (
-              <HeaderActionButton
-                icon="ShieldAlert"
-                label={t("mail.markSpam")}
-                showLabel={showActionLabels}
-                disabled={deleting}
-                theme={theme}
-                onPress={() => onMarkSpam(message)}
               />
             )}
 
@@ -1113,53 +1063,75 @@ export function MailDetail({
               </View>
             )}
 
+            {!isDraft && !isSmtpOnlyAccount && !isSpam && !isTrash && onMarkSpam && (
+              <HeaderActionButton
+                icon="ShieldAlert"
+                label={t("mail.markSpam")}
+                showLabel={showActionLabels}
+                disabled={deleting}
+                theme={theme}
+                onPress={() => onMarkSpam(message)}
+              />
+            )}
+
+            {isPermanentDeleteFolder && (
+              <HeaderActionButton
+                icon="RotateCcw"
+                label={isSpam ? t("mail.notSpam") : t("mail.restore")}
+                showLabel={showActionLabels}
+                disabled={deleting}
+                theme={theme}
+                onPress={() => (isSpam && onNotSpam ? onNotSpam(message) : onRestore(message))}
+              />
+            )}
+
+            {!isDraft && (
+              <HeaderActionButton
+                icon={message.read ? "Mail" : "MailOpen"}
+                label={message.read ? t("mail.markUnread") : t("mail.markRead")}
+                showLabel={showActionLabels}
+                theme={theme}
+                onPress={() => onToggleRead(message)}
+              />
+            )}
+
             {isPermanentDeleteFolder ? (
-              <>
+              confirmDeleteForever ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.confirmDeleteForever")}
+                  disabled={deleting}
+                  onPress={() => onDeleteForever(message)}
+                  style={[
+                    styles.primaryAction,
+                    {
+                      backgroundColor: theme.colors.statusDanger,
+                      opacity: deleting ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="Trash2" size={13} color={theme.colors.accentForeground} />
+                  <Text
+                    style={{
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: "600",
+                      color: theme.colors.accentForeground,
+                    }}
+                  >
+                    {t("mail.confirmDeleteForever")}
+                  </Text>
+                </Pressable>
+              ) : (
                 <HeaderActionButton
-                  icon="RotateCcw"
-                  label={isSpam ? t("mail.notSpam") : t("mail.restore")}
+                  icon="Trash2"
+                  label={t("mail.deleteForever")}
                   showLabel={showActionLabels}
+                  danger
                   disabled={deleting}
                   theme={theme}
-                  onPress={() => (isSpam && onNotSpam ? onNotSpam(message) : onRestore(message))}
+                  onPress={handleArmDeleteForever}
                 />
-                {confirmDeleteForever ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("mail.confirmDeleteForever")}
-                    disabled={deleting}
-                    onPress={() => onDeleteForever(message)}
-                    style={[
-                      styles.primaryAction,
-                      {
-                        backgroundColor: theme.colors.statusDanger,
-                        opacity: deleting ? 0.5 : 1,
-                      },
-                    ]}
-                  >
-                    <Icon name="Trash2" size={13} color={theme.colors.accentForeground} />
-                    <Text
-                      style={{
-                        fontSize: fontSizeSm - 1,
-                        fontWeight: "600",
-                        color: theme.colors.accentForeground,
-                      }}
-                    >
-                      {t("mail.confirmDeleteForever")}
-                    </Text>
-                  </Pressable>
-                ) : (
-                  <HeaderActionButton
-                    icon="Trash2"
-                    label={t("mail.deleteForever")}
-                    showLabel={showActionLabels}
-                    danger
-                    disabled={deleting}
-                    theme={theme}
-                    onPress={handleArmDeleteForever}
-                  />
-                )}
-              </>
+              )
             ) : (
               <HeaderActionButton
                 icon="Trash2"
@@ -1171,6 +1143,37 @@ export function MailDetail({
                 onPress={() => (isDraft ? onDeleteForever(message) : onMoveTrash(message))}
               />
             )}
+
+            <View style={styles.actionBarTrailing}>
+              <HeaderActionButton
+                icon="Star"
+                label={message.starred ? t("mail.unstar") : t("mail.star")}
+                showLabel={showActionLabels}
+                color={message.starred ? "#D97706" : undefined}
+                theme={theme}
+                onPress={() => onToggleStar(message)}
+              />
+
+              <HeaderActionButton
+                icon="Download"
+                label={exportMutation.isPending ? t("mail.exporting") : t("mail.exportEml")}
+                showLabel={showActionLabels}
+                disabled={exportMutation.isPending}
+                theme={theme}
+                onPress={handleExportEml}
+              />
+
+              {canPrint() && (
+                <HeaderActionButton
+                  icon="Printer"
+                  label={printMutation.isPending ? t("mail.printing") : t("mail.print")}
+                  showLabel={showActionLabels}
+                  disabled={printMutation.isPending}
+                  theme={theme}
+                  onPress={handlePrint}
+                />
+              )}
+            </View>
           </View>
         </View>
 
@@ -1933,7 +1936,7 @@ const styles = StyleSheet.create({
   headerTopRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    alignItems: "center",
+    alignItems: "flex-start",
     justifyContent: "flex-start",
     gap: 8,
   },
@@ -1942,10 +1945,20 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   actionBar: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     gap: 5,
+  },
+  actionBarTrailing: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 5,
+    marginLeft: "auto",
   },
   headerActionBtn: {
     flexDirection: "row",
