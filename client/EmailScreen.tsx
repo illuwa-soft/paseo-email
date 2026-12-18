@@ -2369,11 +2369,6 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     };
 
     const renderMessageListPane = () => {
-      const showInboxUnread = folder === "inbox" && !debouncedSearch;
-      const folderSummary =
-        showInboxUnread && activeCounts.inboxUnread > 0
-          ? `${totalInFolder} ${t("app.messagesCount")} · ${activeCounts.inboxUnread} ${t("app.unreadCountLabel")}`
-          : `${totalInFolder} ${t("app.messagesCount")}`;
       const activeSortHiddenInTable =
         useTableRows &&
         ((!showCorrespondentCol && sortField === "correspondent") ||
@@ -2421,44 +2416,41 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                   onPress={toggleSelectAllVisible}
                 />
               )}
-              <Icon
-                name={activeFolderDef.icon}
-                size={15}
-                color={
-                  activeFolderDef.id === "trash"
-                    ? theme.colors.foregroundMuted
-                    : activeFolderDef.color
-                }
-              />
-              <Text
-                numberOfLines={1}
-                style={{ fontSize: fontSizeBase, fontWeight: "700", color: theme.colors.foreground }}
-              >
-                {folderLabel(folder)}
-              </Text>
-              {activeAccount && accounts.length > 1 && (
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    fontSize: fontSizeSm,
-                    color: theme.colors.foregroundMuted,
-                    flexShrink: 1,
-                  }}
-                >
-                  · {formatAccountDisplayLabel(activeAccount)}
-                </Text>
+              {layout.compact && (
+                <>
+                  <Icon
+                    name={activeFolderDef.icon}
+                    size={15}
+                    color={
+                      activeFolderDef.id === "trash"
+                        ? theme.colors.foregroundMuted
+                        : activeFolderDef.color
+                    }
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: fontSizeBase,
+                      fontWeight: "700",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {folderLabel(folder)}
+                  </Text>
+                  {activeAccount && accounts.length > 1 && (
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: fontSizeSm,
+                        color: theme.colors.foregroundMuted,
+                        flexShrink: 1,
+                      }}
+                    >
+                      · {formatAccountDisplayLabel(activeAccount)}
+                    </Text>
+                  )}
+                </>
               )}
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 11,
-                  color: theme.colors.foregroundMuted,
-                  marginLeft: 4,
-                  flexShrink: 1,
-                }}
-              >
-                ({folderSummary})
-              </Text>
             </View>
 
             <View style={styles.listActions}>
