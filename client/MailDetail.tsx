@@ -19,9 +19,56 @@ import {
   formatFileSize,
   formatFullDate,
 } from "../shared/format";
-import { prepareEmailHtmlDocument } from "../shared/html-doc";
+import {
+  analyzePlainTextPrivacy,
+  createEmptyPrivacyReport,
+  extractPlainTextUrls,
+  inspectOutgoingLink,
+  normalizeSenderDomain,
+  prepareEmailHtmlDocument,
+  type EmailPrivacyReport,
+  type OutgoingLinkInspection,
+} from "../shared/html-doc";
 import { useEmailTranslation } from "./i18n";
+import {
+  OutgoingLinkConfirmModal,
+  PrivacyInspectorModal,
+  type PrivacySectionKey,
+} from "./PrivacyModals";
 import { openExternal, triggerWebDownload } from "./web";
+
+const EMPTY_PRIVACY_REPORT = createEmptyPrivacyReport();
+
+type PlainTextSegment = { type: "text"; value: string } | { type: "url"; value: string };
+
+const PLAIN_TEXT_URL_SCAN_RE = /https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef]+/gi;
+const MAX_LINKIFIED_PLAIN_TEXT_URLS = 200;
+
+function splitPlainTextWithUrls(text: string): PlainTextSegment[] {
+  if (!text) return [];
+  const segments: PlainTextSegment[] = [];
+  const re = new RegExp(PLAIN_TEXT_URL_SCAN_RE.source, "gi");
+  let cursor = 0;
+  let urlCount = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (urlCount >= MAX_LINKIFIED_PLAIN_TEXT_URLS) break;
+    const raw = match[0];
+    const cleaned = extractPlainTextUrls(raw, 1)[0];
+    if (!cleaned || !raw.startsWith(cleaned)) continue;
+    const start = match.index;
+    if (start > cursor) {
+      segments.push({ type: "text", value: text.slice(cursor, start) });
+    }
+    segments.push({ type: "url", value: cleaned });
+    cursor = start + cleaned.length;
+    urlCount += 1;
+  }
+  if (cursor < text.length) {
+    segments.push({ type: "text", value: text.slice(cursor) });
+  }
+  return segments;
+}
 
 interface HeaderActionButtonProps {
   icon: string;
@@ -156,6 +203,14 @@ export function MailDetail({
   const [fullEmlMessageKey, setFullEmlMessageKey] = useState<string | null>(null);
   const [confirmDeleteMessageKey, setConfirmDeleteMessageKey] = useState<string | null>(null);
   const [exportMenuMessageKey, setExportMenuMessageKey] = useState<string | null>(null);
+  const [privacyModalState, setPrivacyModalState] = useState<{
+    messageKey: string;
+    initialSection?: PrivacySectionKey;
+  } | null>(null);
+  const [pendingLinkConfirm, setPendingLinkConfirm] = useState<{
+    messageKey: string;
+    inspection: OutgoingLinkInspection;
+  } | null>(null);
   const [actionBarWidth, setActionBarWidth] = useState(0);
   const [exportBtnX, setExportBtnX] = useState(0);
   const [attachmentsOverride, setAttachmentsOverride] = useState<{
@@ -188,6 +243,15 @@ export function MailDetail({
   const loadFullEml = messageKey !== null && fullEmlMessageKey === messageKey;
   const confirmDeleteForever = messageKey !== null && confirmDeleteMessageKey === messageKey;
   const exportMenuOpen = messageKey !== null && exportMenuMessageKey === messageKey;
+  const privacyModalOpen =
+    messageKey !== null && privacyModalState?.messageKey === messageKey;
+  const privacyModalInitialSection = privacyModalOpen
+    ? privacyModalState?.initialSection
+    : undefined;
+  const activeLinkInspection =
+    messageKey !== null && pendingLinkConfirm?.messageKey === messageKey
+      ? pendingLinkConfirm.inspection
+      : null;
   const attachmentsExpanded =
     messageKey !== null && attachmentsOverride?.messageKey === messageKey
       ? attachmentsOverride.expanded
@@ -203,6 +267,8 @@ export function MailDetail({
     setFullEmlMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setConfirmDeleteMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setExportMenuMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
+    setPrivacyModalState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
+    setPendingLinkConfirm((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setAttachmentsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setRecipientsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
   }, [messageKey]);
@@ -267,18 +333,78 @@ export function MailDetail({
     }));
   }, [messageKey]);
 
-  const handleFrameMessage = useCallback((payload: unknown) => {
-    if (
-      payload &&
-      typeof payload === "object" &&
-      "type" in payload &&
-      (payload as { type?: unknown }).type === "paseo-email:open-link" &&
-      "url" in payload &&
-      typeof (payload as { url?: unknown }).url === "string"
-    ) {
-      void openExternal((payload as { url: string }).url).catch(() => {});
-    }
+  const handleOpenPrivacyModal = useCallback(
+    (initialSection?: PrivacySectionKey) => {
+      if (!messageKey) return;
+      setPrivacyModalState({ messageKey, initialSection });
+    },
+    [messageKey],
+  );
+
+  const handleOpenPrivacyModalDefault = useCallback(() => {
+    handleOpenPrivacyModal(undefined);
+  }, [handleOpenPrivacyModal]);
+
+  const handleOpenPrivacyModalExternal = useCallback(() => {
+    handleOpenPrivacyModal("external");
+  }, [handleOpenPrivacyModal]);
+
+  const handlePrivacyModalOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        setPrivacyModalState(null);
+      } else if (messageKey) {
+        setPrivacyModalState((prev) =>
+          prev && prev.messageKey === messageKey ? prev : { messageKey },
+        );
+      }
+    },
+    [messageKey],
+  );
+
+  const handleRequestOpenLink = useCallback(
+    (rawUrl: string, displayText?: string) => {
+      const inspection = inspectOutgoingLink(rawUrl, displayText, {
+        stripTracking: blockTrackers,
+      });
+      if (inspection.risk === "none") {
+        void openExternal(inspection.cleanedUrl).catch(() => {});
+        return;
+      }
+      if (!messageKey) return;
+      setPendingLinkConfirm({ messageKey, inspection });
+    },
+    [blockTrackers, messageKey],
+  );
+
+  const handleCancelLinkConfirm = useCallback(() => {
+    setPendingLinkConfirm(null);
   }, []);
+
+  const handleConfirmOpenLink = useCallback((url: string) => {
+    setPendingLinkConfirm(null);
+    void openExternal(url).catch(() => {});
+  }, []);
+
+  const handleFrameMessage = useCallback(
+    (payload: unknown) => {
+      if (
+        payload &&
+        typeof payload === "object" &&
+        "type" in payload &&
+        (payload as { type?: unknown }).type === "paseo-email:open-link" &&
+        "url" in payload &&
+        typeof (payload as { url?: unknown }).url === "string"
+      ) {
+        const text =
+          "text" in payload && typeof (payload as { text?: unknown }).text === "string"
+            ? (payload as { text: string }).text
+            : undefined;
+        handleRequestOpenLink((payload as { url: string }).url, text);
+      }
+    },
+    [handleRequestOpenLink],
+  );
 
   const downloadMutation = useMutation({
     mutationFn: async (att: AttachmentMeta) => {
@@ -362,17 +488,122 @@ export function MailDetail({
     if (!message?.html) return null;
     return prepareEmailHtmlDocument(message.html, theme.colors, {
       showImages: allowImages,
+      allowInlineImages: true,
       blockTrackers,
+      senderDomain: message.from.address,
     });
-  }, [message?.html, theme.colors, allowImages, blockTrackers]);
+  }, [message?.html, message?.from.address, theme.colors, allowImages, blockTrackers]);
+
+  const plainTextPrivacyReport = useMemo(
+    () =>
+      message?.text
+        ? analyzePlainTextPrivacy(message.text, {
+            senderDomain: message.from.address,
+            stripTracking: blockTrackers,
+          })
+        : createEmptyPrivacyReport(),
+    [message?.text, message?.from.address, blockTrackers],
+  );
+
+  const plainTextSegments = useMemo(
+    () => (message?.text ? splitPlainTextWithUrls(message.text) : []),
+    [message?.text],
+  );
+
+  const senderDomain = useMemo(
+    () => normalizeSenderDomain(message?.from.address),
+    [message?.from.address],
+  );
 
   const htmlDocument = preparedHtml?.html ?? null;
   const blockedTrackerCount = preparedHtml?.blockedTotal ?? 0;
-  const hasAnyImages = preparedHtml?.hasImages ?? false;
+  const hasRemoteImages = preparedHtml?.hasRemoteImages ?? false;
   const effectiveExternalImageOrigins = preparedHtml?.externalImageOrigins ?? [];
   const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
   const effectiveFormat: MailFormat =
     selectedFormat === "eml" ? "eml" : selectedFormat === "html" && hasHtml ? "html" : "txt";
+
+  const activePrivacyReport: EmailPrivacyReport | null =
+    effectiveFormat === "html"
+      ? (preparedHtml?.privacyReport ?? null)
+      : effectiveFormat === "txt"
+        ? plainTextPrivacyReport
+        : null;
+
+  const privacyPillInfo = useMemo(() => {
+    if ((effectiveFormat !== "html" && effectiveFormat !== "txt") || !activePrivacyReport) {
+      return null;
+    }
+    const totalFindings =
+      activePrivacyReport.blockedPixels.length +
+      activePrivacyReport.suspiciousImages.length +
+      activePrivacyReport.externalImages.length +
+      activePrivacyReport.cleanedLinks.length +
+      activePrivacyReport.trackingLinks.length;
+    if (totalFindings === 0) return null;
+
+    const alertCount =
+      activePrivacyReport.suspiciousImages.length + activePrivacyReport.trackingLinks.length;
+    const externalHostCount = activePrivacyReport.externalImageHosts.length;
+
+    if (effectiveFormat === "html" && blockTrackers && blockedTrackerCount > 0) {
+      return {
+        icon: "ShieldCheck",
+        iconColor: theme.colors.accent,
+        label:
+          blockedTrackerCount === 1
+            ? t("mail.trackerBlockedSingle")
+            : t("mail.trackersBlocked", { count: blockedTrackerCount }),
+        showWarningDot: alertCount > 0,
+      };
+    }
+
+    if (alertCount > 0) {
+      return {
+        icon: "ShieldAlert",
+        iconColor: theme.colors.statusWarning,
+        label:
+          alertCount === 1
+            ? t("mail.privacyNoticeSingle")
+            : t("mail.privacyNotices", { count: alertCount }),
+        showWarningDot: false,
+      };
+    }
+
+    if (externalHostCount > 0) {
+      return {
+        icon: "Shield",
+        iconColor: theme.colors.foregroundMuted,
+        label:
+          externalHostCount === 1
+            ? t("mail.externalHostSingle")
+            : t("mail.externalHosts", { count: externalHostCount }),
+        showWarningDot: false,
+      };
+    }
+
+    const fallbackAlertCount = Math.max(activePrivacyReport.summary.totalAlerts, totalFindings);
+    return {
+      icon: "ShieldCheck",
+      iconColor: theme.colors.accent,
+      label:
+        fallbackAlertCount === 1
+          ? t("mail.privacyNoticeSingle")
+          : t("mail.privacyNotices", { count: fallbackAlertCount }),
+      showWarningDot: false,
+    };
+  }, [
+    effectiveFormat,
+    activePrivacyReport,
+    blockTrackers,
+    blockedTrackerCount,
+    theme.colors.accent,
+    theme.colors.statusWarning,
+    theme.colors.foregroundMuted,
+    t,
+  ]);
+
+  const remoteHostCount = preparedHtml?.privacyReport.externalImageHosts.length ?? 0;
 
   const rawEmlQuery = useQuery({
     queryKey: ["email", "raw", message?.accountId, message?.id, loadFullEml],
@@ -1076,28 +1307,39 @@ export function MailDetail({
                 </Pressable>
               </View>
 
-              {effectiveFormat === "html" && blockTrackers && blockedTrackerCount > 0 && (
-                <View
-                  style={[
+              {privacyPillInfo && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.inspectPrivacy")}
+                  onPress={handleOpenPrivacyModalDefault}
+                  style={({ pressed }) => [
                     styles.trackerBadge,
                     {
-                      backgroundColor: theme.colors.surface0,
+                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
                       borderColor: theme.colors.border,
                     },
                   ]}
                 >
-                  <Icon name="ShieldCheck" size={12} color={theme.colors.accent} />
+                  <Icon name={privacyPillInfo.icon} size={12} color={privacyPillInfo.iconColor} />
+                  {privacyPillInfo.showWarningDot ? (
+                    <View
+                      style={[
+                        styles.privacyWarningDot,
+                        { backgroundColor: theme.colors.statusWarning },
+                      ]}
+                    />
+                  ) : null}
                   <Text
                     style={{
-                      color: theme.colors.foregroundMuted,
+                      color: theme.colors.foreground,
                       fontSize: fontSizeSm - 1,
+                      fontWeight: "500",
                     }}
                   >
-                    {blockedTrackerCount === 1
-                      ? t("mail.trackerBlockedSingle")
-                      : t("mail.trackersBlocked", { count: blockedTrackerCount })}
+                    {privacyPillInfo.label}
                   </Text>
-                </View>
+                  <Icon name="ChevronRight" size={11} color={theme.colors.foregroundMuted} />
+                </Pressable>
               )}
 
               {effectiveFormat === "eml" &&
@@ -1141,8 +1383,8 @@ export function MailDetail({
         />
       )}
 
-      {/* HTML Hidden Images Notice Bar */}
-      {effectiveFormat === "html" && hasAnyImages && !allowImages && (
+      {/* HTML Hidden Remote Images Notice Bar */}
+      {effectiveFormat === "html" && hasRemoteImages && !allowImages && (
         <View
           style={[
             styles.remoteBar,
@@ -1161,7 +1403,11 @@ export function MailDetail({
               fontSize: fontSizeSm,
             }}
           >
-            {t("mail.remoteBlockedBanner")}
+            {remoteHostCount === 1
+              ? t("mail.remoteBlockedBannerSingleHost")
+              : remoteHostCount > 1
+                ? t("mail.remoteBlockedBannerMultiHosts", { count: remoteHostCount })
+                : t("mail.remoteBlockedBanner")}
           </Text>
           <Pressable
             accessibilityRole="button"
@@ -1183,6 +1429,28 @@ export function MailDetail({
               {t("mail.loadImages")}
             </Text>
           </Pressable>
+          {remoteHostCount > 0 && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("mail.viewDomains")}
+              hitSlop={6}
+              onPress={handleOpenPrivacyModalExternal}
+              style={({ pressed }) => [
+                styles.remoteImagesLink,
+                { opacity: pressed ? 0.55 : 1 },
+              ]}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fontSizeSm,
+                  textDecorationLine: "underline",
+                }}
+              >
+                {t("mail.viewDomains")}
+              </Text>
+            </Pressable>
+          )}
         </View>
       )}
 
@@ -1347,7 +1615,25 @@ export function MailDetail({
               lineHeight: fontSizeBase * 1.6,
             }}
           >
-            {message.text || ""}
+            {plainTextSegments.length > 0
+              ? plainTextSegments.map((segment, index) =>
+                  segment.type === "url" ? (
+                    <Text
+                      key={`url-${index}`}
+                      accessibilityRole="link"
+                      onPress={() => handleRequestOpenLink(segment.value, segment.value)}
+                      style={{
+                        color: theme.colors.accent,
+                        textDecorationLine: "underline",
+                      }}
+                    >
+                      {segment.value}
+                    </Text>
+                  ) : (
+                    segment.value
+                  ),
+                )
+              : message.text || ""}
           </Text>
         )}
       </ScrollView>
@@ -1418,6 +1704,33 @@ export function MailDetail({
           )}
         </View>
       )}
+
+      <PrivacyInspectorModal
+        open={privacyModalOpen && Boolean(activePrivacyReport)}
+        onOpenChange={handlePrivacyModalOpenChange}
+        report={activePrivacyReport ?? EMPTY_PRIVACY_REPORT}
+        resetKey={`${messageKey ?? ""}:${effectiveFormat}`}
+        initialSection={privacyModalInitialSection}
+        senderDomain={senderDomain}
+        blockTrackers={blockTrackers}
+        remoteImagesHidden={effectiveFormat === "html" && !allowImages}
+        hasRemoteImages={effectiveFormat === "html" && hasRemoteImages}
+        onAllowImages={
+          effectiveFormat === "html" && hasRemoteImages && !allowImages
+            ? handleAllowImages
+            : undefined
+        }
+        theme={theme}
+        compact={compact}
+      />
+
+      <OutgoingLinkConfirmModal
+        inspection={activeLinkInspection}
+        onCancel={handleCancelLinkConfirm}
+        onConfirmOpen={handleConfirmOpenLink}
+        theme={theme}
+        compact={compact}
+      />
     </View>
   );
 }
@@ -1538,6 +1851,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     borderRadius: 4,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  privacyWarningDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   primaryAction: {
     flexDirection: "row",
