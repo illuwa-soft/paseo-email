@@ -26,7 +26,7 @@ paseo plugin add git:versun/paseo-email
 | --- | --- |
 | **Protocols & accounts** | IMAP (with RFC 2971 ID support), POP3 (TLS/STLS), SMTP, and send-only SMTP accounts (`receiveProtocol: "none"`), with provider presets and separate incoming/outgoing login usernames. |
 | **Custom sender prefixes** | Send and reply from any `<prefix>@domain` on catch-all or custom-domain SMTP accounts, with recent prefix history and bare-address sending. |
-| **Workspace & layouts** | Thunderbird-inspired Classic (top/bottom) and Vertical (3-column) layouts, Table and Cards message lists, optional Unified Folders, quick filters, and batch actions. |
+| **Workspace & layouts** | Thunderbird-inspired Classic (top/bottom) and Vertical (3-column) layouts, Table and Cards message lists, Archive/Spam/subscribed IMAP folders with move & remote Drafts sync, optional Unified Folders, quick filters, and batch actions. |
 | **Reading, print & export** | Sandboxed `HtmlFrame` rendering, plain-text (`TXT`) and raw `EML` source views, `Reply-To` awareness, system print (including Save as PDF and merged batch printing on desktop/web), and single or batch `EML` export. |
 | **Privacy & security** | Independent controls for tracker blocking (pixels, CSS beacons, `ping` attributes), external image blocking, and tracking-link cleaning, plus an Email Privacy Report and offline anti-phishing link confirmation. |
 | **Shortcuts & sync** | Background polling with native Paseo new-mail notifications, sidebar unread badge, Command Center actions, and `/email [to@example.com]` slash command. |
