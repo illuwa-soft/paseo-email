@@ -305,6 +305,28 @@ export class EmailStorage {
     });
   }
 
+  async pruneSubscribedMailboxes(
+    accountId: string,
+    pathsToRemove: ReadonlySet<string>,
+  ): Promise<void> {
+    if (pathsToRemove.size === 0) return;
+    await this.withLock("accounts", async () => {
+      const accounts = await this.listStoredAccounts();
+      const idx = accounts.findIndex((a) => a.id === accountId);
+      if (idx < 0) return;
+      const prev = Array.isArray(accounts[idx].subscribedMailboxes)
+        ? accounts[idx].subscribedMailboxes!
+        : [];
+      const next = prev.filter((item) => !pathsToRemove.has(item.path));
+      if (next.length === prev.length) return;
+      accounts[idx] = {
+        ...accounts[idx],
+        subscribedMailboxes: next,
+      };
+      await atomicWriteFile(this.accountsPath(), JSON.stringify(accounts, null, 2), 0o600);
+    });
+  }
+
   async deleteAccount(accountId: string): Promise<void> {
     const dir = this.accountDir(accountId);
     await this.withLock("accounts", async () => {

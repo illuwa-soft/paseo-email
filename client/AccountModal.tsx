@@ -228,6 +228,15 @@ export function AccountModal({
       });
       if (mailboxReqSeqRef.current !== seq) return;
       setRemoteMailboxes(res.mailboxes);
+      const builtinPaths = new Set(
+        res.mailboxes.filter((mb) => Boolean(mb.mappedSystemFolder)).map((mb) => mb.path),
+      );
+      if (builtinPaths.size > 0) {
+        setSubscribedMailboxes((prev) => {
+          const next = prev.filter((sub) => !builtinPaths.has(sub.path));
+          return next.length === prev.length ? prev : next;
+        });
+      }
     } catch (err) {
       if (mailboxReqSeqRef.current !== seq) return;
       setRemoteMailboxesError(err instanceof Error ? err.message : String(err));
