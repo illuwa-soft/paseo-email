@@ -58,8 +58,13 @@ import {
   stripMatchingDomainFromPrefix,
 } from "../shared/format";
 import {
+  analyzePlainTextPrivacy,
   buildEmailHtmlDocument,
+  extractPlainTextUrls,
+  getRegistrableDomain,
   htmlContainsImages,
+  inspectOutgoingLink,
+  inspectTrackingLink,
   isTrackingResourceUrl,
   prepareEmailHtmlDocument,
   stripEmailTrackers,
@@ -5145,4 +5150,537 @@ test("AccountModal protocol switching resolves SMTP for 'none', restores presets
   assert.ok(accountModalSrc.includes("resolveSmtpConfigForNone("));
   assert.ok(accountModalSrc.includes("preNoneStateRef.current = null"));
   assert.ok(accountModalSrc.includes("allowCustomFromPrefixTouchedInNone: true"));
+});
+
+test("privacy inspector blocks CSS background pixels and expanded CSS units while preserving visible backgrounds", () => {
+  const html = `
+    <div style="width:1px;height:1px;background-image:url(https://cdn.unknown.net/p1.gif)"></div>
+    <div style="display:none;background-image:url(https://cdn.unknown.net/p2.gif)"></div>
+    <div style="opacity:0;background-image:url(https://cdn.unknown.net/p3.gif)"></div>
+    <table><tr><td width="1" height="1" background="https://cdn.unknown.net/bg.png"></td></tr></table>
+    <img src="https://cdn.unknown.net/pt-pixel.png" style="width:1pt;height:1pt" />
+    <img src="https://cdn.unknown.net/em-pixel.png" style="width:0em;height:10px" />
+    <div style="width:600px;height:300px;background-image:url(https://cdn.unknown.net/hero.jpg)">Hero</div>
+  `;
+
+  const res = stripEmailTrackers(html, { senderDomain: "news@brand.com" });
+
+  // All 6 hidden / tiny / zero-unit pixels are blocked
+  assert.equal(res.blockedPixels, 6);
+  assert.equal(res.privacyReport.blockedPixels.length, 6);
+  for (const blockedUrl of [
+    "https://cdn.unknown.net/p1.gif",
+    "https://cdn.unknown.net/p2.gif",
+    "https://cdn.unknown.net/p3.gif",
+    "https://cdn.unknown.net/bg.png",
+    "https://cdn.unknown.net/pt-pixel.png",
+    "https://cdn.unknown.net/em-pixel.png",
+  ]) {
+    assert.ok(!res.html.includes(blockedUrl), `expected ${blockedUrl} to be stripped from HTML`);
+    assert.ok(
+      res.privacyReport.blockedPixels.some((f) => f.url === blockedUrl && f.blocked === true),
+      `expected ${blockedUrl} in blockedPixels report`,
+    );
+  }
+
+  // Visible large CSS background is preserved and reported as a normal external image
+  assert.ok(res.html.includes("https://cdn.unknown.net/hero.jpg"));
+  assert.equal(res.hasRemoteImages, true);
+  assert.deepEqual(
+    res.privacyReport.externalImages.map((img) => img.url),
+    ["https://cdn.unknown.net/hero.jpg"],
+  );
+  assert.deepEqual(res.privacyReport.externalImageHosts, ["cdn.unknown.net"]);
+  assert.equal(res.privacyReport.suspiciousImages.length, 0);
+});
+
+test("privacy inspector applies senderDomain multi-signal scoring and separates blocking from suspicious reporting", () => {
+  const html = `
+    <img src="https://cdn.acme.com/banner.png?utm_campaign=spring&amp;utm_source=email" width="600" height="200" />
+    <img src="https://analytics.thirdparty.net/open/banner.png?uid=123" width="600" height="200" />
+    <img src="https://analytics.thirdparty.net/open/hidden.png?uid=456" width="600" height="200" style="display:none" />
+    <img src="https://cdn.other.org/mobile-hero.jpg" width="600" height="250" style="display:none" />
+    <img src="https://track.dhl.com/badge.png" width="120" height="40" />
+    <img src="https://shop.example.org/products/pixel.png" width="300" height="300" />
+  `;
+
+  const res = stripEmailTrackers(html, { senderDomain: "Acme Team <news@acme.com>" });
+
+  // 1. Same-sender image with utm_campaign is NOT blocked and NOT suspicious
+  assert.ok(res.html.includes("https://cdn.acme.com/banner.png"));
+  const sameSenderEntry = res.privacyReport.externalImages.find(
+    (img) => img.host === "cdn.acme.com",
+  );
+  assert.ok(sameSenderEntry);
+  assert.equal(sameSenderEntry.sameSender, true);
+  assert.ok(!res.privacyReport.blockedPixels.some((f) => f.host === "cdn.acme.com"));
+  assert.ok(!res.privacyReport.suspiciousImages.some((f) => f.host === "cdn.acme.com"));
+
+  // 2. Non-sender visible image with >=2 strong URL signals is reported as medium-confidence suspicious (NOT deleted)
+  assert.ok(res.html.includes("https://analytics.thirdparty.net/open/banner.png?uid=123"));
+  const suspiciousEntry = res.privacyReport.suspiciousImages.find(
+    (f) => f.url === "https://analytics.thirdparty.net/open/banner.png?uid=123",
+  );
+  assert.ok(suspiciousEntry);
+  assert.equal(suspiciousEntry.confidence, "medium");
+  assert.equal(suspiciousEntry.blocked, false);
+  assert.equal(suspiciousEntry.reasonCode, "suspicious_tracking_url");
+
+  // 3. Non-sender CSS-hidden image with normal dimensions + >=2 strong URL signals IS blocked
+  assert.ok(!res.html.includes("https://analytics.thirdparty.net/open/hidden.png?uid=456"));
+  const blockedHidden = res.privacyReport.blockedPixels.find(
+    (f) => f.url === "https://analytics.thirdparty.net/open/hidden.png?uid=456",
+  );
+  assert.ok(blockedHidden);
+  assert.equal(blockedHidden.confidence, "high");
+  assert.equal(blockedHidden.reasonCode, "hidden_tracker_url");
+
+  // 4. Existing false-positive guards remain intact (responsive hidden image, logistics badge, product pixel.png)
+  assert.ok(res.html.includes("https://cdn.other.org/mobile-hero.jpg"));
+  assert.ok(res.html.includes("https://track.dhl.com/badge.png"));
+  assert.ok(res.html.includes("https://shop.example.org/products/pixel.png"));
+  assert.equal(res.blockedPixels, 1);
+
+  // 5. When blockTrackers is false, detected pixels are reported in suspiciousImages (blocked: false) for inspection
+  const unblockedDoc = prepareEmailHtmlDocument(
+    `<img src="https://track.hubspot.com/pixel.gif" width="1" height="1" /><p>Hello</p>`,
+    {
+      surface0: "#ffffff",
+      foreground: "#111111",
+      foregroundMuted: "#666666",
+      border: "#dddddd",
+      accent: "#2563eb",
+    },
+    { showImages: true, blockTrackers: false, senderDomain: "news@acme.com" },
+  );
+  assert.equal(unblockedDoc.privacyReport.blockedPixels.length, 0);
+  assert.equal(unblockedDoc.privacyReport.suspiciousImages.length, 1);
+  assert.equal(unblockedDoc.privacyReport.suspiciousImages[0]?.blocked, false);
+  assert.equal(unblockedDoc.privacyReport.suspiciousImages[0]?.reasonCode, "known_tracker_url");
+});
+
+test("privacy inspector strips expanded link tracking params, detects redirect links, and analyzes plain-text URLs", () => {
+  const dirtyUrl =
+    "https://shop.example.com/item?id=42&spm=a21wu.123&hsenc=abc&hsmi=99&clickid=ck1&trace=tr1&tracelog=tl1&campaign_id=cmp9";
+  const stripped = stripTrackingParamsFromUrl(dirtyUrl);
+  assert.equal(stripped.url, "https://shop.example.com/item?id=42&trace=tr1&campaign_id=cmp9");
+  assert.equal(stripped.strippedCount, 5);
+  assert.deepEqual(
+    [...stripped.removedParams].sort(),
+    ["clickid", "hsenc", "hsmi", "spm", "tracelog"],
+  );
+
+  const html = `
+    <p>
+      <a href="${dirtyUrl.replace(/&/g, "&amp;")}">Product</a>
+      <a href="https://click.vendor.net/redirect/abc">Promo 1</a>
+      <a href="https://links.promo.io/trk/123">Promo 2</a>
+    </p>
+  `;
+  const htmlRes = stripEmailTrackers(html, { senderDomain: "news@example.com" });
+  assert.equal(htmlRes.cleanedLinks, 1);
+  assert.equal(htmlRes.privacyReport.cleanedLinks.length, 1);
+  assert.equal(
+    htmlRes.privacyReport.cleanedLinks[0]?.cleanedUrl,
+    "https://shop.example.com/item?id=42&trace=tr1&campaign_id=cmp9",
+  );
+  assert.equal(htmlRes.privacyReport.cleanedLinks[0]?.removedParams.length, 5);
+
+  assert.equal(htmlRes.privacyReport.trackingLinks.length, 2);
+  assert.ok(
+    htmlRes.privacyReport.trackingLinks.every(
+      (link) => link.isRedirect === true && link.reasonCode === "tracking_redirect_link",
+    ),
+  );
+  assert.ok(
+    htmlRes.privacyReport.trackingLinks.some((link) => link.url === "https://click.vendor.net/redirect/abc"),
+  );
+  assert.ok(
+    htmlRes.privacyReport.trackingLinks.some((link) => link.url === "https://links.promo.io/trk/123"),
+  );
+
+  // Plain-text URL extraction strips trailing punctuation and balances parentheses/brackets
+  const plainText = [
+    "See docs (https://example.com/a(1)).",
+    "Bracketed [https://example.com/b[2]]!",
+    "Tracked: https://shop.example.com/deal?id=7&spm=abc&utm_source=txt,",
+    "Redirect: https://click.vendor.net/redirect/xyz;",
+  ].join("\n");
+
+  const extracted = extractPlainTextUrls(plainText);
+  assert.deepEqual(extracted, [
+    "https://example.com/a(1)",
+    "https://example.com/b[2]",
+    "https://shop.example.com/deal?id=7&spm=abc&utm_source=txt",
+    "https://click.vendor.net/redirect/xyz",
+  ]);
+
+  const plainReport = analyzePlainTextPrivacy(plainText, { senderDomain: "news@example.com" });
+  assert.equal(plainReport.cleanedLinks.length, 1);
+  assert.equal(plainReport.cleanedLinks[0]?.cleanedUrl, "https://shop.example.com/deal?id=7");
+  assert.deepEqual(plainReport.cleanedLinks[0]?.removedParams, ["spm", "utm_source"]);
+  assert.equal(plainReport.cleanedLinks[0]?.source, "plain_text");
+
+  assert.equal(plainReport.trackingLinks.length, 1);
+  assert.equal(plainReport.trackingLinks[0]?.url, "https://click.vendor.net/redirect/xyz");
+  assert.equal(plainReport.trackingLinks[0]?.isRedirect, true);
+  assert.equal(plainReport.trackingLinks[0]?.source, "plain_text");
+});
+
+test("prepareEmailHtmlDocument distinguishes local inline data: images from remote http(s): images", () => {
+  const themeColors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#dddddd",
+    accent: "#2563eb",
+  };
+  const inlinePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+  // 1. Only local data:image/png with showImages: false, allowInlineImages: true
+  const inlineOnlyHtml = `<p>Inline photo:</p><img src="${inlinePng}" alt="Local" width="120" height="80" />`;
+  const inlineOnly = prepareEmailHtmlDocument(inlineOnlyHtml, themeColors, {
+    showImages: false,
+    allowInlineImages: true,
+    blockTrackers: true,
+  });
+  assert.ok(inlineOnly.html.includes(`src="${inlinePng}"`));
+  assert.ok(!inlineOnly.html.includes("img { display: none !important; }"));
+  assert.equal(inlineOnly.hasRemoteImages, false);
+  assert.equal(inlineOnly.hasImages, true);
+  assert.equal(inlineOnly.privacyReport.externalImages.length, 0);
+  assert.deepEqual(inlineOnly.privacyReport.externalImageHosts, []);
+
+  // 2. Both local data:image/png and remote https: image with showImages: false, allowInlineImages: true
+  const mixedHtml = `
+    <img src="${inlinePng}" alt="Local" width="120" height="80" />
+    <img src="https://cdn.example.org/photo.jpg" alt="Remote Photo" width="600" height="400" />
+    <img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="Blocked SVG" />
+  `;
+  const mixed = prepareEmailHtmlDocument(mixedHtml, themeColors, {
+    showImages: false,
+    allowInlineImages: true,
+    blockTrackers: true,
+  });
+  assert.ok(mixed.html.includes(`src="${inlinePng}"`));
+  assert.ok(!mixed.html.includes("https://cdn.example.org/photo.jpg"));
+  assert.ok(!mixed.html.includes("data:image/svg+xml"));
+  assert.ok(!mixed.html.includes("img { display: none !important; }"));
+  assert.equal(mixed.hasRemoteImages, true);
+  assert.deepEqual(mixed.privacyReport.externalImageHosts, ["cdn.example.org"]);
+  assert.deepEqual(mixed.externalImageOrigins, ["https://cdn.example.org/"]);
+
+  // 3. Default allowInlineImages (false) keeps backward compatibility: strips all <img> and adds CSS hide guard
+  const defaultStripped = prepareEmailHtmlDocument(inlineOnlyHtml, themeColors, {
+    showImages: false,
+    blockTrackers: true,
+  });
+  assert.ok(!defaultStripped.html.includes(`src="${inlinePng}"`));
+  assert.ok(defaultStripped.html.includes("img { display: none !important; }"));
+});
+
+test("offline anti-phishing inspectOutgoingLink and LINK_INTERCEPT_SCRIPT handle safe, suspicious, and edge-case links", () => {
+  // 1. Safe normal link with tracking parameter stripped
+  const safe = inspectOutgoingLink("https://example.org/docs?utm_source=mail", "Read the docs");
+  assert.equal(safe.risk, "none");
+  assert.equal(safe.cleanedUrl, "https://example.org/docs");
+  assert.deepEqual(safe.strippedParams, ["utm_source"]);
+  assert.deepEqual(safe.reasons, []);
+  assert.equal(safe.displayedHost, null);
+
+  // 2. mailto: and malformed URLs do not trigger warnings
+  const mailto = inspectOutgoingLink("mailto:alice@example.com", "alice@example.com");
+  assert.equal(mailto.risk, "none");
+  assert.equal(mailto.protocol, "mailto:");
+  assert.deepEqual(mailto.reasons, []);
+
+  const malformed = inspectOutgoingLink("not-a-valid-url", "https://paypal.com");
+  assert.equal(malformed.risk, "none");
+  assert.deepEqual(malformed.reasons, []);
+
+  // 3. display_domain_mismatch (high) with explicit URL and bare domain lookalike
+  const mismatchExplicit = inspectOutgoingLink("https://evil.xyz/login", "https://paypal.com/verify");
+  assert.equal(mismatchExplicit.risk, "high");
+  assert.ok(mismatchExplicit.reasons.includes("display_domain_mismatch"));
+  assert.equal(mismatchExplicit.displayedHost, "paypal.com");
+  assert.equal(mismatchExplicit.targetHost, "evil.xyz");
+
+  const mismatchBare = inspectOutgoingLink("https://paypal.com.evil.xyz/login", "paypal.com");
+  assert.equal(mismatchBare.risk, "high");
+  assert.ok(mismatchBare.reasons.includes("display_domain_mismatch"));
+  assert.equal(mismatchBare.displayedHost, "paypal.com");
+  assert.equal(mismatchBare.targetHost, "paypal.com.evil.xyz");
+
+  // Multi-part public suffixes (co.uk, com.cn) distinguish different registrable domains
+  assert.equal(getRegistrableDomain("portal.bank.co.uk"), "bank.co.uk");
+  assert.equal(getRegistrableDomain("login.bank.com.cn"), "bank.com.cn");
+  const mismatchUk = inspectOutgoingLink("https://evil.co.uk/login", "https://bank.co.uk/login");
+  assert.equal(mismatchUk.risk, "high");
+  assert.ok(mismatchUk.reasons.includes("display_domain_mismatch"));
+  const sameSiteUk = inspectOutgoingLink("https://portal.bank.co.uk/auth", "https://bank.co.uk/login");
+  assert.equal(sameSiteUk.risk, "none");
+
+  // 4. Same-site subdomain is NOT a mismatch
+  const sameSite = inspectOutgoingLink("https://github.com/org/repo", "https://docs.github.com/guide");
+  assert.equal(sameSite.risk, "none");
+  assert.deepEqual(sameSite.reasons, []);
+
+  // 5. Prose with dots (versions, ellipsis, honorifics, missing space before TitleCase word) is NOT a displayed domain
+  for (const prose of ["Release v1.2.3", "Read more...", "Dr.Smith", "Dr.No", "Click here.It works", "Sign.In"]) {
+    const res = inspectOutgoingLink("https://example.org/release", prose);
+    assert.equal(res.risk, "none", `prose "${prose}" should not trigger warning`);
+    assert.equal(res.displayedHost, null, `prose "${prose}" should not parse a displayedHost`);
+  }
+
+  // Normal non-redirect URLs on generic hosts do NOT falsely trigger tracking_redirect
+  for (const normalUrl of [
+    "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+    "https://www.reddit.com/r/typescript",
+    "https://chatgpt.com/c/abc-123",
+    "https://www.dhl.com/track/12345",
+    "https://example.org/docs/oauth-redirect-guide",
+  ]) {
+    const res = inspectOutgoingLink(normalUrl, "Open link");
+    assert.equal(res.risk, "none", `normal URL "${normalUrl}" should not trigger caution`);
+    assert.deepEqual(res.reasons, []);
+  }
+
+  // 6. userinfo_in_url (high)
+  const userinfo = inspectOutgoingLink("https://bank.com@evil.xyz/signin", "Sign in");
+  assert.equal(userinfo.risk, "high");
+  assert.ok(userinfo.reasons.includes("userinfo_in_url"));
+  assert.equal(userinfo.targetHost, "evil.xyz");
+
+  // 7. ip_address_host (high) for IPv4 and IPv6
+  const ipv4 = inspectOutgoingLink("http://45.33.32.156/login", "Login");
+  assert.equal(ipv4.risk, "high");
+  assert.ok(ipv4.reasons.includes("ip_address_host"));
+
+  const ipv6 = inspectOutgoingLink("https://[2001:db8::1]/auth", "Auth");
+  assert.equal(ipv6.risk, "high");
+  assert.ok(ipv6.reasons.includes("ip_address_host"));
+
+  // 8. punycode_homograph (high)
+  const punycode = inspectOutgoingLink("https://xn--pple-43d.com/account", "Account");
+  assert.equal(punycode.risk, "high");
+  assert.ok(punycode.reasons.includes("punycode_homograph"));
+
+  // 9. tracking_redirect (caution) with utm_source stripped
+  const redirect = inspectOutgoingLink(
+    "https://click.vendor.net/redirect/xyz?utm_source=nl",
+    "View offer",
+  );
+  assert.equal(redirect.risk, "caution");
+  assert.ok(redirect.reasons.includes("tracking_redirect"));
+  assert.equal(redirect.cleanedUrl, "https://click.vendor.net/redirect/xyz");
+  assert.deepEqual(redirect.strippedParams, ["utm_source"]);
+
+  // 10. prepareEmailHtmlDocument forwards anchor text in LINK_INTERCEPT_SCRIPT
+  const doc = prepareEmailHtmlDocument(
+    `<p><a href="https://example.org">https://paypal.com</a></p>`,
+    {
+      surface0: "#ffffff",
+      foreground: "#111111",
+      foregroundMuted: "#666666",
+      border: "#dddddd",
+      accent: "#2563eb",
+    },
+    { includeLinkInterceptor: true },
+  );
+  assert.ok(doc.html.includes('type: "paseo-email:open-link", url: href, text: visibleText'));
+  assert.ok(doc.html.includes("anchor.textContent"));
+});
+
+test("privacy inspector strips trackers from img[srcset] and partially strips <source srcset>", () => {
+  // 1. Standalone tracker img[srcset] without src removes the entire <img> tag and reports blocked pixel
+  const standaloneSrcsetHtml =
+    '<p>Hi</p><img srcset="https://track.hubspot.com/open.png 1x, https://mailtrack.io/trace.png 2x" alt="spy">';
+  const standaloneRes = stripEmailTrackers(standaloneSrcsetHtml, { senderDomain: "news@example.com" });
+  assert.equal(standaloneRes.blockedPixels, 1);
+  assert.equal(standaloneRes.hasRemainingImages, false);
+  assert.equal(standaloneRes.hasRemoteImages, false);
+  assert.ok(!standaloneRes.html.includes("<img"));
+  assert.equal(standaloneRes.privacyReport.blockedPixels.length, 1);
+  assert.equal(standaloneRes.privacyReport.blockedPixels[0]?.url, "https://track.hubspot.com/open.png");
+
+  // 2. Mixed legit src + tracker-only srcset removes srcset attr while keeping legit img
+  const mixedSrcAndTrackerSrcset =
+    '<img src="https://cdn.example.org/photo.jpg" srcset="https://track.hubspot.com/open.png 2x" width="400" height="300">';
+  const mixedRes1 = stripEmailTrackers(mixedSrcAndTrackerSrcset, { senderDomain: "news@example.com" });
+  assert.equal(mixedRes1.blockedPixels, 1);
+  assert.equal(mixedRes1.hasRemainingImages, true);
+  assert.equal(mixedRes1.hasRemoteImages, true);
+  assert.ok(mixedRes1.html.includes('src="https://cdn.example.org/photo.jpg"'));
+  assert.ok(!mixedRes1.html.includes("srcset="));
+  assert.ok(!mixedRes1.html.includes("track.hubspot.com"));
+  assert.deepEqual(mixedRes1.remainingExternalImageOrigins, ["https://cdn.example.org/"]);
+  assert.equal(mixedRes1.privacyReport.blockedPixels.length, 1);
+  assert.equal(mixedRes1.privacyReport.blockedPixels[0]?.host, "track.hubspot.com");
+
+  // 3. Mixed legit src + mixed srcset strips only tracker entry and preserves descriptors
+  const mixedSrcsetEntries =
+    '<img src="https://cdn.example.org/hero.jpg" srcset="https://cdn.example.org/hero@1x.jpg 1x, https://mailtrack.io/pixel.png 2x, https://cdn.example.org/hero@3x.jpg 3x" width="600" height="300">';
+  const mixedRes2 = stripEmailTrackers(mixedSrcsetEntries, { senderDomain: "news@example.com" });
+  assert.equal(mixedRes2.blockedPixels, 1);
+  assert.ok(
+    mixedRes2.html.includes(
+      'srcset="https://cdn.example.org/hero@1x.jpg 1x, https://cdn.example.org/hero@3x.jpg 3x"',
+    ),
+  );
+  assert.ok(!mixedRes2.html.includes("mailtrack.io"));
+  assert.deepEqual(
+    mixedRes2.privacyReport.externalImages.map((img) => img.url).sort(),
+    [
+      "https://cdn.example.org/hero.jpg",
+      "https://cdn.example.org/hero@1x.jpg",
+      "https://cdn.example.org/hero@3x.jpg",
+    ],
+  );
+  assert.equal(mixedRes2.privacyReport.blockedPixels.length, 1);
+  assert.equal(mixedRes2.privacyReport.blockedPixels[0]?.url, "https://mailtrack.io/pixel.png");
+
+  // 4. <source srcset="..."> partial tracker stripping keeps legit URL, removes tracker URL, and reports blocked pixel
+  const pictureHtml =
+    '<picture><source srcset="https://cdn.example.org/banner.webp 1x, https://track.hubspot.com/open.png 2x" type="image/webp"><img src="https://cdn.example.org/banner.jpg" width="600" height="200"></picture>';
+  const pictureRes = stripEmailTrackers(pictureHtml, { senderDomain: "news@example.com" });
+  assert.equal(pictureRes.blockedPixels, 1);
+  assert.equal(pictureRes.hasRemainingImages, true);
+  assert.equal(pictureRes.hasRemoteImages, true);
+  assert.ok(pictureRes.html.includes('<source srcset="https://cdn.example.org/banner.webp 1x" type="image/webp">'));
+  assert.ok(!pictureRes.html.includes("track.hubspot.com"));
+  assert.equal(pictureRes.privacyReport.blockedPixels.length, 1);
+  assert.equal(pictureRes.privacyReport.blockedPixels[0]?.source, "source");
+  assert.equal(pictureRes.privacyReport.blockedPixels[0]?.url, "https://track.hubspot.com/open.png");
+  assert.ok(
+    pictureRes.privacyReport.externalImages.some(
+      (img) => img.url === "https://cdn.example.org/banner.webp" && img.source === "source",
+    ),
+  );
+});
+
+test("privacy inspector tightens inline data:image allowlist against whitespace-obfuscated SVG", () => {
+  const themeColors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#dddddd",
+    accent: "#2563eb",
+  };
+  const safePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const obfuscatedSvg = "data:image/svg+xml ;base64,PHN2Zz48L3N2Zz4=";
+  const unencodedSvg = "data:image/svg+xml,<svg></svg>";
+  const html = `
+    <img src="${safePng}" alt="Safe PNG" width="64" height="64" />
+    <img src="${obfuscatedSvg}" alt="Obfuscated SVG" />
+    <img src="${unencodedSvg}" alt="Raw SVG" />
+  `;
+
+  const prepared = prepareEmailHtmlDocument(html, themeColors, {
+    showImages: false,
+    allowInlineImages: true,
+    blockTrackers: true,
+  });
+
+  assert.ok(prepared.html.includes(`src="${safePng}"`));
+  assert.ok(!prepared.html.includes("data:image/svg+xml"));
+  assert.equal(prepared.hasRemoteImages, false);
+});
+
+test("privacy inspector reports links and ping when blockTrackers is false, uses unsubscribe_tracking_link, and avoids duplicate link reporting", () => {
+  const themeColors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#dddddd",
+    accent: "#2563eb",
+  };
+
+  // 1. blockTrackers: false reports <a href="...?utm_source=..."> and <a ping="..."> in privacyReport
+  const unblockedHtml =
+    '<p><a href="https://example.org/post?id=1&amp;utm_source=digest&amp;fbclid=xyz" ping="https://beacon.vendor.net/ping">Read</a></p>';
+  const unblockedDoc = prepareEmailHtmlDocument(unblockedHtml, themeColors, {
+    showImages: true,
+    blockTrackers: false,
+    senderDomain: "news@example.com",
+  });
+  assert.equal(unblockedDoc.privacyReport.blockedPixels.length, 0);
+  assert.equal(unblockedDoc.privacyReport.cleanedLinks.length, 0);
+  assert.equal(unblockedDoc.privacyReport.suspiciousImages.length, 1);
+  assert.equal(unblockedDoc.privacyReport.suspiciousImages[0]?.reasonCode, "link_ping_attribute");
+  assert.equal(unblockedDoc.privacyReport.suspiciousImages[0]?.url, "https://beacon.vendor.net/ping");
+  assert.equal(unblockedDoc.privacyReport.trackingLinks.length, 1);
+  assert.equal(unblockedDoc.privacyReport.trackingLinks[0]?.reasonCode, "tracking_query_params");
+  assert.equal(unblockedDoc.privacyReport.trackingLinks[0]?.cleanedUrl, "https://example.org/post?id=1");
+  assert.deepEqual(unblockedDoc.privacyReport.trackingLinks[0]?.removedParams, ["utm_source", "fbclid"]);
+
+  // 2. analyzePlainTextPrivacy with stripTracking: false does not populate cleanedLinks
+  const plainText =
+    "Article: https://example.org/post?id=1&utm_source=txt and redirect: https://click.vendor.net/redirect/abc?utm_medium=email";
+  const plainUnstripped = analyzePlainTextPrivacy(plainText, {
+    senderDomain: "news@example.com",
+    stripTracking: false,
+  });
+  assert.equal(plainUnstripped.cleanedLinks.length, 0);
+  assert.equal(plainUnstripped.trackingLinks.length, 2);
+  const queryParamLink = plainUnstripped.trackingLinks.find(
+    (link) => link.reasonCode === "tracking_query_params",
+  );
+  assert.ok(queryParamLink);
+  assert.equal(queryParamLink.cleanedUrl, "https://example.org/post?id=1");
+  assert.deepEqual(queryParamLink.removedParams, ["utm_source"]);
+  const redirectPlainLink = plainUnstripped.trackingLinks.find(
+    (link) => link.reasonCode === "tracking_redirect_link",
+  );
+  assert.ok(redirectPlainLink);
+  assert.deepEqual(redirectPlainLink.removedParams, ["utm_medium"]);
+
+  // 3. Unsubscribe link uses unsubscribe_tracking_link (not tracking_redirect_link)
+  const unsubUrl = "https://mail.example.org/unsubscribe?uid=user123&utm_source=nl";
+  const unsubAnalysis = inspectTrackingLink(unsubUrl, "news@example.org");
+  assert.ok(unsubAnalysis);
+  assert.equal(unsubAnalysis.isRedirect, false);
+  assert.equal(unsubAnalysis.reasonCode, "unsubscribe_tracking_link");
+  assert.equal(unsubAnalysis.cleanedUrl, "https://mail.example.org/unsubscribe?uid=user123");
+  assert.deepEqual(unsubAnalysis.removedParams, ["utm_source"]);
+
+  // 4. Redirect+UTM and Unsubscribe+UTM links do NOT duplicate across trackingLinks and cleanedLinks
+  const dedupHtml = `
+    <p>
+      <a href="https://click.vendor.net/redirect/abc?utm_source=nl&amp;fbclid=1">Offer</a>
+      <a href="${unsubUrl.replace(/&/g, "&amp;")}">Unsubscribe</a>
+      <a href="https://example.org/clean?id=5&amp;utm_campaign=launch">Normal</a>
+    </p>
+  `;
+  const dedupHtmlRes = stripEmailTrackers(dedupHtml, { senderDomain: "news@example.org" });
+  // All 3 links had tracking params stripped from HTML
+  assert.equal(dedupHtmlRes.cleanedLinks, 3);
+  assert.ok(dedupHtmlRes.html.includes('href="https://click.vendor.net/redirect/abc"'));
+  assert.ok(dedupHtmlRes.html.includes('href="https://mail.example.org/unsubscribe?uid=user123"'));
+  assert.ok(dedupHtmlRes.html.includes('href="https://example.org/clean?id=5"'));
+  // Report deduplicates: redirect & unsubscribe appear ONLY in trackingLinks (with removedParams), normal link ONLY in cleanedLinks
+  assert.equal(dedupHtmlRes.privacyReport.trackingLinks.length, 2);
+  assert.equal(dedupHtmlRes.privacyReport.cleanedLinks.length, 1);
+  assert.equal(dedupHtmlRes.privacyReport.cleanedLinks[0]?.cleanedUrl, "https://example.org/clean?id=5");
+  const reportedRedirect = dedupHtmlRes.privacyReport.trackingLinks.find(
+    (link) => link.reasonCode === "tracking_redirect_link",
+  );
+  assert.ok(reportedRedirect);
+  assert.deepEqual(reportedRedirect.removedParams, ["utm_source", "fbclid"]);
+  const reportedUnsub = dedupHtmlRes.privacyReport.trackingLinks.find(
+    (link) => link.reasonCode === "unsubscribe_tracking_link",
+  );
+  assert.ok(reportedUnsub);
+  assert.equal(reportedUnsub.isRedirect, false);
+  assert.deepEqual(reportedUnsub.removedParams, ["utm_source"]);
+
+  // Plain text with stripTracking: true also deduplicates redirect+UTM links
+  const plainStripped = analyzePlainTextPrivacy(plainText, {
+    senderDomain: "news@example.com",
+    stripTracking: true,
+  });
+  assert.equal(plainStripped.trackingLinks.length, 1);
+  assert.equal(plainStripped.trackingLinks[0]?.reasonCode, "tracking_redirect_link");
+  assert.deepEqual(plainStripped.trackingLinks[0]?.removedParams, ["utm_medium"]);
+  assert.equal(plainStripped.cleanedLinks.length, 1);
+  assert.equal(plainStripped.cleanedLinks[0]?.cleanedUrl, "https://example.org/post?id=1");
 });

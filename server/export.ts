@@ -583,6 +583,7 @@ export function buildEmailExportHtml(
       showImages,
       blockTrackers,
       preserveImageAlt: false,
+      senderDomain: detail.from.address,
     });
     emailHeadStyles = prepared.headStyles;
     emailBodyHtml = stripDangerousActiveTags(prepared.bodyHtml);
@@ -1018,7 +1019,7 @@ async function renderEmailPdfWithChromium(
     if (timedOut && options.showImages && detail.html) {
       try {
         const cleanedForInline = options.blockTrackers
-          ? stripEmailTrackers(detail.html).html
+          ? stripEmailTrackers(detail.html, { senderDomain: detail.from.address }).html
           : detail.html;
         const inlinedHtml = await inlineReachableRemoteImagesInHtml(cleanedForInline, 4_000);
         const offlineExportHtml = buildEmailExportHtml(
@@ -1147,11 +1148,13 @@ function isSimpleDataTable(tableHtml: string): boolean {
 
 export function extractPdfBlocksFromHtml(
   rawHtml: string,
-  options?: { showImages?: boolean; blockTrackers?: boolean },
+  options?: { showImages?: boolean; blockTrackers?: boolean; senderDomain?: string },
 ): PdfBlock[] {
   const showImages = options?.showImages ?? false;
   const blockTrackers = options?.blockTrackers ?? true;
-  const cleanedHtml = blockTrackers ? stripEmailTrackers(rawHtml).html : rawHtml;
+  const cleanedHtml = blockTrackers
+    ? stripEmailTrackers(rawHtml, { senderDomain: options?.senderDomain }).html
+    : rawHtml;
   const body = extractHtmlBody(cleanedHtml);
 
   const blocks: PdfBlock[] = [];
@@ -1612,13 +1615,16 @@ async function renderEmailPdfWithPdfLib(
   if (detail.html && detail.html.trim().length > 0) {
     const htmlForBlocks = showImages
       ? await inlineReachableRemoteImagesInHtml(
-          blockTrackers ? stripEmailTrackers(detail.html).html : detail.html,
+          blockTrackers
+            ? stripEmailTrackers(detail.html, { senderDomain: detail.from.address }).html
+            : detail.html,
           4_000,
         )
       : detail.html;
     blocks = extractPdfBlocksFromHtml(htmlForBlocks, {
       showImages,
       blockTrackers: showImages ? false : blockTrackers,
+      senderDomain: detail.from.address,
     });
   } else if (detail.text) {
     blocks = extractPdfBlocksFromPlainText(detail.text);
