@@ -40,11 +40,9 @@
     "check": "npm run typecheck && npm run lint && npm run audit:mobile && npm test"
   },
   "dependencies": {
-    "@pdf-lib/fontkit": "^1.1.1",
     "imapflow": "2.15.0",
     "mailparser": "^3.7.2",
-    "nodemailer": "^10.6.7",
-    "pdf-lib": "^1.17.1"
+    "nodemailer": "^10.6.7"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.3",

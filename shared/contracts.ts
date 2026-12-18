@@ -25,7 +25,7 @@ export const StoredFolderSchema = z.enum([
 export const LayoutModeSchema = z.enum(["classic", "vertical"]);
 export const MessageListStyleSchema = z.enum(["table", "cards"]);
 export const MailFormatSchema = z.enum(["html", "txt", "eml"]);
-export const ExportFormatSchema = z.enum(["pdf", "eml"]);
+export const ExportFormatSchema = z.enum(["eml"]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -453,10 +453,6 @@ export const exportMessageRpc = defineRpc({
     id: z.string(),
     format: ExportFormatSchema,
     saveToDownloads: z.boolean().optional(),
-    showImages: z.boolean().optional(),
-    blockTrackers: z.boolean().optional(),
-    blockTrackingLinks: z.boolean().optional(),
-    locale: z.string().optional(),
   }),
   output: z.object({
     filename: z.string(),

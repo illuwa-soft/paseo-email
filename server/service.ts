@@ -32,7 +32,7 @@ import {
   detectConfigForEmail,
   extractEmailDomain,
 } from "../shared/presets";
-import { renderEmailPdfBuffer, synthesizeEmlBuffer, type ExportAttachmentInput } from "./export";
+import { synthesizeEmlBuffer, type ExportAttachmentInput } from "./export";
 import {
   appendImapDraft,
   deleteImapMessagePermanently,
@@ -2520,10 +2520,6 @@ export class EmailService {
     id: string;
     format: ExportFormat;
     saveToDownloads?: boolean;
-    showImages?: boolean;
-    blockTrackers?: boolean;
-    blockTrackingLinks?: boolean;
-    locale?: string;
   }): Promise<{
     filename: string;
     contentType: string;
@@ -2531,64 +2527,47 @@ export class EmailService {
     savedPath?: string;
     contentBase64?: string;
   }> {
+    const contentType = "message/rfc822";
+    const idx = await this.storage.loadAccountIndex(input.accountId);
+    const summary = idx.messages.find((m) => m.id === input.id);
+    if (!summary) {
+      throw new Error("Message not found");
+    }
+    const subject = summary.subject;
+    const dateIso = summary.date;
+
+    let rawBuf: Buffer | null = null;
+    try {
+      ({ rawBuf } = await this.loadOrFetchRawMessage(input.accountId, input.id));
+    } catch (err) {
+      if (err instanceof Error && err.message === "Message not found") {
+        throw err;
+      }
+      // Offline or remote message gone: fall back to synthesizing RFC 5322 EML from cached body
+      rawBuf = null;
+    }
+
     let buffer: Buffer;
-    let contentType: string;
-    let subject: string;
-    let dateIso: string;
-
-    if (input.format === "eml") {
-      contentType = "message/rfc822";
-      const idx = await this.storage.loadAccountIndex(input.accountId);
-      const summary = idx.messages.find((m) => m.id === input.id);
-      if (!summary) {
-        throw new Error("Message not found");
-      }
-      subject = summary.subject;
-      dateIso = summary.date;
-
-      let rawBuf: Buffer | null = null;
-      try {
-        ({ rawBuf } = await this.loadOrFetchRawMessage(input.accountId, input.id));
-      } catch (err) {
-        if (err instanceof Error && err.message === "Message not found") {
-          throw err;
-        }
-        // Offline or remote message gone: fall back to synthesizing RFC 5322 EML from cached body
-        rawBuf = null;
-      }
-
-      if (rawBuf) {
-        buffer = rawBuf;
-      } else {
-        const detail = await this.getMessage(input.accountId, input.id);
-        const attachments: ExportAttachmentInput[] = [];
-        for (const att of detail.attachments) {
-          const content = await this.storage.loadAttachmentBuffer(
-            input.accountId,
-            input.id,
-            att.id,
-          );
-          if (content) {
-            attachments.push({
-              filename: att.filename,
-              contentType: att.contentType,
-              content,
-            });
-          }
-        }
-        buffer = await synthesizeEmlBuffer(detail, attachments);
-      }
+    if (rawBuf) {
+      buffer = rawBuf;
     } else {
-      contentType = "application/pdf";
       const detail = await this.getMessage(input.accountId, input.id);
-      subject = detail.subject;
-      dateIso = detail.date;
-      buffer = await renderEmailPdfBuffer(detail, {
-        locale: input.locale,
-        showImages: input.showImages,
-        blockTrackers: input.blockTrackers,
-        blockTrackingLinks: input.blockTrackingLinks,
-      });
+      const attachments: ExportAttachmentInput[] = [];
+      for (const att of detail.attachments) {
+        const content = await this.storage.loadAttachmentBuffer(
+          input.accountId,
+          input.id,
+          att.id,
+        );
+        if (content) {
+          attachments.push({
+            filename: att.filename,
+            contentType: att.contentType,
+            content,
+          });
+        }
+      }
+      buffer = await synthesizeEmlBuffer(detail, attachments);
     }
 
     const filename = buildExportFilename(subject, dateIso, input.format);

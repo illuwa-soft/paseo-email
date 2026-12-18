@@ -22,7 +22,6 @@ import {
   updateMessageRpc,
   type AccountPublic,
   type CustomFolderCount,
-  type ExportFormat,
   type FolderCounts,
   type FolderId,
   type LayoutMode,
@@ -44,6 +43,7 @@ import {
   resolveReplyRecipients,
   resolveSmartReplyFrom,
 } from "../shared/format";
+import { buildBatchEmailPrintHtml, resolveBatchPrintTitle } from "../shared/print-html";
 import { AccountModal } from "./AccountModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
 import { useEmailTranslation } from "./i18n";
@@ -66,7 +66,7 @@ import {
 } from "./MessageListRow";
 import { SelectedMessagesPane } from "./SelectedMessagesPane";
 import { EmailSettingsModal } from "./SettingsScreen";
-import { triggerWebDownload } from "./web";
+import { printHtmlDocument, triggerWebDownload } from "./web";
 
 const STATE_KEY = ["email", "state"];
 const MESSAGES_KEY = ["email", "messages"];
@@ -889,7 +889,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   });
 
   const batchExportMutation = useMutation({
-    mutationFn: async (input: { messages: MessageSummary[]; format: ExportFormat }) => {
+    mutationFn: async (input: { messages: MessageSummary[] }) => {
       const saveToDownloads = Platform.OS !== "web";
       let succeededCount = 0;
       let failedCount = 0;
@@ -901,12 +901,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           const res = await exportMessage({
             accountId: msg.accountId,
             id: msg.id,
-            format: input.format,
+            format: "eml",
             saveToDownloads,
-            showImages: autoLoadImages,
-            blockTrackers,
-            blockTrackingLinks,
-            locale,
           });
           if (res.contentBase64 && Platform.OS === "web") {
             triggerWebDownload(res.filename, res.contentType, res.contentBase64);
@@ -954,6 +950,65 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             ? t("mail.exportBatchSavedToHost", { count: succeededCount })
             : t("mail.exportBatchSuccess", { count: succeededCount }),
           { variant: "success" },
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const batchPrintMutation = useMutation({
+    mutationFn: async (input: {
+      messages: MessageSummary[];
+      showImages: boolean;
+      blockTrackers: boolean;
+      blockTrackingLinks: boolean;
+      locale: string;
+    }) => {
+      const details: MessageDetail[] = [];
+      let failedCount = 0;
+      let firstError: string | null = null;
+
+      for (const msg of input.messages) {
+        try {
+          const res = await fetchMessageDetail({ accountId: msg.accountId, id: msg.id });
+          details.push(res.message);
+        } catch (err) {
+          failedCount += 1;
+          if (!firstError) {
+            firstError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      if (details.length === 0) {
+        throw new Error(firstError || t("mail.batchActionFailed"));
+      }
+
+      const title = resolveBatchPrintTitle(details, input.locale);
+      const html = buildBatchEmailPrintHtml(details, {
+        locale: input.locale,
+        showImages: input.showImages,
+        allowInlineImages: true,
+        blockTrackers: input.blockTrackers,
+        blockTrackingLinks: input.blockTrackingLinks,
+        documentTitle: title,
+      });
+      const ok = await printHtmlDocument(html, title);
+      if (!ok) {
+        throw new Error(t("mail.printFailed"));
+      }
+      return { succeededCount: details.length, failedCount, firstError };
+    },
+    onSuccess: ({ succeededCount, failedCount, firstError }) => {
+      if (failedCount > 0) {
+        toast.error(
+          t("mail.batchPartialFailure", {
+            succeeded: succeededCount,
+            failed: failedCount,
+            error: firstError ?? "",
+          }),
         );
       }
     },
@@ -3463,7 +3518,10 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         folder={folder}
         showAccountDot={showAccountDot}
         accountColorMap={accountColorMap}
-        busy={batchMutation.isPending || batchExportMutation.isPending}
+        busy={
+          batchMutation.isPending || batchExportMutation.isPending || batchPrintMutation.isPending
+        }
+        printing={batchPrintMutation.isPending}
         exporting={batchExportMutation.isPending}
         theme={theme}
         compact={layout.compact}
@@ -3522,9 +3580,16 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           })
         }
         allowIncomingFolderActions={allowBatchIncomingActions}
-        onBatchExport={(format) =>
-          batchExportMutation.mutate({ messages: checkedMessages, format })
+        onBatchPrint={() =>
+          batchPrintMutation.mutate({
+            messages: checkedMessages,
+            showImages: autoLoadImages,
+            blockTrackers,
+            blockTrackingLinks,
+            locale,
+          })
         }
+        onBatchExportEml={() => batchExportMutation.mutate({ messages: checkedMessages })}
       />
     );
 

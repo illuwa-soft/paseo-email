@@ -2,11 +2,12 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { FlatList, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { ExportFormat, FolderId, MessageSummary, StoredFolder } from "../shared/contracts";
+import type { FolderId, MessageSummary, StoredFolder } from "../shared/contracts";
 import { formatAddressShort, formatShortDate } from "../shared/format";
 import { useEmailTranslation } from "./i18n";
 import type { MoveFolderOption } from "./MailDetail";
 import { useRowHover } from "./MessageListRow";
+import { canPrint } from "./web";
 
 interface ActionBtnProps {
   icon: string;
@@ -267,7 +268,9 @@ export interface SelectedMessagesPaneProps {
     label: string;
   }) => void;
   allowIncomingFolderActions?: boolean;
-  onBatchExport: (format: ExportFormat) => void;
+  onBatchPrint?: () => void;
+  printing?: boolean;
+  onBatchExportEml: () => void;
   exporting?: boolean;
 }
 
@@ -297,15 +300,15 @@ export function SelectedMessagesPane({
   moveOptions,
   onBatchMoveToFolder,
   allowIncomingFolderActions = true,
-  onBatchExport,
+  onBatchPrint,
+  printing = false,
+  onBatchExportEml,
   exporting = false,
 }: SelectedMessagesPaneProps) {
   const { t, locale } = useEmailTranslation();
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [moveMenuOpen, setMoveMenuOpen] = useState(false);
   const [actionBarWidth, setActionBarWidth] = useState(0);
-  const [exportBtnX, setExportBtnX] = useState(0);
   const [moveBtnX, setMoveBtnX] = useState(0);
 
   const selectionSignature = useMemo(
@@ -315,7 +318,6 @@ export function SelectedMessagesPane({
 
   useEffect(() => {
     setConfirmDelete(false);
-    setExportMenuOpen(false);
     setMoveMenuOpen(false);
   }, [selectionSignature, folder]);
 
@@ -327,7 +329,7 @@ export function SelectedMessagesPane({
   const isPermanentDeleteView = isTrash || isSpam;
   const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);
   const effectiveMoveMenuOpen = moveMenuOpen && hasActionableMoveOptions;
-  const anyActionMenuOpen = exportMenuOpen || effectiveMoveMenuOpen;
+  const anyActionMenuOpen = effectiveMoveMenuOpen;
   const builtinMoveOptions = (moveOptions ?? []).filter((opt) => !opt.isCustom);
   const customMoveOptions = (moveOptions ?? []).filter((opt) => opt.isCustom);
   const allStarred = messages.length > 0 && messages.every((m) => m.starred);
@@ -504,94 +506,31 @@ export function SelectedMessagesPane({
             />
           )}
 
-          <View
-            onLayout={(e) => setExportBtnX(e.nativeEvent.layout.x)}
-            style={styles.exportWrap}
-          >
+          {canPrint() && onBatchPrint && (
             <BatchActionButton
-              icon="Download"
-              trailingIcon="ChevronDown"
-              label={exporting ? t("mail.exporting") : t("mail.export")}
+              icon="Printer"
+              label={printing ? t("mail.printing") : t("mail.print")}
               showLabel={showActionLabels}
-              active={exportMenuOpen}
-              disabled={busy || exporting || messages.length === 0}
+              disabled={busy || printing || messages.length === 0}
               theme={theme}
               onPress={() => {
                 setMoveMenuOpen(false);
-                setExportMenuOpen((v) => !v);
+                onBatchPrint();
               }}
             />
-            {exportMenuOpen && (
-              <View
-                style={[
-                  styles.exportDropdown,
-                  actionBarWidth > 0 && exportBtnX + 180 > actionBarWidth
-                    ? styles.exportDropdownRight
-                    : styles.exportDropdownLeft,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.exportPdf")}
-                  onPress={() => {
-                    setExportMenuOpen(false);
-                    onBatchExport("pdf");
-                  }}
-                  style={({ pressed }) => [
-                    styles.exportMenuItem,
-                    pressed && { backgroundColor: theme.colors.surface2 },
-                  ]}
-                >
-                  <Icon name="FileText" size={14} color={theme.colors.accent} />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flex: 1,
-                      fontSize: fontSizeSm,
-                      fontWeight: "500",
-                      color: theme.colors.foreground,
-                    }}
-                  >
-                    {t("mail.exportPdf")}
-                  </Text>
-                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>.pdf</Text>
-                </Pressable>
-                <View
-                  style={[styles.exportMenuDivider, { backgroundColor: theme.colors.border }]}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.exportEml")}
-                  onPress={() => {
-                    setExportMenuOpen(false);
-                    onBatchExport("eml");
-                  }}
-                  style={({ pressed }) => [
-                    styles.exportMenuItem,
-                    pressed && { backgroundColor: theme.colors.surface2 },
-                  ]}
-                >
-                  <Icon name="FileCode2" size={14} color={theme.colors.accent} />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flex: 1,
-                      fontSize: fontSizeSm,
-                      fontWeight: "500",
-                      color: theme.colors.foreground,
-                    }}
-                  >
-                    {t("mail.exportEml")}
-                  </Text>
-                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>.eml</Text>
-                </Pressable>
-              </View>
-            )}
-          </View>
+          )}
+
+          <BatchActionButton
+            icon="Download"
+            label={exporting ? t("mail.exporting") : t("mail.exportEml")}
+            showLabel={showActionLabels}
+            disabled={busy || exporting || messages.length === 0}
+            theme={theme}
+            onPress={() => {
+              setMoveMenuOpen(false);
+              onBatchExportEml();
+            }}
+          />
 
           {!allDrafts &&
             allowIncomingFolderActions &&
@@ -633,7 +572,6 @@ export function SelectedMessagesPane({
                 disabled={busy || nonDrafts.length === 0}
                 theme={theme}
                 onPress={() => {
-                  setExportMenuOpen(false);
                   setMoveMenuOpen((v) => !v);
                 }}
               />
@@ -869,7 +807,6 @@ export function SelectedMessagesPane({
           accessibilityRole="button"
           accessibilityLabel={t("app.cancel")}
           onPress={() => {
-            setExportMenuOpen(false);
             setMoveMenuOpen(false);
           }}
           style={styles.exportBackdrop}

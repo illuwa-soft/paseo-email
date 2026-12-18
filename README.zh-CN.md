@@ -27,7 +27,7 @@ paseo plugin add git:versun/paseo-email
 | **协议与多账号** | 支持 IMAP（含 RFC 2971 ID）、POP3（TLS/STLS）、SMTP 及仅 SMTP 发信模式（不收信），内置主流邮箱预设与收发独立登录用户名。 |
 | **自定义发件前缀** | 支持在 catch-all 或自定义发信域名账号下以任意 `<前缀>@域名` 发信与回复，记住常用前缀并自动以纯地址发送。 |
 | **工作区与布局** | Thunderbird 风格经典视图（上下分栏）与纵向视图（三栏）、表格与卡片列表、可选统一文件夹、快速筛选与批量管理。 |
-| **阅读与导出** | Paseo 沙箱 `HtmlFrame` 安全渲染，支持 `HTML` / 纯文本（`TXT`） / 原始 `EML` 源码切换、`Reply-To` 识别，以及单封或批量导出 `PDF` / `EML`。 |
+| **阅读、打印与导出** | Paseo 沙箱 `HtmlFrame` 安全渲染，支持 `HTML` / 纯文本（`TXT`） / 原始 `EML` 源码切换、`Reply-To` 识别，桌面/网页端支持单封与多选合并分页系统打印（可另存为 PDF），并支持单封或批量导出 `EML`。 |
 | **隐私与防钓鱼** | 独立开关控制阻止追踪器（像素、CSS 信标、`ping` 属性）、阻止外部图片与拦截追踪链接，提供邮件隐私报告与离线可疑外链确认弹窗。 |
 | **同步与快捷入口** | 后台轮询与 Paseo 原生新邮件通知、侧边栏未读角标、命令中心快捷项及 `/email [to@example.com]` 斜杠命令。 |
 | **本地加密存储** | 账号凭据使用 AES-256-GCM 加密，与邮件缓存及附件一同保存在 `~/.paseo/plugin-data/paseo-email/`（`0o600` / `0o700` 权限）。 |
@@ -42,7 +42,7 @@ npm run check   # 类型检查 + 插件规范校验 + 跨平台 UI 审计 + 单�
 ```
 
 目录结构：
-- `index.server.ts` / `server/` — 守护进程邮件服务、IMAP/POP3/SMTP 客户端、MIME 解析、AES-256-GCM 存储与 PDF/EML 导出
+- `index.server.ts` / `server/` — 守护进程邮件服务、IMAP/POP3/SMTP 客户端、MIME 解析、AES-256-GCM 存储与 EML 导出
 - `index.client.tsx` / `client/` — 跨平台 React Native 界面、Web 专用适配（`client/web.ts`）与双语国际化（`en` / `zh-CN`）
 - `shared/` — Zod RPC/设置契约、服务商预设、隐私与追踪器引擎及 HTML 安全清洗
 - `assets/` — 插件图标（`icon.png`）及中英文界面示例图

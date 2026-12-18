@@ -8,12 +8,12 @@ import {
   getAttachmentRpc,
   getMessageRawRpc,
   type AttachmentMeta,
-  type ExportFormat,
   type MailFormat,
   type MessageDetail,
   type StoredFolder,
 } from "../shared/contracts";
 import {
+  buildPrintDocumentTitle,
   formatAccountEmailLabel,
   formatAddressFull,
   formatAddressShort,
@@ -31,13 +31,14 @@ import {
   type EmailPrivacyReport,
   type OutgoingLinkInspection,
 } from "../shared/html-doc";
+import { buildEmailPrintHtml } from "../shared/print-html";
 import { useEmailTranslation } from "./i18n";
 import {
   OutgoingLinkConfirmModal,
   PrivacyInspectorModal,
   type PrivacySectionKey,
 } from "./PrivacyModals";
-import { openExternal, triggerWebDownload } from "./web";
+import { canPrint, openExternal, printHtmlDocument, triggerWebDownload } from "./web";
 
 const EMPTY_PRIVACY_REPORT = createEmptyPrivacyReport();
 
@@ -231,7 +232,6 @@ export function MailDetail({
   } | null>(null);
   const [fullEmlMessageKey, setFullEmlMessageKey] = useState<string | null>(null);
   const [confirmDeleteMessageKey, setConfirmDeleteMessageKey] = useState<string | null>(null);
-  const [exportMenuMessageKey, setExportMenuMessageKey] = useState<string | null>(null);
   const [moveMenuMessageKey, setMoveMenuMessageKey] = useState<string | null>(null);
   const [privacyModalState, setPrivacyModalState] = useState<{
     messageKey: string;
@@ -242,7 +242,6 @@ export function MailDetail({
     inspection: OutgoingLinkInspection;
   } | null>(null);
   const [actionBarWidth, setActionBarWidth] = useState(0);
-  const [exportBtnX, setExportBtnX] = useState(0);
   const [moveBtnX, setMoveBtnX] = useState(0);
   const [attachmentsOverride, setAttachmentsOverride] = useState<{
     messageKey: string;
@@ -274,10 +273,9 @@ export function MailDetail({
   const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);
   const loadFullEml = messageKey !== null && fullEmlMessageKey === messageKey;
   const confirmDeleteForever = messageKey !== null && confirmDeleteMessageKey === messageKey;
-  const exportMenuOpen = messageKey !== null && exportMenuMessageKey === messageKey;
   const moveMenuOpen =
     hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey;
-  const anyActionMenuOpen = exportMenuOpen || moveMenuOpen;
+  const anyActionMenuOpen = moveMenuOpen;
   const privacyModalOpen =
     messageKey !== null && privacyModalState?.messageKey === messageKey;
   const privacyModalInitialSection = privacyModalOpen
@@ -301,7 +299,7 @@ export function MailDetail({
   useEffect(() => {
     setFullEmlMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setConfirmDeleteMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
-    setExportMenuMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
+    setMoveMenuMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setPrivacyModalState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setPendingLinkConfirm((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setAttachmentsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
@@ -343,20 +341,12 @@ export function MailDetail({
     setConfirmDeleteMessageKey(messageKey);
   }, [messageKey]);
 
-  const handleToggleExportMenu = useCallback(() => {
-    if (!messageKey) return;
-    setMoveMenuMessageKey(null);
-    setExportMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
-  }, [messageKey]);
-
   const handleToggleMoveMenu = useCallback(() => {
     if (!messageKey) return;
-    setExportMenuMessageKey(null);
     setMoveMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
   }, [messageKey]);
 
   const handleCloseActionMenus = useCallback(() => {
-    setExportMenuMessageKey(null);
     setMoveMenuMessageKey(null);
   }, []);
 
@@ -476,25 +466,13 @@ export function MailDetail({
   });
 
   const exportMutation = useMutation({
-    mutationFn: async (input: {
-      accountId: string;
-      id: string;
-      format: ExportFormat;
-      showImages: boolean;
-      blockTrackers: boolean;
-      blockTrackingLinks: boolean;
-      locale: string;
-    }) => {
+    mutationFn: async (input: { accountId: string; id: string }) => {
       const saveToDownloads = Platform.OS !== "web";
       const res = await exportMessage({
         accountId: input.accountId,
         id: input.id,
-        format: input.format,
+        format: "eml",
         saveToDownloads,
-        showImages: input.showImages,
-        blockTrackers: input.blockTrackers,
-        blockTrackingLinks: input.blockTrackingLinks,
-        locale: input.locale,
       });
       if (res.contentBase64 && Platform.OS === "web") {
         triggerWebDownload(res.filename, res.contentType, res.contentBase64);
@@ -514,22 +492,53 @@ export function MailDetail({
     },
   });
 
-  const handleExportFormat = useCallback(
-    (format: ExportFormat) => {
-      setExportMenuMessageKey(null);
-      if (!message || exportMutation.isPending) return;
-      exportMutation.mutate({
-        accountId: message.accountId,
-        id: message.id,
-        format,
-        showImages: allowImages,
-        blockTrackers,
-        blockTrackingLinks,
-        locale,
+  const printMutation = useMutation({
+    mutationFn: async (input: {
+      detail: MessageDetail;
+      showImages: boolean;
+      blockTrackers: boolean;
+      blockTrackingLinks: boolean;
+      locale: string;
+    }) => {
+      const title = buildPrintDocumentTitle(input.detail.subject, input.detail.date);
+      const html = buildEmailPrintHtml(input.detail, {
+        locale: input.locale,
+        showImages: input.showImages,
+        allowInlineImages: true,
+        blockTrackers: input.blockTrackers,
+        blockTrackingLinks: input.blockTrackingLinks,
+        documentTitle: title,
       });
+      const ok = await printHtmlDocument(html, title);
+      if (!ok) {
+        throw new Error(t("mail.printFailed"));
+      }
     },
-    [message, exportMutation, allowImages, blockTrackers, blockTrackingLinks, locale],
-  );
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const handleExportEml = useCallback(() => {
+    setMoveMenuMessageKey(null);
+    if (!message || exportMutation.isPending) return;
+    exportMutation.mutate({
+      accountId: message.accountId,
+      id: message.id,
+    });
+  }, [message, exportMutation]);
+
+  const handlePrint = useCallback(() => {
+    setMoveMenuMessageKey(null);
+    if (!message || printMutation.isPending || !canPrint()) return;
+    printMutation.mutate({
+      detail: message,
+      showImages: allowImages,
+      blockTrackers,
+      blockTrackingLinks,
+      locale,
+    });
+  }, [message, printMutation, allowImages, blockTrackers, blockTrackingLinks, locale]);
 
   const preparedHtml = useMemo(() => {
     if (!message?.html) return null;
@@ -925,85 +934,25 @@ export function MailDetail({
               />
             )}
 
-            <View
-              onLayout={(e) => setExportBtnX(e.nativeEvent.layout.x)}
-              style={styles.exportWrap}
-            >
+            {canPrint() && (
               <HeaderActionButton
-                icon="Download"
-                trailingIcon="ChevronDown"
-                label={exportMutation.isPending ? t("mail.exporting") : t("mail.export")}
+                icon="Printer"
+                label={printMutation.isPending ? t("mail.printing") : t("mail.print")}
                 showLabel={showActionLabels}
-                active={exportMenuOpen}
-                disabled={exportMutation.isPending}
+                disabled={printMutation.isPending}
                 theme={theme}
-                onPress={handleToggleExportMenu}
+                onPress={handlePrint}
               />
-              {exportMenuOpen && (
-                <View
-                  style={[
-                    styles.exportDropdown,
-                    actionBarWidth > 0 && exportBtnX + 180 > actionBarWidth
-                      ? styles.exportDropdownRight
-                      : styles.exportDropdownLeft,
-                    {
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("mail.exportPdf")}
-                    onPress={() => handleExportFormat("pdf")}
-                    style={({ pressed }) => [
-                      styles.exportMenuItem,
-                      pressed && { backgroundColor: theme.colors.surface2 },
-                    ]}
-                  >
-                    <Icon name="FileText" size={14} color={theme.colors.accent} />
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        flex: 1,
-                        fontSize: fontSizeSm,
-                        fontWeight: "500",
-                        color: theme.colors.foreground,
-                      }}
-                    >
-                      {t("mail.exportPdf")}
-                    </Text>
-                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>.pdf</Text>
-                  </Pressable>
-                  <View
-                    style={[styles.exportMenuDivider, { backgroundColor: theme.colors.border }]}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("mail.exportEml")}
-                    onPress={() => handleExportFormat("eml")}
-                    style={({ pressed }) => [
-                      styles.exportMenuItem,
-                      pressed && { backgroundColor: theme.colors.surface2 },
-                    ]}
-                  >
-                    <Icon name="FileCode2" size={14} color={theme.colors.accent} />
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        flex: 1,
-                        fontSize: fontSizeSm,
-                        fontWeight: "500",
-                        color: theme.colors.foreground,
-                      }}
-                    >
-                      {t("mail.exportEml")}
-                    </Text>
-                    <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>.eml</Text>
-                  </Pressable>
-                </View>
-              )}
-            </View>
+            )}
+
+            <HeaderActionButton
+              icon="Download"
+              label={exportMutation.isPending ? t("mail.exporting") : t("mail.exportEml")}
+              showLabel={showActionLabels}
+              disabled={exportMutation.isPending}
+              theme={theme}
+              onPress={handleExportEml}
+            />
 
             {!isDraft && !isSmtpOnlyAccount && !isArchive && !isTrash && !isSpam && onArchive && (
               <HeaderActionButton

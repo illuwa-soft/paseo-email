@@ -433,12 +433,7 @@ export function avatarColorForAddress(address: string): string {
   return palette[Math.abs(hash) % palette.length];
 }
 
-export function buildExportFilename(
-  subject: string,
-  dateIso: string | undefined,
-  format: ExportFormat,
-): string {
-  const ext = format === "pdf" ? ".pdf" : ".eml";
+function sanitizeExportStem(subject: string, dateIso?: string): string {
   const cleaned = subject
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/[/\\:*?"<>|]/g, "_")
@@ -470,5 +465,17 @@ export function buildExportFilename(
     }
   }
 
-  return `${stem}${ext}`;
+  return stem;
+}
+
+export function buildPrintDocumentTitle(subject: string, dateIso?: string): string {
+  return sanitizeExportStem(subject, dateIso);
+}
+
+export function buildExportFilename(
+  subject: string,
+  dateIso: string | undefined,
+  format: ExportFormat = "eml",
+): string {
+  return `${sanitizeExportStem(subject, dateIso)}.${format}`;
 }

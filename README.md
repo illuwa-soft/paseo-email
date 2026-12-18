@@ -27,7 +27,7 @@ paseo plugin add git:versun/paseo-email
 | **Protocols & accounts** | IMAP (with RFC 2971 ID support), POP3 (TLS/STLS), SMTP, and send-only SMTP accounts (`receiveProtocol: "none"`), with provider presets and separate incoming/outgoing login usernames. |
 | **Custom sender prefixes** | Send and reply from any `<prefix>@domain` on catch-all or custom-domain SMTP accounts, with recent prefix history and bare-address sending. |
 | **Workspace & layouts** | Thunderbird-inspired Classic (top/bottom) and Vertical (3-column) layouts, Table and Cards message lists, optional Unified Folders, quick filters, and batch actions. |
-| **Reading & export** | Sandboxed `HtmlFrame` rendering, plain-text (`TXT`) and raw `EML` source views, `Reply-To` awareness, and single or batch `PDF` / `EML` export. |
+| **Reading, print & export** | Sandboxed `HtmlFrame` rendering, plain-text (`TXT`) and raw `EML` source views, `Reply-To` awareness, system print (including Save as PDF and merged batch printing on desktop/web), and single or batch `EML` export. |
 | **Privacy & security** | Independent controls for tracker blocking (pixels, CSS beacons, `ping` attributes), external image blocking, and tracking-link cleaning, plus an Email Privacy Report and offline anti-phishing link confirmation. |
 | **Shortcuts & sync** | Background polling with native Paseo new-mail notifications, sidebar unread badge, Command Center actions, and `/email [to@example.com]` slash command. |
 | **Local storage** | Credentials encrypted at rest (AES-256-GCM) alongside cached messages and attachments under `~/.paseo/plugin-data/paseo-email/` (`0o600` / `0o700`). |
@@ -42,7 +42,7 @@ npm run check   # typecheck + invariant/manifest lint + mobile UI audit + unit t
 ```
 
 Layout:
-- `index.server.ts` / `server/` — daemon mail service, IMAP/POP3/SMTP clients, MIME parser, AES-256-GCM storage, and PDF/EML export
+- `index.server.ts` / `server/` — daemon mail service, IMAP/POP3/SMTP clients, MIME parser, AES-256-GCM storage, and EML export
 - `index.client.tsx` / `client/` — cross-platform React Native UI, web-only helpers (`client/web.ts`), and i18n (`en` / `zh-CN`)
 - `shared/` — Zod RPC/settings contracts, provider presets, privacy/tracker engine, and HTML sanitization
 - `assets/` — plugin icon (`icon.png`) and localized screenshots (`en` and `zh-CN`)

@@ -1,4 +1,9 @@
 import { Linking, Platform } from "react-native";
+import {
+  createHtmlPrintSession,
+  type PrintIframeDocumentLike,
+  type PrintIframeWindowLike,
+} from "./printSession";
 
 // Typechecks without the DOM library. Declare only what this module uses on web.
 interface WebFile {
@@ -23,6 +28,27 @@ interface WebAnchor {
   click(): void;
 }
 
+interface WebIframeElement {
+  srcdoc: string;
+  tabIndex: number;
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  readonly contentWindow: PrintIframeWindowLike | null;
+  readonly contentDocument: PrintIframeDocumentLike | null;
+  readonly style: {
+    position: string;
+    left: string;
+    top: string;
+    width: string;
+    height: string;
+    border: string;
+    opacity: string;
+    pointerEvents: string;
+  };
+  setAttribute(name: string, value: string): void;
+  remove(): void;
+}
+
 interface WebBlob {
   readonly size: number;
   readonly type: string;
@@ -41,11 +67,18 @@ declare const window: {
   open(url: string, target: string, features: string): unknown;
   btoa(str: string): string;
   atob(str: string): string;
+  addEventListener?(type: "afterprint" | "focus", listener: () => void, options?: { once?: boolean }): void;
+  removeEventListener?(type: "afterprint" | "focus", listener: () => void): void;
+  requestAnimationFrame?(cb: () => void): number;
+  cancelAnimationFrame?(id: number): void;
 };
 
 declare const document: {
+  title: string;
+  readonly body: { appendChild(node: WebIframeElement): void } | null;
   createElement(tag: "input"): WebInput;
   createElement(tag: "a"): WebAnchor;
+  createElement(tag: "iframe"): WebIframeElement;
 };
 
 export interface PickedAttachmentFile {
@@ -83,6 +116,10 @@ export async function openExternal(url: string): Promise<void> {
 }
 
 export function canPickFiles(): boolean {
+  return Platform.OS === "web";
+}
+
+export function canPrint(): boolean {
   return Platform.OS === "web";
 }
 
@@ -181,4 +218,47 @@ export function triggerWebDownload(
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
   return true;
+}
+
+const webPrintSession = createHtmlPrintSession({
+  createIframe: () => {
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("sandbox", "allow-same-origin allow-modals");
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.tabIndex = -1;
+    iframe.style.position = "fixed";
+    iframe.style.left = "-99999px";
+    iframe.style.top = "0";
+    iframe.style.width = "794px";
+    iframe.style.height = "1123px";
+    iframe.style.border = "0";
+    iframe.style.opacity = "0";
+    iframe.style.pointerEvents = "none";
+    return iframe;
+  },
+  appendIframe: (iframe) => {
+    document.body!.appendChild(iframe as WebIframeElement);
+  },
+  getTitle: () => document.title,
+  setTitle: (nextTitle) => {
+    document.title = nextTitle;
+  },
+  addAfterPrintListener: (listener) => {
+    window.addEventListener?.("afterprint", listener, { once: true });
+  },
+  removeAfterPrintListener: (listener) => {
+    window.removeEventListener?.("afterprint", listener);
+  },
+  requestAnimationFrame: (cb) =>
+    typeof window.requestAnimationFrame === "function" ? window.requestAnimationFrame(cb) : null,
+  cancelAnimationFrame: (id) => {
+    window.cancelAnimationFrame?.(id);
+  },
+});
+
+export async function printHtmlDocument(html: string, title?: string): Promise<boolean> {
+  if (Platform.OS !== "web" || !document.body) {
+    return false;
+  }
+  return webPrintSession.print(html, title);
 }
