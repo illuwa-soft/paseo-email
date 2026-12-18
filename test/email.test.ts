@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
 import { PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
@@ -15,9 +15,12 @@ import type {
   PluginServerContext,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
+import contributeServer from "../index.server";
 import {
   EmailAgentTools,
   buildEmailPrivacySummary,
+  isPathInsideDir,
+  resolveSafePathWithinBase,
   sanitizeEmailBodyForAi,
   sanitizeHeaderTextForAi,
   stripHtmlToSafePlainText,
@@ -11473,15 +11476,19 @@ test("AI account whitelist helpers prevent accidental reset to All Accounts and 
     "acc1",
   ]);
 
-  // 6. Verify SettingsScreen wires loading state, whitelist helpers, and stale warning i18n keys
+  // 6. Verify SettingsScreen wires loading/error states, whitelist helpers, and i18n keys
   const settingsSource = await readFile(
     fileURLToPath(new URL("../client/SettingsScreen.tsx", import.meta.url)),
     "utf8",
   );
   assert.ok(settingsSource.includes("stateQuery.isLoading && !stateQuery.data"));
+  assert.ok(settingsSource.includes("stateQuery.isError && !stateQuery.data"));
+  assert.ok(settingsSource.includes("isAccountsLoading || isAccountsError"));
+  assert.ok(settingsSource.includes("stateQuery.refetch()"));
   assert.ok(settingsSource.includes("computeNextAiAllowedAccountIds"));
   assert.ok(settingsSource.includes("resolveAiAccountWhitelistState"));
   assert.ok(settingsSource.includes('t("settings.aiAllowedAccountsStaleWarning")'));
+  assert.ok(settingsSource.includes('t("settings.aiAllowedAccountsLoadError")'));
 
   const i18nSource = await readFile(
     fileURLToPath(new URL("../client/i18n.ts", import.meta.url)),
@@ -11489,4 +11496,569 @@ test("AI account whitelist helpers prevent accidental reset to All Accounts and 
   );
   const staleMatches = i18nSource.match(/aiAllowedAccountsStaleWarning\s*:/g) ?? [];
   assert.equal(staleMatches.length, 2); // Both en and zh-CN
+  const loadErrMatches = i18nSource.match(/aiAllowedAccountsLoadError\s*:/g) ?? [];
+  assert.equal(loadErrMatches.length, 2); // Both en and zh-CN
+});
+
+test("index.server contribute fails closed on settings load error or non-ready state and restores on ready", async () => {
+  type SettingsState =
+    | {
+        status: "ready";
+        values: {
+          syncIntervalMinutes: number;
+          notifyNewMail: boolean;
+          aiToolsEnabled: boolean;
+          aiPermissionMode: "read_only" | "draft_only" | "full";
+          aiAllowBackgroundAgents: boolean;
+          aiAllowedAccountIds: string[];
+        };
+      }
+    | { status: "invalid"; error: string }
+    | { status: "error"; error: string };
+
+  const makeMockSessionOpenPayload = () => ({
+    request: {
+      agentId: "agent-1",
+      workspaceId: "ws-1",
+      provider: "codex",
+      cwd: tmpdir(),
+      title: null,
+      background: false,
+      labels: {},
+      metadata: {},
+      capabilities: {
+        tools: true,
+        disabledTools: [],
+        appendSystemPrompt: true,
+        mcpServers: true,
+      },
+      tools: [],
+      mcpServers: {},
+      reason: "resume",
+      purpose: "interactive",
+      env: {},
+    },
+  });
+
+  const mountWithSettings = (readImpl: () => Promise<SettingsState>) => {
+    let openHook: ((payload: ReturnType<typeof makeMockSessionOpenPayload>) => Promise<unknown>) | null =
+      null;
+    let subscriber: ((state: SettingsState) => void) | null = null;
+
+    const mockServer = {
+      notifications: { send: async () => {} },
+      registerSettings: () => ({
+        read: readImpl,
+        subscribe: (cb: (state: SettingsState) => void) => {
+          subscriber = cb;
+          return () => {
+            subscriber = null;
+          };
+        },
+      }),
+      addHook: (
+        name: string,
+        fn: (payload: ReturnType<typeof makeMockSessionOpenPayload>) => Promise<unknown>,
+      ) => {
+        if (name === "agent.open.before") {
+          openHook = fn;
+        }
+        return () => {};
+      },
+      handle: () => {},
+    };
+
+    const dispose = contributeServer(mockServer as unknown as PluginServerContext);
+    return {
+      openHook: () => openHook!(makeMockSessionOpenPayload()),
+      emitState: (state: SettingsState) => subscriber?.(state),
+      dispose,
+    };
+  };
+
+  // 1. Initial settings.read() rejection -> fail-closed; later "ready" restores AI tools
+  const rejected = mountWithSettings(() => Promise.reject(new Error("settings read failure")));
+  try {
+    assert.equal(await rejected.openHook(), undefined);
+
+    rejected.emitState({
+      status: "ready",
+      values: {
+        syncIntervalMinutes: 0,
+        notifyNewMail: false,
+        aiToolsEnabled: true,
+        aiPermissionMode: "read_only",
+        aiAllowBackgroundAgents: false,
+        aiAllowedAccountIds: [],
+      },
+    });
+    const restored = (await rejected.openHook()) as { tools?: AgentToolDefinition[] } | undefined;
+    assert.ok(restored && Array.isArray(restored.tools) && restored.tools.length > 0);
+
+    // 2. Subsequent non-"ready" state via subscribe() -> fail-closed again
+    rejected.emitState({ status: "invalid", error: "corrupt settings" });
+    assert.equal(await rejected.openHook(), undefined);
+  } finally {
+    rejected.dispose();
+  }
+
+  // 3. Initial settings.read() resolving to non-"ready" ("invalid") -> fail-closed
+  const invalidInitial = mountWithSettings(() =>
+    Promise.resolve({ status: "invalid", error: "schema mismatch" }),
+  );
+  try {
+    assert.equal(await invalidInitial.openHook(), undefined);
+  } finally {
+    invalidInitial.dispose();
+  }
+});
+
+test("email_save_draft fetches uncached remote IMAP drafts on update, propagates fetch errors, and cleans up old draft on account switch", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-uncached-draft-"));
+  const deletedImapCalls: Array<{ mailbox: string; uid: string }> = [];
+  let failNextFetch = false;
+  let fetchedCount = 0;
+
+  const rawRemoteDraft = Buffer.from(
+    [
+      "From: Alice <a@example.com>",
+      "To: bob@example.com",
+      "Cc: carol@example.com",
+      "Bcc: secret@example.com",
+      "Subject: Remote Draft Subject",
+      "In-Reply-To: <parent-1@example.com>",
+      "References: <root-0@example.com> <parent-1@example.com>",
+      'Content-Type: multipart/mixed; boundary="draft-boundary"',
+      "",
+      "--draft-boundary",
+      'Content-Type: text/plain; charset="utf-8"',
+      "",
+      "Original uncached draft body.",
+      "--draft-boundary",
+      'Content-Type: text/plain; name="spec.txt"',
+      'Content-Disposition: attachment; filename="spec.txt"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      Buffer.from("Spec attachment bytes", "utf8").toString("base64"),
+      "--draft-boundary--",
+      "",
+    ].join("\r\n"),
+    "utf8",
+  );
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      fetchImapRawMessage: async (_cfg, _mailbox, _uid) => {
+        fetchedCount += 1;
+        if (failNextFetch) {
+          throw new Error("IMAP connection reset while fetching draft");
+        }
+        return rawRemoteDraft;
+      },
+      appendImapDraft: async () => ({
+        mailbox: "Drafts",
+        uid: String(100 + fetchedCount),
+      }),
+      deleteImapMessagePermanently: async (_cfg, mailbox, uid) => {
+        deletedImapCalls.push({ mailbox, uid });
+      },
+    },
+  });
+
+  try {
+    const accA = await service.saveAccount({
+      id: "imap_a",
+      name: "Alice",
+      email: "a@example.com",
+      password: "pw",
+      receiveProtocol: "imap",
+      receiveHost: "127.0.0.1",
+      receivePort: 993,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: 25,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    const accB = await service.saveAccount({
+      id: "pop_b",
+      name: "Bob",
+      email: "b@example.com",
+      password: "pw",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: 995,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: 25,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    const seedUncachedDraft = async (id: string, uid: string) => {
+      await service.storage.mutateAccountIndex(accA.id, (idx) => {
+        idx.messages.push({
+          id,
+          accountId: accA.id,
+          folder: "drafts",
+          remoteMailbox: "Drafts",
+          remoteUid: uid,
+          subject: "Remote Draft Subject",
+          from: { name: "Alice", address: "a@example.com" },
+          to: [{ address: "bob@example.com" }],
+          cc: [{ address: "carol@example.com" }],
+          date: "2026-12-18T12:00:00.000Z",
+          snippet: "Original uncached draft body.",
+          read: true,
+          starred: false,
+          hasAttachments: true,
+          attachmentCount: 1,
+        });
+      });
+    };
+
+    const agentTools = new EmailAgentTools(service, {
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+    });
+    const saveDraftTool = agentTools
+      .buildToolsForMode("draft_only")
+      .find((t) => t.name === "email_save_draft")!;
+    const ctx = makeMockToolContext();
+
+    // 1. Partial update on uncached remote IMAP draft preserves recipients, body, threading headers, and attachment
+    const draftId1 = "imap:Drafts:42";
+    await seedUncachedDraft(draftId1, "42");
+    assert.equal(await service.storage.getMessageDetailFromCache(accA.id, draftId1), null);
+
+    const updateRes = await execAgentTool(
+      saveDraftTool,
+      {
+        id: draftId1,
+        subject: "Updated Draft Subject",
+      },
+      ctx,
+    );
+    assert.notEqual(updateRes.isError, true, updateRes.text);
+    assert.equal(fetchedCount, 1);
+
+    const updatedSummary = (updateRes.structuredContent as { draft: MessageSummary }).draft;
+    const updatedDetail = await service.getMessage(accA.id, updatedSummary.id);
+    assert.equal(updatedDetail.subject, "Updated Draft Subject");
+    assert.deepEqual(
+      updatedDetail.to.map((a) => a.address),
+      ["bob@example.com"],
+    );
+    assert.deepEqual(
+      (updatedDetail.cc ?? []).map((a) => a.address),
+      ["carol@example.com"],
+    );
+    assert.deepEqual(
+      (updatedDetail.bcc ?? []).map((a) => a.address),
+      ["secret@example.com"],
+    );
+    assert.equal(updatedDetail.inReplyTo, "<parent-1@example.com>");
+    assert.deepEqual(updatedDetail.references, ["<root-0@example.com>", "<parent-1@example.com>"]);
+    assert.ok(updatedDetail.text.includes("Original uncached draft body."));
+    assert.equal(updatedDetail.attachments.length, 1);
+    assert.equal(updatedDetail.attachments[0].filename, "spec.txt");
+
+    // 2. Fetch failure propagates as error instead of silently wiping draft
+    const draftId2 = "imap:Drafts:43";
+    await seedUncachedDraft(draftId2, "43");
+    failNextFetch = true;
+    const errRes = await execAgentTool(
+      saveDraftTool,
+      {
+        id: draftId2,
+        subject: "Should Not Wipe",
+      },
+      ctx,
+    );
+    failNextFetch = false;
+    assert.equal(errRes.isError, true);
+    assert.match(errRes.text ?? "", /IMAP connection reset/);
+    const idxAfterErr = await service.storage.loadAccountIndex(accA.id);
+    const preserved = idxAfterErr.messages.find((m) => m.id === draftId2);
+    assert.ok(preserved);
+    assert.equal(preserved.subject, "Remote Draft Subject");
+
+    // 3. Switching accounts on an uncached remote IMAP draft resolves previousAccountId and deletes old draft
+    const draftId3 = "imap:Drafts:44";
+    await seedUncachedDraft(draftId3, "44");
+    const refMsgId = "pop3:ref-for-switch";
+    await service.storage.mutateAccountIndex(accB.id, (idx) => {
+      idx.messages.push({
+        id: refMsgId,
+        accountId: accB.id,
+        folder: "inbox",
+        subject: "Switch Ref",
+        from: { address: "partner@example.com" },
+        to: [{ address: "b@example.com" }],
+        date: "2026-12-18T12:10:00.000Z",
+        snippet: "Hello",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+
+    const moveRes = await execAgentTool(
+      saveDraftTool,
+      {
+        id: draftId3,
+        mode: "reply",
+        accountId: accB.id,
+        referenceMessageId: refMsgId,
+        text: "Moved reply draft",
+      },
+      ctx,
+    );
+    assert.notEqual(moveRes.isError, true, moveRes.text);
+    const movedDraft = (moveRes.structuredContent as { draft: MessageSummary }).draft;
+    assert.equal(movedDraft.accountId, accB.id);
+    const idxAAfterMove = await service.storage.loadAccountIndex(accA.id);
+    assert.equal(idxAAfterMove.messages.some((m) => m.id === draftId3), false);
+    assert.ok(deletedImapCalls.some((c) => c.mailbox === "Drafts" && c.uid === "44"));
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("email_reply and email_forward support referenceAccountId to disambiguate colliding message IDs across accounts", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ref-acc-"));
+  const smtp = await startMockSmtpServer();
+  const service = new EmailService({ dataDir });
+  try {
+    const accA = await service.saveAccount({
+      id: "acc_alpha",
+      name: "Alpha User",
+      email: "alpha@example.com",
+      password: "pw",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: 995,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+    const accB = await service.saveAccount({
+      id: "acc_beta",
+      name: "Beta User",
+      email: "beta@example.com",
+      password: "pw",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: 995,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: smtp.port,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    // Both accounts share the same colliding message ID
+    const collidingId = "imap:INBOX:1";
+    await service.storage.mutateAccountIndex(accA.id, (idx) => {
+      idx.messages.push({
+        id: collidingId,
+        accountId: accA.id,
+        folder: "inbox",
+        messageId: "<alpha-msg-1@client.example>",
+        subject: "Alpha Topic",
+        from: { name: "Alpha Client", address: "client-a@client.example" },
+        to: [{ address: "alpha@example.com" }],
+        date: "2026-12-18T08:00:00.000Z",
+        snippet: "Alpha body content",
+        read: false,
+        starred: false,
+        hasAttachments: true,
+        attachmentCount: 1,
+      });
+    });
+    await service.storage.saveMessageBody(
+      accA.id,
+      collidingId,
+      {
+        text: "Alpha body content",
+        html: null,
+        attachments: [
+          {
+            id: "att-alpha",
+            filename: "alpha.txt",
+            contentType: "text/plain",
+            size: 11,
+          },
+        ],
+        hasExternalImages: false,
+        externalImageOrigins: [],
+      },
+      [{ id: "att-alpha", content: Buffer.from("alpha bytes", "utf8") }],
+    );
+
+    await service.storage.mutateAccountIndex(accB.id, (idx) => {
+      idx.messages.push({
+        id: collidingId,
+        accountId: accB.id,
+        folder: "inbox",
+        messageId: "<beta-msg-1@other.example>",
+        subject: "Beta Topic",
+        from: { name: "Beta Client", address: "client-b@other.example" },
+        to: [{ address: "beta@example.com" }],
+        date: "2026-12-18T09:00:00.000Z",
+        snippet: "Beta body content",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+    await service.storage.saveMessageBody(accB.id, collidingId, {
+      text: "Beta body content",
+      html: null,
+      attachments: [],
+      hasExternalImages: false,
+      externalImageOrigins: [],
+    });
+
+    const agentTools = new EmailAgentTools(service, {
+      aiToolsEnabled: true,
+      aiPermissionMode: "full",
+    });
+    const tools = new Map(agentTools.buildToolsForMode("full").map((t) => [t.name, t]));
+    const ctx = makeMockToolContext();
+
+    // 1. email_reply: source message in accA, sending via accB
+    const replyRes = await execAgentTool(
+      tools.get("email_reply")!,
+      {
+        messageId: collidingId,
+        referenceAccountId: accA.id,
+        accountId: accB.id,
+        text: "Replying to Alpha from Beta",
+      },
+      ctx,
+    );
+    assert.notEqual(replyRes.isError, true, replyRes.text);
+    assert.equal(smtp.received.length, 1);
+    const rawReply = smtp.received[0];
+    assert.match(rawReply, /From:.*beta@example\.com/i);
+    assert.match(rawReply, /To:.*client-a@client\.example/i);
+    assert.match(rawReply, /Subject:\s*Re:\s*Alpha Topic/i);
+    assert.match(rawReply, /In-Reply-To:\s*<alpha-msg-1@client\.example>/i);
+    assert.match(rawReply, /Alpha body content/);
+
+    // 2. email_forward: source message in accA, sending via accB
+    const fwdRes = await execAgentTool(
+      tools.get("email_forward")!,
+      {
+        messageId: collidingId,
+        referenceAccountId: accA.id,
+        accountId: accB.id,
+        to: ["dest@example.com"],
+        note: "Forwarding Alpha from Beta",
+      },
+      ctx,
+    );
+    assert.notEqual(fwdRes.isError, true, fwdRes.text);
+    assert.equal(smtp.received.length, 2);
+    const rawFwd = smtp.received[1];
+    assert.match(rawFwd, /From:.*beta@example\.com/i);
+    assert.match(rawFwd, /To:.*dest@example\.com/i);
+    assert.match(rawFwd, /Subject:\s*Fwd:\s*Alpha Topic/i);
+    assert.match(rawFwd, /Alpha body content/);
+    assert.match(rawFwd, /filename=alpha\.txt/i);
+
+    // 3. Whitelist enforcement blocks disallowed referenceAccountId
+    agentTools.configure({ aiAllowedAccountIds: [accB.id] });
+    const deniedReply = await execAgentTool(
+      tools.get("email_reply")!,
+      {
+        messageId: collidingId,
+        referenceAccountId: accA.id,
+        accountId: accB.id,
+        text: "Should be denied",
+      },
+      ctx,
+    );
+    assert.equal(deniedReply.isError, true);
+    assert.match(deniedReply.text ?? "", /not in the AI allowed accounts list/i);
+
+    const deniedFwd = await execAgentTool(
+      tools.get("email_forward")!,
+      {
+        messageId: collidingId,
+        referenceAccountId: accA.id,
+        accountId: accB.id,
+        to: ["dest@example.com"],
+      },
+      ctx,
+    );
+    assert.equal(deniedFwd.isError, true);
+    assert.match(deniedFwd.text ?? "", /not in the AI allowed accounts list/i);
+  } finally {
+    service.dispose();
+    smtp.server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("isPathInsideDir and resolveSafePathWithinBase handle root directories and case-insensitive filesystems", () => {
+  const posixSensitive = {
+    resolvePath: posix.resolve,
+    isAbsolutePath: posix.isAbsolute,
+    pathSep: posix.sep,
+    caseInsensitive: false,
+  };
+  const posixInsensitive = {
+    ...posixSensitive,
+    caseInsensitive: true,
+  };
+  const winInsensitive = {
+    resolvePath: win32.resolve,
+    isAbsolutePath: win32.isAbsolute,
+    pathSep: win32.sep,
+    caseInsensitive: true,
+  };
+
+  // 1. POSIX root directory "/"
+  assert.equal(isPathInsideDir("/", "/", posixSensitive), true);
+  assert.equal(isPathInsideDir("/tmp/file.txt", "/", posixSensitive), true);
+  assert.equal(
+    resolveSafePathWithinBase("tmp/file.txt", "/", "Attachment path", posixSensitive),
+    "/tmp/file.txt",
+  );
+
+  // 2. Windows drive root "C:\\"
+  assert.equal(isPathInsideDir("C:\\", "C:\\", winInsensitive), true);
+  assert.equal(isPathInsideDir("C:\\Users\\a.txt", "C:\\", winInsensitive), true);
+  assert.equal(isPathInsideDir("c:\\users\\a.txt", "C:\\", winInsensitive), true);
+  assert.equal(isPathInsideDir("D:\\Users\\a.txt", "C:\\", winInsensitive), false);
+  assert.equal(
+    resolveSafePathWithinBase("sub\\file.txt", "C:\\", "Attachment path", winInsensitive),
+    "C:\\sub\\file.txt",
+  );
+
+  // 3. Sibling directory prefix must NOT match
+  assert.equal(isPathInsideDir("/tmp/data2/file.txt", "/tmp/data", posixInsensitive), false);
+  assert.equal(isPathInsideDir("C:\\data2\\file.txt", "C:\\data", winInsensitive), false);
+
+  // 4. Case-insensitive comparison blocks casing variations on non-existent subdirectories
+  assert.equal(
+    isPathInsideDir("/tmp/PASEO-DATA/NewSub/file.txt", "/tmp/paseo-data", posixInsensitive),
+    true,
+  );
+  assert.equal(
+    isPathInsideDir("/tmp/PASEO-DATA/NewSub/file.txt", "/tmp/paseo-data", posixSensitive),
+    false,
+  );
+  assert.equal(
+    isPathInsideDir("C:\\Users\\Me\\PASEO-DATA\\Sub\\a.txt", "C:\\Users\\Me\\paseo-data", winInsensitive),
+    true,
+  );
 });

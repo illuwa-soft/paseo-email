@@ -262,11 +262,12 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
 
   const availableAccountIds = accounts.map((a) => a.id);
   const isAccountsLoading = stateQuery.isLoading && !stateQuery.data;
+  const isAccountsError = stateQuery.isError && !stateQuery.data;
   const { activeWhitelist, isAllAccountsAllowed, hasStaleEmptyWhitelist } =
     resolveAiAccountWhitelistState(
       values.aiAllowedAccountIds,
       availableAccountIds,
-      isAccountsLoading,
+      isAccountsLoading || isAccountsError,
     );
   const aiControlsDisabled = settings.saving || !values.aiToolsEnabled;
   const aiAllowedAccountsHint =
@@ -554,6 +555,38 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
                   {t("app.loading")}
                 </Text>
               </View>
+            ) : isAccountsError ? (
+              <View style={styles.accountsErrorRow}>
+                <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+                <Text style={{ color: theme.colors.statusDanger, fontSize: fontSizeSm }}>
+                  {t("settings.aiAllowedAccountsLoadError")}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={stateQuery.isFetching}
+                  onPress={() => {
+                    void stateQuery.refetch();
+                  }}
+                  style={[
+                    styles.retryBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      opacity: stateQuery.isFetching ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: fontSizeSm,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("app.retry")}
+                  </Text>
+                </Pressable>
+              </View>
             ) : accounts.length === 0 ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
                 {t("settings.aiAllowedAccountsEmpty")}
@@ -781,6 +814,20 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+  },
+  accountsErrorRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    gap: 8,
+    maxWidth: 360,
+  },
+  retryBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 4,
+    borderWidth: 1,
   },
   accountSelectorCol: {
     gap: 8,

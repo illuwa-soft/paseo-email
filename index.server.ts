@@ -42,10 +42,17 @@ export default function contribute(server: PluginServerContext) {
         aiAllowBackgroundAgents: state.values.aiAllowBackgroundAgents,
         aiAllowedAccountIds: state.values.aiAllowedAccountIds,
       });
+    } else {
+      agentTools.configure({ aiToolsEnabled: false });
     }
   };
 
-  const settingsReady = settings.read().then(applySettings).catch(() => {});
+  const settingsReady = settings
+    .read()
+    .then(applySettings)
+    .catch(() => {
+      agentTools.configure({ aiToolsEnabled: false });
+    });
   const stopSettings = settings.subscribe((state) => {
     applySettings(state);
   });

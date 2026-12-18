@@ -592,14 +592,31 @@ function assertValidPathString(rawPath: string, label: string): string {
   return trimmed;
 }
 
-function resolveSafePathWithinBase(rawPath: string, baseDir: string, label: string): string {
+const IS_CASE_INSENSITIVE_PLATFORM =
+  process.platform === "darwin" || process.platform === "win32";
+
+export interface PathBoundaryOptions {
+  caseInsensitive?: boolean;
+  resolvePath?: (...paths: string[]) => string;
+  isAbsolutePath?: (p: string) => boolean;
+  pathSep?: string;
+}
+
+export function resolveSafePathWithinBase(
+  rawPath: string,
+  baseDir: string,
+  label: string,
+  options?: PathBoundaryOptions,
+): string {
   const cleaned = assertValidPathString(rawPath, label);
-  if (isAbsolute(cleaned)) {
-    return resolve(cleaned);
+  const resolveFn = options?.resolvePath ?? resolve;
+  const isAbsoluteFn = options?.isAbsolutePath ?? isAbsolute;
+  if (isAbsoluteFn(cleaned)) {
+    return resolveFn(cleaned);
   }
-  const normalizedBase = resolve(baseDir);
-  const target = resolve(normalizedBase, cleaned);
-  if (target !== normalizedBase && !target.startsWith(`${normalizedBase}${sep}`)) {
+  const normalizedBase = resolveFn(baseDir);
+  const target = resolveFn(normalizedBase, cleaned);
+  if (!isPathInsideDir(target, normalizedBase, options)) {
     throw new Error(`${label} must stay within the working directory`);
   }
   return target;
@@ -618,10 +635,21 @@ function guessContentType(filePath: string): string {
   return MIME_BY_EXT[ext] ?? "application/octet-stream";
 }
 
-function isPathInsideDir(targetPath: string, baseDir: string): boolean {
-  const normalizedBase = resolve(baseDir);
-  const normalizedTarget = resolve(targetPath);
-  return normalizedTarget === normalizedBase || normalizedTarget.startsWith(`${normalizedBase}${sep}`);
+export function isPathInsideDir(
+  targetPath: string,
+  baseDir: string,
+  options?: PathBoundaryOptions,
+): boolean {
+  const resolveFn = options?.resolvePath ?? resolve;
+  const pathSep = options?.pathSep ?? sep;
+  const caseInsensitive = options?.caseInsensitive ?? IS_CASE_INSENSITIVE_PLATFORM;
+
+  const normalizedBase = resolveFn(baseDir);
+  const normalizedTarget = resolveFn(targetPath);
+  const baseCmp = caseInsensitive ? normalizedBase.toLowerCase() : normalizedBase;
+  const targetCmp = caseInsensitive ? normalizedTarget.toLowerCase() : normalizedTarget;
+  const basePrefix = baseCmp.endsWith(pathSep) ? baseCmp : `${baseCmp}${pathSep}`;
+  return targetCmp === baseCmp || targetCmp.startsWith(basePrefix);
 }
 
 async function resolveRealOrNormalizedPath(targetPath: string): Promise<string> {
@@ -910,12 +938,13 @@ export class EmailAgentTools {
     }
     if (existingOwnerId) {
       this.assertAccountAllowed(existingOwnerId);
-      const candidate = await this.service.storage.getMessageDetailFromCache(
-        existingOwnerId,
-        draftId,
-      );
-      if (candidate?.folder === "drafts") {
-        return { existingDraft: candidate, previousAccountId: existingOwnerId };
+      const idx = await this.service.storage.loadAccountIndex(existingOwnerId);
+      const summary = idx.messages.find((m) => m.id === draftId);
+      if (summary?.folder === "drafts") {
+        const candidate = await this.service.getMessage(existingOwnerId, draftId);
+        if (candidate.folder === "drafts") {
+          return { existingDraft: candidate, previousAccountId: existingOwnerId };
+        }
       }
     }
     return { existingDraft: null, previousAccountId: undefined };
@@ -1934,8 +1963,11 @@ export class EmailAgentTools {
         "Reply or reply-all to an existing email, automatically handling Reply-To, smart custom sender prefix selection, and RFC 5322 threading headers.",
       input: z.object({
         messageId: z.string().min(1).describe("Message ID to reply to."),
+        referenceAccountId: SafeAccountIdSchema.optional().describe(
+          "Account ID owning messageId (auto-resolved if omitted; use to disambiguate source vs sending account).",
+        ),
         accountId: SafeAccountIdSchema.optional().describe(
-          "Account ID owning the message (or explicit sending account ID).",
+          "Sending account ID (or owning account ID when referenceAccountId is omitted).",
         ),
         replyAll: z.boolean().optional().describe("Reply to all recipients (default false)."),
         text: z.string().describe("Reply message body text."),
@@ -1962,6 +1994,7 @@ export class EmailAgentTools {
           await this.ready;
           this.assertPermission("full", context);
           if (input.accountId) this.assertAccountAllowed(input.accountId);
+          if (input.referenceAccountId) this.assertAccountAllowed(input.referenceAccountId);
 
           const { attachments } = await loadLocalAttachments(
             input.attachmentPaths,
@@ -1970,6 +2003,7 @@ export class EmailAgentTools {
           );
           const composed = await this.service.composeReply({
             messageId: input.messageId,
+            referenceAccountId: input.referenceAccountId,
             accountId: input.accountId,
             allowedAccountIds: this.getAllowedAccountIds(),
             replyAll: input.replyAll,
@@ -2003,8 +2037,11 @@ export class EmailAgentTools {
         "Forward an existing email to new recipients, automatically including the original message body and (by default) original attachments.",
       input: z.object({
         messageId: z.string().min(1).describe("Message ID to forward."),
+        referenceAccountId: SafeAccountIdSchema.optional().describe(
+          "Account ID owning messageId (auto-resolved if omitted; use to disambiguate source vs sending account).",
+        ),
         accountId: SafeAccountIdSchema.optional().describe(
-          "Account ID owning the message (or explicit sending account ID).",
+          "Sending account ID (or owning account ID when referenceAccountId is omitted).",
         ),
         to: z.array(z.string().trim().min(1)).min(1).describe("Forward recipient addresses."),
         cc: z.array(z.string().trim().min(1)).optional(),
@@ -2030,9 +2067,11 @@ export class EmailAgentTools {
           await this.ready;
           this.assertPermission("full", context);
           if (input.accountId) this.assertAccountAllowed(input.accountId);
+          if (input.referenceAccountId) this.assertAccountAllowed(input.referenceAccountId);
 
           const composed = await this.service.composeForward({
             messageId: input.messageId,
+            referenceAccountId: input.referenceAccountId,
             accountId: input.accountId,
             allowedAccountIds: this.getAllowedAccountIds(),
             fromAddress: input.fromAddress,
