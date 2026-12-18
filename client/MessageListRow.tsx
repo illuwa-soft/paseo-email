@@ -452,7 +452,8 @@ function HoverRowActions({
   const [starHovered, setStarHovered] = useState(false);
   const [deleteHovered, setDeleteHovered] = useState(false);
 
-  const isPermanentDelete = item.folder === "trash" || item.folder === "drafts";
+  const isPermanentDelete =
+    item.folder === "trash" || item.folder === "spam" || item.folder === "drafts";
   const isDeleteDisabled = actionsDisabled || deleteDisabled;
 
   return (
@@ -600,7 +601,8 @@ function SwipeRowActions({
   onDelete,
 }: SwipeRowActionsProps) {
   const { t } = useEmailTranslation();
-  const isPermanentDelete = item.folder === "trash" || item.folder === "drafts";
+  const isPermanentDelete =
+    item.folder === "trash" || item.folder === "spam" || item.folder === "drafts";
   const isDeleteDisabled = actionsDisabled || deleteDisabled;
   const isCard = variant === "card";
   const confirming = isPermanentDelete && confirmPermanentDelete;

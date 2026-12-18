@@ -5,9 +5,12 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   deleteAccountRpc,
+  listAccountMailboxesRpc,
   saveAccountRpc,
   testAccountRpc,
   type AccountPublic,
+  type RemoteMailboxInfo,
+  type SubscribedMailbox,
 } from "../shared/contracts";
 import {
   isValidEmailDomain,
@@ -72,6 +75,7 @@ export function AccountModal({
   const testAccount = useRpc(testAccountRpc);
   const saveAccount = useRpc(saveAccountRpc);
   const deleteAccount = useRpc(deleteAccountRpc);
+  const listAccountMailboxes = useRpc(listAccountMailboxesRpc);
 
   const [presetId, setPresetId] = useState<string>("qq");
   const [email, setEmail] = useState("");
@@ -87,6 +91,10 @@ export function AccountModal({
   const [smtpPort, setSmtpPort] = useState("465");
   const [smtpSecurity, setSmtpSecurity] = useState<SecurityMode>("tls");
   const [allowCustomFromPrefix, setAllowCustomFromPrefix] = useState(false);
+  const [subscribedMailboxes, setSubscribedMailboxes] = useState<SubscribedMailbox[]>([]);
+  const [remoteMailboxes, setRemoteMailboxes] = useState<RemoteMailboxInfo[] | null>(null);
+  const [remoteMailboxesError, setRemoteMailboxesError] = useState<string | null>(null);
+  const [remoteMailboxesLoading, setRemoteMailboxesLoading] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [testStatus, setTestStatus] = useState<{ receiveOk: boolean; smtpOk: boolean } | null>(
@@ -96,10 +104,21 @@ export function AccountModal({
   const receiveHostDirtyRef = useRef(false);
   const smtpHostDirtyRef = useRef(false);
   const preNoneStateRef = useRef<ProtocolSwitchPreNoneState | null>(null);
+  const mailboxReqSeqRef = useRef(0);
 
   const clearFeedback = () => {
     setErrorText(null);
     setTestStatus(null);
+  };
+
+  const resetRemoteMailboxes = (clearSubscribed = false) => {
+    mailboxReqSeqRef.current += 1;
+    setRemoteMailboxesLoading(false);
+    setRemoteMailboxes(null);
+    setRemoteMailboxesError(null);
+    if (clearSubscribed) {
+      setSubscribedMailboxes([]);
+    }
   };
 
   useEffect(() => {
@@ -108,11 +127,20 @@ export function AccountModal({
     setTestStatus(null);
     setConfirmDelete(false);
     setPassword("");
+    setRemoteMailboxes(null);
+    setRemoteMailboxesError(null);
+    setRemoteMailboxesLoading(false);
+    mailboxReqSeqRef.current += 1;
     receiveHostDirtyRef.current = false;
     smtpHostDirtyRef.current = false;
     preNoneStateRef.current = null;
 
     if (editingAccount) {
+      setSubscribedMailboxes(
+        editingAccount.receiveProtocol === "imap" && Array.isArray(editingAccount.subscribedMailboxes)
+          ? editingAccount.subscribedMailboxes
+          : [],
+      );
       setPresetId(editingAccount.presetId);
       setEmail(
         editingAccount.receiveProtocol === "none" && editingAccount.email.startsWith("@")
@@ -169,12 +197,79 @@ export function AccountModal({
       setSmtpPort(String(cfg.smtpPort));
       setSmtpSecurity(cfg.smtpSecurity);
       setAllowCustomFromPrefix(false);
+      setSubscribedMailboxes([]);
       setShowAdvanced(false);
     }
   }, [open, editingAccount]);
 
+  const fetchRemoteMailboxes = async (overrides?: {
+    accountId?: string;
+    host?: string;
+    port?: number;
+    security?: SecurityMode;
+    username?: string;
+    password?: string;
+    email?: string;
+  }) => {
+    const seq = ++mailboxReqSeqRef.current;
+    setRemoteMailboxesLoading(true);
+    setRemoteMailboxesError(null);
+    try {
+      const host = (overrides?.host ?? receiveHost).trim();
+      const rawPort = overrides?.port ?? (Number.parseInt(receivePort.trim(), 10) || defaultPortFor("imap", receiveSecurity));
+      const res = await listAccountMailboxes({
+        accountId: overrides?.accountId ?? editingAccount?.id,
+        receiveHost: host || undefined,
+        receivePort: rawPort >= 1 && rawPort <= 65535 ? rawPort : undefined,
+        receiveSecurity: overrides?.security ?? receiveSecurity,
+        username: (overrides?.username ?? receiveUsername).trim() || undefined,
+        password: (overrides?.password ?? password) || undefined,
+        email: (overrides?.email ?? email).trim() || undefined,
+      });
+      if (mailboxReqSeqRef.current !== seq) return;
+      setRemoteMailboxes(res.mailboxes);
+    } catch (err) {
+      if (mailboxReqSeqRef.current !== seq) return;
+      setRemoteMailboxesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mailboxReqSeqRef.current === seq) {
+        setRemoteMailboxesLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !editingAccount || editingAccount.receiveProtocol !== "imap") return;
+    void fetchRemoteMailboxes({
+      accountId: editingAccount.id,
+      host: editingAccount.receiveHost,
+      port: editingAccount.receivePort,
+      security: editingAccount.receiveSecurity,
+      username: editingAccount.username,
+      password: "",
+      email: editingAccount.email,
+    });
+  }, [open, editingAccount?.id]);
+
+  const toggleSubscribedMailbox = (item: Pick<SubscribedMailbox, "path" | "name" | "delimiter">) => {
+    setSubscribedMailboxes((prev) => {
+      if (prev.some((m) => m.path === item.path)) {
+        return prev.filter((m) => m.path !== item.path);
+      }
+      return [
+        ...prev,
+        {
+          path: item.path,
+          name: item.name,
+          ...(item.delimiter ? { delimiter: item.delimiter } : {}),
+        },
+      ];
+    });
+  };
+
   const applyPreset = (id: string, nextProtocol?: ReceiveProtocol) => {
     clearFeedback();
+    resetRemoteMailboxes(!editingAccount);
     receiveHostDirtyRef.current = false;
     smtpHostDirtyRef.current = false;
     preNoneStateRef.current = null;
@@ -224,6 +319,13 @@ export function AccountModal({
     if (detected) {
       receiveHostDirtyRef.current = false;
       smtpHostDirtyRef.current = false;
+      if (
+        detected.receiveHost !== receiveHost ||
+        detected.presetId !== presetId ||
+        detected.receiveProtocol !== receiveProtocol
+      ) {
+        resetRemoteMailboxes(true);
+      }
       setPresetId(detected.presetId);
       setReceiveProtocol(detected.receiveProtocol);
       setReceiveHost(detected.receiveHost);
@@ -234,13 +336,19 @@ export function AccountModal({
       setSmtpSecurity(detected.smtpSecurity);
     } else if (presetId === "custom") {
       const guessed = guessCustomConfigForEmail(val, receiveProtocol);
-      if (!receiveHostDirtyRef.current) setReceiveHost(guessed.receiveHost);
+      if (!receiveHostDirtyRef.current) {
+        if (guessed.receiveHost !== receiveHost) {
+          resetRemoteMailboxes(true);
+        }
+        setReceiveHost(guessed.receiveHost);
+      }
       if (!smtpHostDirtyRef.current) setSmtpHost(guessed.smtpHost);
     }
   };
 
   const handleProtocolSwitch = (proto: ReceiveProtocol) => {
     clearFeedback();
+    const prevPreNoneHost = preNoneStateRef.current?.receiveHost;
     const next = resolveProtocolSwitch(
       {
         presetId,
@@ -260,6 +368,14 @@ export function AccountModal({
       },
       proto,
     );
+    if (next.receiveProtocol !== receiveProtocol || next.receiveHost !== receiveHost) {
+      const switchedServerHost =
+        !editingAccount &&
+        next.receiveProtocol === "imap" &&
+        Boolean(prevPreNoneHost) &&
+        next.receiveHost !== prevPreNoneHost;
+      resetRemoteMailboxes(switchedServerHost);
+    }
     preNoneStateRef.current = next.preNoneState;
     setPresetId(next.presetId);
     setReceiveProtocol(next.receiveProtocol);
@@ -340,6 +456,7 @@ export function AccountModal({
         username: isSmtpOnly ? "" : receiveUsername.trim(),
         smtpUsername: smtpUsername.trim(),
         allowCustomFromPrefix: effectiveAllowCustomFromPrefix,
+        subscribedMailboxes: receiveProtocol === "imap" ? subscribedMailboxes : [],
       };
 
       const testRes = await testAccount(payload);
@@ -438,6 +555,15 @@ export function AccountModal({
     smtpOnlyLabel: t("account.smtpOnly"),
     customPrefixLabel: t("account.customPrefixShort"),
   });
+
+  const orphanedSubscribedMailboxes = remoteMailboxes
+    ? subscribedMailboxes.filter(
+        (sub) =>
+          !remoteMailboxes.some(
+            (mb) => mb.path === sub.path && mb.selectable && !mb.mappedSystemFolder,
+          ),
+      )
+    : [];
 
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const fontSizeSm = theme.fontSize?.sm ?? 12;
@@ -859,6 +985,9 @@ export function AccountModal({
                             receiveHostDirtyRef.current = true;
                             setReceiveHost(val);
                             clearFeedback();
+                            if (val !== receiveHost) {
+                              resetRemoteMailboxes(!editingAccount);
+                            }
                           }}
                           placeholder={t("account.host")}
                           placeholderTextColor={theme.colors.foregroundMuted}
@@ -1238,6 +1367,386 @@ export function AccountModal({
           )}
         </View>
 
+        {/* Remote IMAP Folder Subscription */}
+        {receiveProtocol === "imap" && (
+          <View style={styles.sectionBlock}>
+            <View
+              style={[
+                styles.panelBox,
+                { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+              ]}
+            >
+              <View style={styles.cardHeaderRow}>
+                <View style={styles.cardTitleGroup}>
+                  <Icon name="Folder" size={14} color={theme.colors.accent} />
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: fontSizeSm + 1,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("account.remoteFoldersTitle")}
+                  </Text>
+                  {subscribedMailboxes.length > 0 && (
+                    <View
+                      style={[
+                        styles.badge,
+                        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                      ]}
+                    >
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+                        {t("account.remoteFoldersSelectedCount", { count: subscribedMailboxes.length })}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={
+                    remoteMailboxesLoading ||
+                    receiveHost.trim().length === 0 ||
+                    (!editingAccount && (!password || email.trim().length < 3))
+                  }
+                  onPress={() => {
+                    void fetchRemoteMailboxes();
+                  }}
+                  style={[
+                    styles.remoteActionBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      opacity:
+                        remoteMailboxesLoading ||
+                        receiveHost.trim().length === 0 ||
+                        (!editingAccount && (!password || email.trim().length < 3))
+                          ? 0.45
+                          : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="RefreshCw" size={11} color={theme.colors.accent} />
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {remoteMailboxes ? t("account.remoteFoldersRefresh") : t("account.remoteFoldersLoad")}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm - 1 }}>
+                {t("account.remoteFoldersHint")}
+              </Text>
+
+              {remoteMailboxesError ? (
+                <View
+                  style={[
+                    styles.errorBox,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.statusWarning },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={13} color={theme.colors.statusWarning} />
+                  <Text style={{ color: theme.colors.statusWarning, fontSize: fontSizeSm - 1, flex: 1 }}>
+                    {remoteMailboxesError}
+                  </Text>
+                </View>
+              ) : null}
+
+              {remoteMailboxesLoading ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                  {t("account.remoteFoldersLoading")}
+                </Text>
+              ) : remoteMailboxes ? (
+                remoteMailboxes.length === 0 && orphanedSubscribedMailboxes.length === 0 ? (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                    {t("account.remoteFoldersEmpty")}
+                  </Text>
+                ) : (
+                  <View style={styles.remoteList}>
+                    {remoteMailboxes.map((mb) => {
+                      const depth = mb.delimiter
+                        ? Math.min(4, Math.max(0, mb.path.split(mb.delimiter).length - 1))
+                        : 0;
+                      const isBuiltin = Boolean(mb.mappedSystemFolder);
+                      const isChecked =
+                        isBuiltin || subscribedMailboxes.some((s) => s.path === mb.path);
+
+                      if (!mb.selectable && !isBuiltin) {
+                        return (
+                          <View
+                            key={mb.path}
+                            style={[styles.remoteGroupRow, { paddingLeft: 6 + depth * 14 }]}
+                          >
+                            <Icon name="FolderOpen" size={12} color={theme.colors.foregroundMuted} />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: theme.colors.foregroundMuted,
+                                fontSize: fontSizeSm - 1,
+                                fontWeight: "600",
+                                flex: 1,
+                              }}
+                            >
+                              {mb.name}
+                            </Text>
+                          </View>
+                        );
+                      }
+
+                      return (
+                        <Pressable
+                          key={mb.path}
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: isChecked, disabled: isBuiltin }}
+                          disabled={isBuiltin}
+                          onPress={() => {
+                            if (isBuiltin) return;
+                            toggleSubscribedMailbox({
+                              path: mb.path,
+                              name: mb.name,
+                              delimiter: mb.delimiter,
+                            });
+                          }}
+                          style={[
+                            styles.remoteMailboxRow,
+                            {
+                              paddingLeft: 8 + depth * 14,
+                              backgroundColor:
+                                isChecked && !isBuiltin
+                                  ? theme.colors.surface0
+                                  : "transparent",
+                              borderColor:
+                                isChecked && !isBuiltin
+                                  ? theme.colors.accent
+                                  : theme.colors.border,
+                              opacity: isBuiltin ? 0.68 : 1,
+                            },
+                          ]}
+                        >
+                          <View
+                            style={[
+                              styles.checkboxBox,
+                              {
+                                marginTop: 0,
+                                backgroundColor: isChecked
+                                  ? isBuiltin
+                                    ? theme.colors.surface2
+                                    : theme.colors.accent
+                                  : theme.colors.surface0,
+                                borderColor: isChecked
+                                  ? isBuiltin
+                                    ? theme.colors.border
+                                    : theme.colors.accent
+                                  : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            {isChecked ? (
+                              <Icon
+                                name="Check"
+                                size={11}
+                                color={
+                                  isBuiltin
+                                    ? theme.colors.foregroundMuted
+                                    : theme.colors.accentForeground
+                                }
+                              />
+                            ) : null}
+                          </View>
+
+                          <Icon
+                            name={isBuiltin ? "Inbox" : "Folder"}
+                            size={13}
+                            color={
+                              isChecked && !isBuiltin
+                                ? theme.colors.accent
+                                : theme.colors.foregroundMuted
+                            }
+                          />
+
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: theme.colors.foreground,
+                              fontSize: fontSizeSm,
+                              fontWeight: isChecked && !isBuiltin ? "600" : "400",
+                              flex: 1,
+                            }}
+                          >
+                            {mb.name}
+                          </Text>
+
+                          {isBuiltin ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface0,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.colors.foregroundMuted,
+                                  fontSize: 10,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {t("account.remoteFoldersBuiltinTag")}
+                              </Text>
+                            </View>
+                          ) : typeof mb.messages === "number" ? (
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                              {mb.messages}
+                            </Text>
+                          ) : null}
+                        </Pressable>
+                      );
+                    })}
+                    {orphanedSubscribedMailboxes.map((sub) => (
+                      <Pressable
+                        key={`orphan:${sub.path}`}
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: true }}
+                        onPress={() => toggleSubscribedMailbox(sub)}
+                        style={[
+                          styles.remoteMailboxRow,
+                          {
+                            paddingLeft: 8,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.accent,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.checkboxBox,
+                            {
+                              marginTop: 0,
+                              backgroundColor: theme.colors.accent,
+                              borderColor: theme.colors.accent,
+                            },
+                          ]}
+                        >
+                          <Icon name="Check" size={11} color={theme.colors.accentForeground} />
+                        </View>
+                        <Icon name="Folder" size={13} color={theme.colors.foregroundMuted} />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: fontSizeSm,
+                            fontWeight: "600",
+                            flex: 1,
+                          }}
+                        >
+                          {sub.name}
+                        </Text>
+                        <View
+                          style={[
+                            styles.badge,
+                            {
+                              backgroundColor: theme.colors.surface1,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: 10,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {t("account.remoteFoldersUnavailableTag")}
+                          </Text>
+                        </View>
+                      </Pressable>
+                    ))}
+                  </View>
+                )
+              ) : subscribedMailboxes.length > 0 ? (
+                <View style={styles.remoteList}>
+                  {subscribedMailboxes.map((sub) => (
+                    <Pressable
+                      key={sub.path}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: true }}
+                      onPress={() => toggleSubscribedMailbox(sub)}
+                      style={[
+                        styles.remoteMailboxRow,
+                        {
+                          paddingLeft: 8,
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.accent,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.checkboxBox,
+                          {
+                            marginTop: 0,
+                            backgroundColor: theme.colors.accent,
+                            borderColor: theme.colors.accent,
+                          },
+                        ]}
+                      >
+                        <Icon name="Check" size={11} color={theme.colors.accentForeground} />
+                      </View>
+                      <Icon name="Folder" size={13} color={theme.colors.accent} />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: fontSizeSm,
+                          fontWeight: "600",
+                          flex: 1,
+                        }}
+                      >
+                        {sub.name}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm - 1 }}>
+                  {t("account.remoteFoldersLoadPrompt")}
+                </Text>
+              )}
+
+              {editingAccount &&
+              (editingAccount.subscribedMailboxes ?? []).some(
+                (prev) => !subscribedMailboxes.some((cur) => cur.path === prev.path),
+              ) ? (
+                <View
+                  style={[
+                    styles.infoBanner,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="Info" size={13} color={theme.colors.foregroundMuted} />
+                  <Text
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: fontSizeSm - 1,
+                      flex: 1,
+                    }}
+                  >
+                    {t("account.remoteFoldersUnsubscribeHint")}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+        )}
+
         {/* Single-line error banner */}
         {errorText ? (
           <View
@@ -1545,5 +2054,33 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 7,
     borderRadius: 4,
+  },
+  remoteActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 4,
+    borderWidth: 1,
+  },
+  remoteList: {
+    gap: 4,
+  },
+  remoteGroupRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingVertical: 4,
+    paddingRight: 8,
+  },
+  remoteMailboxRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 6,
+    paddingRight: 10,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

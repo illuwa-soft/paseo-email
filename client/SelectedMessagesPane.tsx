@@ -1,10 +1,11 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { FlatList, Icon } from "@getpaseo/plugin/client/ui";
+import { FlatList, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { ExportFormat, FolderId, MessageSummary } from "../shared/contracts";
+import type { ExportFormat, FolderId, MessageSummary, StoredFolder } from "../shared/contracts";
 import { formatAddressShort, formatShortDate } from "../shared/format";
 import { useEmailTranslation } from "./i18n";
+import type { MoveFolderOption } from "./MailDetail";
 import { useRowHover } from "./MessageListRow";
 
 interface ActionBtnProps {
@@ -256,6 +257,16 @@ export interface SelectedMessagesPaneProps {
   onBatchMoveTrash: () => void;
   onBatchRestore: () => void;
   onBatchDeleteForever: () => void;
+  onBatchArchive?: () => void;
+  onBatchMarkSpam?: () => void;
+  onBatchNotSpam?: () => void;
+  moveOptions?: MoveFolderOption[];
+  onBatchMoveToFolder?: (target: {
+    folder: StoredFolder;
+    remoteMailbox?: string;
+    label: string;
+  }) => void;
+  allowIncomingFolderActions?: boolean;
   onBatchExport: (format: ExportFormat) => void;
   exporting?: boolean;
 }
@@ -280,14 +291,22 @@ export function SelectedMessagesPane({
   onBatchMoveTrash,
   onBatchRestore,
   onBatchDeleteForever,
+  onBatchArchive,
+  onBatchMarkSpam,
+  onBatchNotSpam,
+  moveOptions,
+  onBatchMoveToFolder,
+  allowIncomingFolderActions = true,
   onBatchExport,
   exporting = false,
 }: SelectedMessagesPaneProps) {
   const { t, locale } = useEmailTranslation();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moveMenuOpen, setMoveMenuOpen] = useState(false);
   const [actionBarWidth, setActionBarWidth] = useState(0);
   const [exportBtnX, setExportBtnX] = useState(0);
+  const [moveBtnX, setMoveBtnX] = useState(0);
 
   const selectionSignature = useMemo(
     () => messages.map((m) => `${m.accountId}:${m.id}:${m.folder}`).join(","),
@@ -297,11 +316,20 @@ export function SelectedMessagesPane({
   useEffect(() => {
     setConfirmDelete(false);
     setExportMenuOpen(false);
+    setMoveMenuOpen(false);
   }, [selectionSignature, folder]);
 
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const isTrash = folder === "trash";
+  const isSpam = folder === "spam";
+  const isArchive = folder === "archive";
+  const isPermanentDeleteView = isTrash || isSpam;
+  const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);
+  const effectiveMoveMenuOpen = moveMenuOpen && hasActionableMoveOptions;
+  const anyActionMenuOpen = exportMenuOpen || effectiveMoveMenuOpen;
+  const builtinMoveOptions = (moveOptions ?? []).filter((opt) => !opt.isCustom);
+  const customMoveOptions = (moveOptions ?? []).filter((opt) => opt.isCustom);
   const allStarred = messages.length > 0 && messages.every((m) => m.starred);
   const nonDrafts = messages.filter((m) => m.folder !== "drafts");
   const hasUnread = nonDrafts.some((m) => !m.read);
@@ -363,7 +391,7 @@ export function SelectedMessagesPane({
             borderBottomColor: theme.colors.border,
             paddingHorizontal: compact ? 12 : 16,
             paddingVertical: compact ? 10 : 12,
-            zIndex: exportMenuOpen ? 30 : 1,
+            zIndex: anyActionMenuOpen ? 30 : 1,
           },
         ]}
       >
@@ -442,7 +470,7 @@ export function SelectedMessagesPane({
 
         <View
           onLayout={(e) => setActionBarWidth(e.nativeEvent.layout.width)}
-          style={[styles.actionBar, { zIndex: exportMenuOpen ? 30 : 1 }]}
+          style={[styles.actionBar, { zIndex: anyActionMenuOpen ? 30 : 1 }]}
         >
           <BatchActionButton
             icon="Star"
@@ -488,7 +516,10 @@ export function SelectedMessagesPane({
               active={exportMenuOpen}
               disabled={busy || exporting || messages.length === 0}
               theme={theme}
-              onPress={() => setExportMenuOpen((v) => !v)}
+              onPress={() => {
+                setMoveMenuOpen(false);
+                setExportMenuOpen((v) => !v);
+              }}
             />
             {exportMenuOpen && (
               <View
@@ -562,15 +593,181 @@ export function SelectedMessagesPane({
             )}
           </View>
 
-          {isTrash ? (
-            <>
+          {!allDrafts &&
+            allowIncomingFolderActions &&
+            !isArchive &&
+            !isPermanentDeleteView &&
+            onBatchArchive && (
               <BatchActionButton
-                icon="RotateCcw"
-                label={t("mail.restore")}
+                icon="Archive"
+                label={t("mail.archive")}
                 showLabel={showActionLabels}
                 disabled={busy}
                 theme={theme}
-                onPress={onBatchRestore}
+                onPress={onBatchArchive}
+              />
+            )}
+
+          {!allDrafts && allowIncomingFolderActions && !isPermanentDeleteView && onBatchMarkSpam && (
+            <BatchActionButton
+              icon="ShieldAlert"
+              label={t("mail.markSpam")}
+              showLabel={showActionLabels}
+              disabled={busy}
+              theme={theme}
+              onPress={onBatchMarkSpam}
+            />
+          )}
+
+          {!allDrafts && onBatchMoveToFolder && hasActionableMoveOptions && (
+            <View
+              onLayout={(e) => setMoveBtnX(e.nativeEvent.layout.x)}
+              style={styles.exportWrap}
+            >
+              <BatchActionButton
+                icon="FolderInput"
+                trailingIcon="ChevronDown"
+                label={t("mail.moveTo")}
+                showLabel={showActionLabels}
+                active={effectiveMoveMenuOpen}
+                disabled={busy || nonDrafts.length === 0}
+                theme={theme}
+                onPress={() => {
+                  setExportMenuOpen(false);
+                  setMoveMenuOpen((v) => !v);
+                }}
+              />
+              {effectiveMoveMenuOpen && (
+                <View
+                  style={[
+                    styles.exportDropdown,
+                    styles.moveDropdown,
+                    actionBarWidth > 0 && moveBtnX + 210 > actionBarWidth
+                      ? styles.exportDropdownRight
+                      : styles.exportDropdownLeft,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <ScrollView style={styles.moveDropdownScroll}>
+                    {builtinMoveOptions.map((opt) => (
+                      <Pressable
+                        key={`${opt.folder}:${opt.remoteMailbox ?? ""}`}
+                        accessibilityRole="button"
+                        disabled={opt.isCurrent}
+                        onPress={() => {
+                          if (opt.isCurrent) return;
+                          setMoveMenuOpen(false);
+                          onBatchMoveToFolder({
+                            folder: opt.folder,
+                            remoteMailbox: opt.remoteMailbox,
+                            label: opt.label,
+                          });
+                        }}
+                        style={({ pressed }) => [
+                          styles.exportMenuItem,
+                          pressed && !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
+                          opt.isCurrent && { opacity: 0.5 },
+                        ]}
+                      >
+                        <Icon
+                          name={opt.icon}
+                          size={14}
+                          color={opt.color ?? theme.colors.foregroundMuted}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            fontSize: fontSizeSm,
+                            fontWeight: opt.isCurrent ? "600" : "500",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                        {opt.isCurrent ? (
+                          <Icon name="Check" size={12} color={theme.colors.accent} />
+                        ) : null}
+                      </Pressable>
+                    ))}
+                    {customMoveOptions.length > 0 && (
+                      <>
+                        <View
+                          style={[
+                            styles.exportMenuDivider,
+                            { backgroundColor: theme.colors.border },
+                          ]}
+                        />
+                        <Text
+                          style={[
+                            styles.moveGroupLabel,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {t("mail.subscribedFoldersGroup")}
+                        </Text>
+                        {customMoveOptions.map((opt) => (
+                          <Pressable
+                            key={`custom:${opt.remoteMailbox ?? opt.label}`}
+                            accessibilityRole="button"
+                            disabled={opt.isCurrent}
+                            onPress={() => {
+                              if (opt.isCurrent) return;
+                              setMoveMenuOpen(false);
+                              onBatchMoveToFolder({
+                                folder: opt.folder,
+                                remoteMailbox: opt.remoteMailbox,
+                                label: opt.label,
+                              });
+                            }}
+                            style={({ pressed }) => [
+                              styles.exportMenuItem,
+                              pressed &&
+                                !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
+                              opt.isCurrent && { opacity: 0.5 },
+                            ]}
+                          >
+                            <Icon
+                              name={opt.icon}
+                              size={14}
+                              color={opt.color ?? theme.colors.accent}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                fontSize: fontSizeSm,
+                                fontWeight: opt.isCurrent ? "600" : "500",
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {opt.label}
+                            </Text>
+                            {opt.isCurrent ? (
+                              <Icon name="Check" size={12} color={theme.colors.accent} />
+                            ) : null}
+                          </Pressable>
+                        ))}
+                      </>
+                    )}
+                  </ScrollView>
+                </View>
+              )}
+            </View>
+          )}
+
+          {isPermanentDeleteView ? (
+            <>
+              <BatchActionButton
+                icon="RotateCcw"
+                label={isSpam ? t("mail.notSpam") : t("mail.restore")}
+                showLabel={showActionLabels}
+                disabled={busy}
+                theme={theme}
+                onPress={() => (isSpam && onBatchNotSpam ? onBatchNotSpam() : onBatchRestore())}
               />
               {confirmDelete ? (
                 <Pressable
@@ -667,11 +864,14 @@ export function SelectedMessagesPane({
         </View>
       </View>
 
-      {exportMenuOpen && (
+      {anyActionMenuOpen && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("app.cancel")}
-          onPress={() => setExportMenuOpen(false)}
+          onPress={() => {
+            setExportMenuOpen(false);
+            setMoveMenuOpen(false);
+          }}
           style={styles.exportBackdrop}
         />
       )}
@@ -786,6 +986,21 @@ const styles = StyleSheet.create({
   exportMenuDivider: {
     height: StyleSheet.hairlineWidth,
     marginVertical: 2,
+  },
+  moveDropdown: {
+    minWidth: 196,
+  },
+  moveDropdownScroll: {
+    maxHeight: 260,
+  },
+  moveGroupLabel: {
+    fontSize: 10,
+    fontWeight: "700",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
+    paddingHorizontal: 10,
+    paddingTop: 5,
+    paddingBottom: 3,
   },
   primaryDangerBtn: {
     flexDirection: "row",

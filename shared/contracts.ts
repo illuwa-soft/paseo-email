@@ -3,8 +3,25 @@ import { z } from "zod";
 
 export const ReceiveProtocolSchema = z.enum(["imap", "pop3", "none"]);
 export const SecurityModeSchema = z.enum(["tls", "starttls", "none"]);
-export const FolderIdSchema = z.enum(["inbox", "starred", "sent", "drafts", "trash"]);
-export const StoredFolderSchema = z.enum(["inbox", "sent", "drafts", "trash"]);
+export const FolderIdSchema = z.enum([
+  "inbox",
+  "starred",
+  "sent",
+  "drafts",
+  "archive",
+  "spam",
+  "trash",
+  "custom",
+]);
+export const StoredFolderSchema = z.enum([
+  "inbox",
+  "sent",
+  "drafts",
+  "archive",
+  "spam",
+  "trash",
+  "custom",
+]);
 export const LayoutModeSchema = z.enum(["classic", "vertical"]);
 export const MessageListStyleSchema = z.enum(["table", "cards"]);
 export const MailFormatSchema = z.enum(["html", "txt", "eml"]);
@@ -31,9 +48,36 @@ export const FolderCountsSchema = z.object({
   starred: z.number().int().nonnegative(),
   sent: z.number().int().nonnegative(),
   drafts: z.number().int().nonnegative(),
+  archive: z.number().int().nonnegative(),
+  spam: z.number().int().nonnegative(),
   trash: z.number().int().nonnegative(),
 });
 export type FolderCounts = z.infer<typeof FolderCountsSchema>;
+
+export const SubscribedMailboxSchema = z.object({
+  path: z.string().trim().min(1),
+  name: z.string().trim().min(1),
+  delimiter: z.string().optional(),
+});
+export type SubscribedMailbox = z.infer<typeof SubscribedMailboxSchema>;
+
+export const CustomFolderCountSchema = z.object({
+  total: z.number().int().nonnegative(),
+  unread: z.number().int().nonnegative(),
+});
+export type CustomFolderCount = z.infer<typeof CustomFolderCountSchema>;
+
+export const RemoteMailboxInfoSchema = z.object({
+  path: z.string(),
+  name: z.string(),
+  delimiter: z.string().optional(),
+  specialUse: z.string().optional(),
+  selectable: z.boolean(),
+  mappedSystemFolder: StoredFolderSchema.optional(),
+  messages: z.number().int().nonnegative().optional(),
+  unseen: z.number().int().nonnegative().optional(),
+});
+export type RemoteMailboxInfo = z.infer<typeof RemoteMailboxInfoSchema>;
 
 export const EmailAddressSchema = z.object({
   name: z.string().optional(),
@@ -58,10 +102,12 @@ export const AccountPublicSchema = z.object({
   smtpUsername: z.string().optional(),
   allowCustomFromPrefix: z.boolean().default(false),
   recentFromPrefixes: z.array(z.string()).default([]),
+  subscribedMailboxes: z.array(SubscribedMailboxSchema).default([]),
   lastSyncAt: z.string().nullable(),
   lastError: z.string().nullable(),
   unreadCount: z.number().int().nonnegative(),
   folderCounts: FolderCountsSchema.optional(),
+  customFolderCounts: z.record(z.string(), CustomFolderCountSchema).optional(),
   createdAt: z.string(),
 });
 export type AccountPublic = z.infer<typeof AccountPublicSchema>;
@@ -84,6 +130,7 @@ export const AccountInputSchema = z
     username: z.string().trim().optional(),
     smtpUsername: z.string().trim().optional(),
     allowCustomFromPrefix: z.boolean().optional(),
+    subscribedMailboxes: z.array(SubscribedMailboxSchema).optional(),
     skipVerify: z.boolean().optional(),
   })
   .superRefine((val, ctx) => {
@@ -189,6 +236,7 @@ export const listMessagesRpc = defineRpc({
   name: "email.messages.list",
   input: z.object({
     folder: FolderIdSchema,
+    remoteMailbox: z.string().trim().min(1).optional(),
     accountId: SafeAccountIdSchema.nullable().optional(),
     query: z.string().optional(),
     limit: z.number().int().min(1).max(2000).optional(),
@@ -257,6 +305,22 @@ export const deleteAccountRpc = defineRpc({
   }),
 });
 
+export const listAccountMailboxesRpc = defineRpc({
+  name: "email.accounts.mailboxes",
+  input: z.object({
+    accountId: SafeAccountIdSchema.optional(),
+    receiveHost: z.string().trim().optional(),
+    receivePort: z.number().int().min(1).max(65535).optional(),
+    receiveSecurity: SecurityModeSchema.optional(),
+    username: z.string().trim().optional(),
+    password: z.string().optional(),
+    email: z.string().trim().optional(),
+  }),
+  output: z.object({
+    mailboxes: z.array(RemoteMailboxInfoSchema),
+  }),
+});
+
 export const syncAccountsRpc = defineRpc({
   name: "email.sync",
   input: z.object({
@@ -282,6 +346,7 @@ export const updateMessageRpc = defineRpc({
     read: z.boolean().optional(),
     starred: z.boolean().optional(),
     folder: StoredFolderSchema.optional(),
+    targetMailbox: z.string().trim().min(1).optional(),
   }),
   output: z.object({
     message: MessageSummarySchema,
@@ -301,6 +366,16 @@ export const deleteMessageRpc = defineRpc({
 
 export const emptyTrashRpc = defineRpc({
   name: "email.trash.empty",
+  input: z.object({
+    accountId: SafeAccountIdSchema.nullable().optional(),
+  }),
+  output: z.object({
+    deleted: z.number().int().nonnegative(),
+  }),
+});
+
+export const emptySpamRpc = defineRpc({
+  name: "email.spam.empty",
   input: z.object({
     accountId: SafeAccountIdSchema.nullable().optional(),
   }),

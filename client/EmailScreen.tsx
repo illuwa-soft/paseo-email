@@ -12,6 +12,7 @@ import {
   deleteMessageRpc,
   emailEventsSub,
   EmailSettings,
+  emptySpamRpc,
   emptyTrashRpc,
   exportMessageRpc,
   getMessageRpc,
@@ -20,6 +21,7 @@ import {
   syncAccountsRpc,
   updateMessageRpc,
   type AccountPublic,
+  type CustomFolderCount,
   type ExportFormat,
   type FolderCounts,
   type FolderId,
@@ -28,6 +30,8 @@ import {
   type MessageDetail,
   type MessageListStyle,
   type MessageSummary,
+  type StoredFolder,
+  type SubscribedMailbox,
 } from "../shared/contracts";
 import {
   buildForwardSubject,
@@ -43,7 +47,7 @@ import {
 import { AccountModal } from "./AccountModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
 import { useEmailTranslation } from "./i18n";
-import { MailDetail } from "./MailDetail";
+import { MailDetail, type MoveFolderOption } from "./MailDetail";
 import {
   buildSelectionNeighborSnapshot,
   getMessageKey,
@@ -80,7 +84,14 @@ type BatchActionInput =
   | { kind: "read"; messages: MessageSummary[]; read: boolean }
   | { kind: "moveTrash"; messages: MessageSummary[] }
   | { kind: "restore"; messages: MessageSummary[] }
-  | { kind: "deleteForever"; messages: MessageSummary[] };
+  | { kind: "deleteForever"; messages: MessageSummary[] }
+  | {
+      kind: "move";
+      messages: MessageSummary[];
+      targetFolder: StoredFolder;
+      targetMailbox?: string;
+      label: string;
+    };
 
 const messageKey = getMessageKey;
 
@@ -100,8 +111,12 @@ const FOLDERS: readonly FolderDef[] = [
   { id: "starred", icon: "Star", color: "#D97706" },
   { id: "sent", icon: "Send", color: "#059669" },
   { id: "drafts", icon: "FileEdit", color: "#7C3AED" },
+  { id: "archive", icon: "Archive", color: "#0891B2" },
+  { id: "spam", icon: "ShieldAlert", color: "#EA580C" },
   { id: "trash", icon: "Trash2", color: "#6B7280" },
 ];
+
+const SMTP_ONLY_HIDDEN_FOLDERS = new Set<FolderId>(["inbox", "archive", "spam", "custom"]);
 
 const EMPTY_ACCOUNTS: AccountPublic[] = [];
 
@@ -111,6 +126,8 @@ const EMPTY_COUNTS: FolderCounts = {
   starred: 0,
   sent: 0,
   drafts: 0,
+  archive: 0,
+  spam: 0,
   trash: 0,
 };
 
@@ -122,6 +139,8 @@ function badgeForFolder(counts: FolderCounts, id: FolderId): number {
       return counts.starred;
     case "drafts":
       return counts.drafts;
+    case "spam":
+      return counts.spam;
     case "trash":
       return counts.trash;
     default:
@@ -141,6 +160,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const updateMessage = useRpc(updateMessageRpc);
   const deleteMessage = useRpc(deleteMessageRpc);
   const emptyTrash = useRpc(emptyTrashRpc);
+  const emptySpam = useRpc(emptySpamRpc);
   const exportMessage = useRpc(exportMessageRpc);
 
   const settings = useSettings(EmailSettings);
@@ -164,6 +184,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const showUnifiedFolders = accounts.length > 1 && unifiedFoldersEnabled;
 
   const [folder, setFolder] = useState<FolderId>("inbox");
+  const [selectedRemoteMailbox, setSelectedRemoteMailbox] = useState<string | null>(null);
   const [rawSelectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const selectedAccountId = useMemo(
     () =>
@@ -178,6 +199,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [pageLimit, setPageLimit] = useState(100);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [confirmEmptySpam, setConfirmEmptySpam] = useState(false);
   const [selectedMessageRef, setSelectedMessageRef] = useState<MessageRef | null>(null);
   const selectedMessageRefRef = useRef<MessageRef | null>(null);
   selectedMessageRefRef.current = selectedMessageRef;
@@ -186,7 +208,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const recentlyRemovedKeysRef = useRef<Set<string>>(new Set());
   const rawMessagesRef = useRef<MessageSummary[]>([]);
   const visibleMessagesRef = useRef<MessageSummary[]>([]);
-  const viewScopeKey = `${folder}\0${selectedAccountId ?? ""}\0${debouncedSearch}`;
+  const viewScopeKey = `${folder}\0${selectedRemoteMailbox ?? ""}\0${selectedAccountId ?? ""}\0${debouncedSearch}`;
   const viewScopeKeyRef = useRef(viewScopeKey);
   viewScopeKeyRef.current = viewScopeKey;
 
@@ -464,21 +486,23 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   useEffect(() => {
     setPageLimit(100);
-  }, [folder, selectedAccountId, debouncedSearch]);
+  }, [folder, selectedRemoteMailbox, selectedAccountId, debouncedSearch]);
 
   useEffect(() => {
     setConfirmEmptyTrash(false);
+    setConfirmEmptySpam(false);
     setCheckedKeys((prev) => (prev.size > 0 ? new Set() : prev));
     setCompactSelectionView(false);
     setSwipedRowKey(null);
     recentlyRemovedKeysRef.current.clear();
     selectionNeighborsRef.current = null;
-  }, [folder, selectedAccountId, debouncedSearch]);
+  }, [folder, selectedRemoteMailbox, selectedAccountId, debouncedSearch]);
 
   useEffect(() => {
     setSwipedRowKey(null);
   }, [
     folder,
+    selectedRemoteMailbox,
     selectedAccountId,
     searchQuery,
     debouncedSearch,
@@ -494,15 +518,26 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   ]);
 
   const messagesQuery = useQuery({
-    queryKey: [...MESSAGES_KEY, folder, selectedAccountId, debouncedSearch, pageLimit],
+    queryKey: [
+      ...MESSAGES_KEY,
+      folder,
+      selectedRemoteMailbox,
+      selectedAccountId,
+      debouncedSearch,
+      pageLimit,
+    ],
     queryFn: () =>
       fetchMessages({
         folder,
+        remoteMailbox: folder === "custom" ? (selectedRemoteMailbox ?? undefined) : undefined,
         accountId: selectedAccountId,
         query: debouncedSearch.trim() || undefined,
         limit: pageLimit,
       }),
-    enabled: accounts.length > 0 && (accounts.length === 1 || settings.status !== "loading"),
+    enabled:
+      accounts.length > 0 &&
+      (accounts.length === 1 || settings.status !== "loading") &&
+      (folder !== "custom" || Boolean(selectedRemoteMailbox)),
     placeholderData: keepPreviousData,
   });
 
@@ -637,6 +672,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       const targetAccountId = params.accountId;
       closeAllOverlays();
       setFolder("inbox");
+      setSelectedRemoteMailbox(null);
       setSelectedAccountId((prev) =>
         resolveNotificationTargetAccountId({
           accounts: stateQuery.data.accounts,
@@ -736,10 +772,11 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             succeededCount += 1;
             removedKeys.push(messageKey(msg));
           } else if (input.kind === "restore") {
+            const msgAcc = accounts.find((a) => a.id === msg.accountId);
             await updateMessage({
               accountId: msg.accountId,
               id: msg.id,
-              folder: "inbox",
+              folder: msgAcc?.receiveProtocol === "none" ? "sent" : "inbox",
             });
             succeededCount += 1;
             removedKeys.push(messageKey(msg));
@@ -747,6 +784,35 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             await deleteMessage({ accountId: msg.accountId, id: msg.id });
             succeededCount += 1;
             removedKeys.push(messageKey(msg));
+          } else if (input.kind === "move") {
+            if (msg.folder === "drafts") continue;
+            if (
+              msg.folder === input.targetFolder &&
+              (input.targetFolder !== "custom" || msg.remoteMailbox === input.targetMailbox)
+            ) {
+              continue;
+            }
+            const msgAcc = accounts.find((a) => a.id === msg.accountId);
+            if (
+              msgAcc?.receiveProtocol === "none" &&
+              SMTP_ONLY_HIDDEN_FOLDERS.has(input.targetFolder)
+            ) {
+              continue;
+            }
+            await updateMessage({
+              accountId: msg.accountId,
+              id: msg.id,
+              folder: input.targetFolder,
+              targetMailbox: input.targetFolder === "custom" ? input.targetMailbox : undefined,
+            });
+            succeededCount += 1;
+            const staysInCurrentView =
+              sourceFolder === "starred" &&
+              input.targetFolder !== "trash" &&
+              input.targetFolder !== "spam";
+            if (!staysInCurrentView) {
+              removedKeys.push(messageKey(msg));
+            }
           }
         } catch (err) {
           failedCount += 1;
@@ -756,9 +822,16 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         }
       }
 
-      return { originScopeKey, removedKeys, succeededCount, failedCount, firstError };
+      return {
+        originScopeKey,
+        removedKeys,
+        succeededCount,
+        failedCount,
+        firstError,
+        moveLabel: input.kind === "move" ? input.label : null,
+      };
     },
-    onSuccess: ({ originScopeKey, removedKeys, succeededCount, failedCount, firstError }) => {
+    onSuccess: ({ originScopeKey, removedKeys, succeededCount, failedCount, firstError, moveLabel }) => {
       setSwipedRowKey(null);
       if (removedKeys.length > 0) {
         const removedSet = new Set(removedKeys);
@@ -801,6 +874,13 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         } else {
           toast.error(errText || t("mail.batchActionFailed"));
         }
+      } else if (moveLabel && succeededCount > 0) {
+        toast.show(
+          succeededCount === 1
+            ? t("mail.movedToast", { folder: moveLabel })
+            : t("mail.movedBatchToast", { count: succeededCount, folder: moveLabel }),
+          { variant: "success" },
+        );
       }
     },
     onError: (err) => {
@@ -927,6 +1007,23 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     },
   });
 
+  const emptySpamMutation = useMutation({
+    mutationFn: () => emptySpam({ accountId: selectedAccountId }),
+    onSuccess: () => {
+      setConfirmEmptySpam(false);
+      selectionNeighborsRef.current = null;
+      recentlyRemovedKeysRef.current.clear();
+      updateSelectedMessageRef(null);
+      setCheckedKeys(new Set());
+      setCompactSelectionView(false);
+      setSwipedRowKey(null);
+      invalidateAll();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
   const globalCounts = stateQuery.data?.counts ?? EMPTY_COUNTS;
   const activeAccount = useMemo(
     () => (selectedAccountId ? accounts.find((a) => a.id === selectedAccountId) ?? null : null),
@@ -955,18 +1052,35 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   ]);
 
   useEffect(() => {
-    if (folder !== "inbox") return;
     if (accounts.length > 1 && settings.status === "loading") return;
+    if (folder === "custom") {
+      const ownerAccount = activeAccount ?? (accounts.length === 1 ? accounts[0] : null);
+      const stillSubscribed = Boolean(
+        ownerAccount &&
+          ownerAccount.receiveProtocol === "imap" &&
+          selectedRemoteMailbox &&
+          (ownerAccount.subscribedMailboxes ?? []).some((m) => m.path === selectedRemoteMailbox),
+      );
+      if (!stillSubscribed) {
+        setFolder(ownerAccount?.receiveProtocol === "none" ? "sent" : "inbox");
+        setSelectedRemoteMailbox(null);
+        updateSelectedMessageRef(null);
+      }
+      return;
+    }
+    if (!SMTP_ONLY_HIDDEN_FOLDERS.has(folder)) return;
     if (
       activeAccount?.receiveProtocol === "none" ||
       (selectedAccountId === null && allAccountsSmtpOnly)
     ) {
       setFolder("sent");
+      setSelectedRemoteMailbox(null);
       updateSelectedMessageRef(null);
     }
   }, [
     folder,
-    accounts.length,
+    selectedRemoteMailbox,
+    accounts,
     settings.status,
     activeAccount,
     selectedAccountId,
@@ -1327,7 +1441,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       if (batchPendingRef.current) return;
       const key = messageKey(msg);
       const isPermanent =
-        options?.permanent ?? (msg.folder === "trash" || msg.folder === "drafts");
+        options?.permanent ??
+        (msg.folder === "trash" || msg.folder === "spam" || msg.folder === "drafts");
       if (isPermanent && deletePendingRef.current) return;
       if (!beginRowAction(key)) return;
       setSwipedRowKey((curr) => (curr === key ? null : curr));
@@ -1395,6 +1510,79 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       endRowAction,
       mutateDeleteMessageAsync,
       mutateUpdateMessageAsync,
+    ],
+  );
+
+  const handleMoveMessage = useCallback(
+    (
+      msg: Pick<MessageSummary, "accountId" | "id" | "folder" | "remoteMailbox">,
+      target: { folder: StoredFolder; remoteMailbox?: string; label: string },
+    ) => {
+      if (batchPendingRef.current) return;
+      if (msg.folder === "drafts") return;
+      if (
+        msg.folder === target.folder &&
+        (target.folder !== "custom" || msg.remoteMailbox === target.remoteMailbox)
+      ) {
+        return;
+      }
+      const key = messageKey(msg);
+      if (!beginRowAction(key)) return;
+      setSwipedRowKey((curr) => (curr === key ? null : curr));
+
+      const staysInCurrentView =
+        folder === "starred" && target.folder !== "trash" && target.folder !== "spam";
+      const movedRef: MessageRef = { accountId: msg.accountId, id: msg.id };
+      const originScopeKey = viewScopeKeyRef.current;
+      const clickSnapshot =
+        buildSelectionNeighborSnapshot(visibleMessagesRef.current, movedRef) ??
+        (selectionNeighborsRef.current?.key === key ? selectionNeighborsRef.current : null);
+      if (!staysInCurrentView) {
+        inFlightDeleteKeysRef.current.add(key);
+      }
+
+      void mutateUpdateMessageAsync({
+        accountId: msg.accountId,
+        id: msg.id,
+        folder: target.folder,
+        targetMailbox: target.folder === "custom" ? target.remoteMailbox : undefined,
+      })
+        .then(() => {
+          inFlightDeleteKeysRef.current.delete(key);
+          if (!mountedRef.current) return;
+          toast.show(t("mail.movedToast", { folder: target.label }), { variant: "success" });
+          if (!staysInCurrentView) {
+            if (
+              viewScopeKeyRef.current === originScopeKey &&
+              rawMessagesRef.current.some((item) => messageKey(item) === key)
+            ) {
+              recentlyRemovedKeysRef.current.add(key);
+            }
+            setCheckedKeys((prev) => {
+              if (!prev.has(key)) return prev;
+              const next = new Set(prev);
+              next.delete(key);
+              return next;
+            });
+            advanceSelectionAfterDelete(movedRef, originScopeKey, clickSnapshot);
+          }
+        })
+        .catch(() => {
+          inFlightDeleteKeysRef.current.delete(key);
+          recentlyRemovedKeysRef.current.delete(key);
+        })
+        .finally(() => {
+          endRowAction(key);
+        });
+    },
+    [
+      advanceSelectionAfterDelete,
+      beginRowAction,
+      endRowAction,
+      folder,
+      mutateUpdateMessageAsync,
+      t,
+      toast,
     ],
   );
 
@@ -1539,7 +1727,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     [openComposeModal],
   );
 
-  const folderLabel = (id: FolderId): string => {
+  const folderLabel = (id: FolderId, remoteMailbox?: string | null): string => {
     switch (id) {
       case "inbox":
         return t("folders.inbox");
@@ -1549,9 +1737,82 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         return t("folders.sent");
       case "drafts":
         return t("folders.drafts");
+      case "archive":
+        return t("folders.archive");
+      case "spam":
+        return t("folders.spam");
       case "trash":
         return t("folders.trash");
+      case "custom": {
+        const owner = activeAccount ?? (accounts.length === 1 ? accounts[0] : null);
+        const matched = owner?.subscribedMailboxes?.find((m) => m.path === remoteMailbox);
+        return matched?.name ?? remoteMailbox ?? t("mail.subscribedFoldersGroup");
+      }
     }
+  };
+
+  const buildMoveOptions = (
+    account: AccountPublic | null,
+    current?: { folder: StoredFolder; remoteMailbox?: string },
+    allowIncoming = true,
+  ): MoveFolderOption[] => {
+    const isSmtpOnly = account ? account.receiveProtocol === "none" : !allowIncoming;
+    const options: MoveFolderOption[] = [];
+    if (isSmtpOnly) {
+      options.push({
+        folder: "sent",
+        label: t("folders.sent"),
+        icon: "Send",
+        color: "#059669",
+        isCurrent: current?.folder === "sent",
+      });
+    } else {
+      options.push(
+        {
+          folder: "inbox",
+          label: t("folders.inbox"),
+          icon: "Inbox",
+          color: "#0A84FF",
+          isCurrent: current?.folder === "inbox",
+        },
+        {
+          folder: "archive",
+          label: t("folders.archive"),
+          icon: "Archive",
+          color: "#0891B2",
+          isCurrent: current?.folder === "archive",
+        },
+        {
+          folder: "spam",
+          label: t("folders.spam"),
+          icon: "ShieldAlert",
+          color: "#EA580C",
+          isCurrent: current?.folder === "spam",
+        },
+      );
+    }
+    options.push({
+      folder: "trash",
+      label: t("folders.trash"),
+      icon: "Trash2",
+      color: "#6B7280",
+      isCurrent: current?.folder === "trash",
+    });
+
+    if (account && account.receiveProtocol === "imap") {
+      for (const sub of account.subscribedMailboxes ?? []) {
+        options.push({
+          folder: "custom",
+          remoteMailbox: sub.path,
+          label: sub.name,
+          icon: "Folder",
+          color: theme.colors.accent,
+          isCustom: true,
+          isCurrent: current?.folder === "custom" && current.remoteMailbox === sub.path,
+        });
+      }
+    }
+    return options;
   };
 
   const sortFieldLabel = (field: SortField): string => {
@@ -1569,7 +1830,10 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     }
   };
 
-  const activeFolderDef = FOLDERS.find((f) => f.id === folder) ?? FOLDERS[0];
+  const activeFolderDef: FolderDef =
+    folder === "custom"
+      ? { id: "custom", icon: "Folder", color: theme.colors.accent }
+      : (FOLDERS.find((f) => f.id === folder) ?? FOLDERS[0]);
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const fontSizeBase = theme.fontSize?.base ?? 14;
 
@@ -1629,6 +1893,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         accessibilityRole="button"
         onPress={() => {
           setFolder(item.id);
+          setSelectedRemoteMailbox(null);
           setSelectedAccountId(accounts.length === 1 ? null : targetAccountId);
           updateSelectedMessageRef(null);
           if (layout.compact) setCompactDrawerOpen(false);
@@ -1679,6 +1944,80 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                 fontSize: 10,
                 fontWeight: "700",
                 color: hasUnread ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+              }}
+            >
+              {badge}
+            </Text>
+          </View>
+        )}
+      </Pressable>
+    );
+  };
+
+  const renderCustomFolderTreeRow = (
+    targetAccountId: string,
+    sub: SubscribedMailbox,
+    counts: CustomFolderCount | undefined,
+    inDrawer = false,
+  ) => {
+    const active =
+      folder === "custom" &&
+      selectedRemoteMailbox === sub.path &&
+      (accounts.length === 1 ? true : selectedAccountId === targetAccountId);
+    const badge = counts?.unread ?? 0;
+    const hasUnread = badge > 0;
+
+    return (
+      <Pressable
+        key={`${targetAccountId}:custom:${sub.path}`}
+        accessibilityRole="button"
+        onPress={() => {
+          setFolder("custom");
+          setSelectedRemoteMailbox(sub.path);
+          setSelectedAccountId(accounts.length === 1 ? null : targetAccountId);
+          updateSelectedMessageRef(null);
+          if (layout.compact) setCompactDrawerOpen(false);
+        }}
+        style={[
+          styles.treeRow,
+          inDrawer && styles.treeRowDrawer,
+          styles.treeRowIndented,
+          active && {
+            backgroundColor: theme.colors.surface2,
+            borderLeftColor: theme.colors.accent,
+          },
+        ]}
+      >
+        <Icon
+          name="Folder"
+          size={14}
+          color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+        />
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            fontSize: fontSizeSm + 1,
+            fontWeight: hasUnread || active ? "700" : "400",
+            color: theme.colors.foreground,
+          }}
+        >
+          {sub.name}
+        </Text>
+        {badge > 0 && (
+          <View
+            style={[
+              styles.countBadge,
+              {
+                backgroundColor: theme.colors.accent,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                fontSize: 10,
+                fontWeight: "700",
+                color: theme.colors.accentForeground,
               }}
             >
               {badge}
@@ -1767,7 +2106,10 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             </Pressable>
 
             {unifiedExpanded &&
-              (allAccountsSmtpOnly ? FOLDERS.filter((f) => f.id !== "inbox") : FOLDERS).map((item) =>
+              (allAccountsSmtpOnly
+                ? FOLDERS.filter((f) => !SMTP_ONLY_HIDDEN_FOLDERS.has(f.id))
+                : FOLDERS
+              ).map((item) =>
                 renderFolderTreeRow(item, null, badgeForFolder(globalCounts, item.id), true, inDrawer),
               )}
           </View>
@@ -1778,8 +2120,10 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           const isCollapsed = Boolean(collapsedAccountIds[acc.id]);
           const isSmtpOnly = acc.receiveProtocol === "none";
           const accountFolders = isSmtpOnly
-            ? FOLDERS.filter((f) => f.id !== "inbox")
+            ? FOLDERS.filter((f) => !SMTP_ONLY_HIDDEN_FOLDERS.has(f.id))
             : FOLDERS;
+          const subscribedFolders =
+            acc.receiveProtocol === "imap" ? (acc.subscribedMailboxes ?? []) : [];
           const accCounts = acc.folderCounts ?? {
             ...EMPTY_COUNTS,
             inboxUnread: acc.unreadCount,
@@ -1873,10 +2217,16 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                 </Pressable>
               </Pressable>
 
-              {!isCollapsed &&
-                accountFolders.map((item) =>
-                  renderFolderTreeRow(item, acc.id, badgeForFolder(accCounts, item.id), true, inDrawer),
-                )}
+              {!isCollapsed && (
+                <>
+                  {accountFolders.map((item) =>
+                    renderFolderTreeRow(item, acc.id, badgeForFolder(accCounts, item.id), true, inDrawer),
+                  )}
+                  {subscribedFolders.map((sub) =>
+                    renderCustomFolderTreeRow(acc.id, sub, acc.customFolderCounts?.[sub.path], inDrawer),
+                  )}
+                </>
+              )}
             </View>
           );
         })}
@@ -2438,7 +2788,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                       color: theme.colors.foreground,
                     }}
                   >
-                    {folderLabel(folder)}
+                    {folderLabel(folder, selectedRemoteMailbox)}
                   </Text>
                   {activeAccount && accounts.length > 1 && (
                     <Text
@@ -2537,6 +2887,51 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                     }}
                   >
                     {confirmEmptyTrash ? t("app.confirmEmpty") : t("app.emptyTrash")}
+                  </Text>
+                </Pressable>
+              )}
+
+              {folder === "spam" && rawMessages.length > 0 && (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={emptySpamMutation.isPending}
+                  onPress={() => {
+                    if (!confirmEmptySpam) {
+                      setConfirmEmptySpam(true);
+                      return;
+                    }
+                    emptySpamMutation.mutate();
+                  }}
+                  style={[
+                    styles.smallTbBtn,
+                    {
+                      backgroundColor: confirmEmptySpam
+                        ? theme.colors.statusDanger
+                        : theme.colors.surface0,
+                      borderColor: confirmEmptySpam
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                      opacity: emptySpamMutation.isPending ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Trash2"
+                    size={12}
+                    color={
+                      confirmEmptySpam ? theme.colors.accentForeground : theme.colors.statusDanger
+                    }
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color: confirmEmptySpam
+                        ? theme.colors.accentForeground
+                        : theme.colors.statusDanger,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {confirmEmptySpam ? t("app.confirmEmpty") : t("app.emptySpam")}
                   </Text>
                 </Pressable>
               )}
@@ -3037,6 +3432,29 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       );
     };
 
+    const checkedNonDrafts = checkedMessages.filter((m) => m.folder !== "drafts");
+    const checkedAccountIds = Array.from(new Set(checkedNonDrafts.map((m) => m.accountId)));
+    const singleCheckedAccount =
+      checkedAccountIds.length === 1
+        ? (accounts.find((a) => a.id === checkedAccountIds[0]) ?? null)
+        : null;
+    const allowBatchIncomingActions = checkedNonDrafts.some((m) => {
+      const acc = accounts.find((a) => a.id === m.accountId);
+      return acc ? acc.receiveProtocol !== "none" : true;
+    });
+    const batchCurrentFolder =
+      folder !== "starred"
+        ? {
+            folder: folder as StoredFolder,
+            remoteMailbox: folder === "custom" ? (selectedRemoteMailbox ?? undefined) : undefined,
+          }
+        : undefined;
+    const batchMoveOptions = buildMoveOptions(
+      singleCheckedAccount,
+      batchCurrentFolder,
+      allowBatchIncomingActions,
+    );
+
     const selectedPaneView = (
       <SelectedMessagesPane
         messages={checkedMessages}
@@ -3069,6 +3487,41 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         onBatchDeleteForever={() =>
           batchMutation.mutate({ kind: "deleteForever", messages: checkedMessages })
         }
+        onBatchArchive={() =>
+          batchMutation.mutate({
+            kind: "move",
+            messages: checkedMessages,
+            targetFolder: "archive",
+            label: t("folders.archive"),
+          })
+        }
+        onBatchMarkSpam={() =>
+          batchMutation.mutate({
+            kind: "move",
+            messages: checkedMessages,
+            targetFolder: "spam",
+            label: t("folders.spam"),
+          })
+        }
+        onBatchNotSpam={() =>
+          batchMutation.mutate({
+            kind: "move",
+            messages: checkedMessages,
+            targetFolder: "inbox",
+            label: t("folders.inbox"),
+          })
+        }
+        moveOptions={batchMoveOptions}
+        onBatchMoveToFolder={(target) =>
+          batchMutation.mutate({
+            kind: "move",
+            messages: checkedMessages,
+            targetFolder: target.folder,
+            targetMailbox: target.remoteMailbox,
+            label: target.label,
+          })
+        }
+        allowIncomingFolderActions={allowBatchIncomingActions}
         onBatchExport={(format) =>
           batchExportMutation.mutate({ messages: checkedMessages, format })
         }
@@ -3080,9 +3533,20 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       deleteMutation.isPending ||
       Boolean(selectedMessageRef && pendingRowKeys.has(messageKey(selectedMessageRef)));
 
+    const detailMessage = detailQuery.data?.message ?? null;
+    const detailAccount = detailMessage
+      ? (accounts.find((a) => a.id === detailMessage.accountId) ?? null)
+      : null;
+    const detailMoveOptions = detailMessage
+      ? buildMoveOptions(detailAccount, {
+          folder: detailMessage.folder,
+          remoteMailbox: detailMessage.remoteMailbox,
+        })
+      : [];
+
     const detailView = (
       <MailDetail
-        message={detailQuery.data?.message ?? null}
+        message={detailMessage}
         loading={detailQuery.isLoading}
         error={
           detailQuery.error instanceof Error
@@ -3110,10 +3574,26 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
           updateMutation.mutate({ accountId: msg.accountId, id: msg.id, read: !msg.read })
         }
         onMoveTrash={(msg) => handleDeleteMessage(msg, { permanent: false })}
-        onRestore={(msg) => {
-          updateMutation.mutate({ accountId: msg.accountId, id: msg.id, folder: "inbox" });
-          updateSelectedMessageRef(null);
-        }}
+        onRestore={(msg) =>
+          handleMoveMessage(
+            msg,
+            detailAccount?.receiveProtocol === "none"
+              ? { folder: "sent", label: t("folders.sent") }
+              : { folder: "inbox", label: t("folders.inbox") },
+          )
+        }
+        onArchive={(msg) =>
+          handleMoveMessage(msg, { folder: "archive", label: t("folders.archive") })
+        }
+        onMarkSpam={(msg) =>
+          handleMoveMessage(msg, { folder: "spam", label: t("folders.spam") })
+        }
+        onNotSpam={(msg) =>
+          handleMoveMessage(msg, { folder: "inbox", label: t("folders.inbox") })
+        }
+        moveOptions={detailMoveOptions}
+        onMoveToFolder={handleMoveMessage}
+        isSmtpOnlyAccount={detailAccount?.receiveProtocol === "none"}
         onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}
       />
     );

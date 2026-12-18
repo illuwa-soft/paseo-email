@@ -1,5 +1,11 @@
 import { ImapFlow, type ListResponse, type MessageEnvelopeObject } from "imapflow";
-import type { EmailAddress, MessageSummary, SecurityMode, StoredFolder } from "../shared/contracts";
+import type {
+  EmailAddress,
+  MessageSummary,
+  RemoteMailboxInfo,
+  SecurityMode,
+  StoredFolder,
+} from "../shared/contracts";
 import { parseRawEmail, type ParsedEmailResult } from "./mime";
 
 export interface ImapConfig {
@@ -61,6 +67,23 @@ export const SENT_FALLBACK_NAMES: readonly string[] = [
   "[Gmail]/Sent Mail",
 ];
 
+export const ARCHIVE_FALLBACK_NAMES: readonly string[] = [
+  "Archive",
+  "Archives",
+  "归档",
+  "已归档",
+];
+
+export const SPAM_FALLBACK_NAMES: readonly string[] = [
+  "Spam",
+  "Junk",
+  "Junk E-mail",
+  "Junk Mail",
+  "Bulk Mail",
+  "垃圾邮件",
+  "[Gmail]/Spam",
+];
+
 export const TRASH_FALLBACK_NAMES: readonly string[] = [
   "Trash",
   "Deleted Messages",
@@ -70,6 +93,8 @@ export const TRASH_FALLBACK_NAMES: readonly string[] = [
   "废纸篓",
   "[Gmail]/Trash",
 ];
+
+export type ImapMoveTarget = "inbox" | "archive" | "spam" | "trash" | { mailbox: string };
 
 const MAX_INLINE_DOWNLOAD_BYTES = 12 * 1024 * 1024;
 
@@ -176,22 +201,135 @@ function createImapClient(config: ImapConfig): ImapFlow {
   });
 }
 
+function isMailboxSelectable(mailbox: ListResponse): boolean {
+  if (!mailbox.flags) return true;
+  for (const flag of mailbox.flags) {
+    const lower = flag.toLowerCase();
+    if (lower === "\\noselect" || lower === "\\nonexistent") {
+      return false;
+    }
+  }
+  return true;
+}
+
 function findMailboxBySpecialUse(
   list: ListResponse[],
   specialUse: string,
   fallbackNames: readonly string[],
+  excludedPaths?: ReadonlySet<string>,
 ): string | null {
-  const bySpecialUse = list.find((m) => m.specialUse === specialUse);
+  const isAllowed = (m: ListResponse) =>
+    isMailboxSelectable(m) &&
+    m.path.toUpperCase() !== "INBOX" &&
+    (!excludedPaths || !excludedPaths.has(m.path));
+
+  const bySpecialUse = list.find((m) => isAllowed(m) && m.specialUse === specialUse);
   if (bySpecialUse) return bySpecialUse.path;
 
   for (const name of fallbackNames) {
     const lower = name.toLowerCase();
     const match = list.find(
-      (m) => m.name.toLowerCase() === lower || m.path.toLowerCase() === lower,
+      (m) =>
+        isAllowed(m) &&
+        (m.name.toLowerCase() === lower || m.path.toLowerCase() === lower),
     );
     if (match) return match.path;
   }
   return null;
+}
+
+export interface ResolvedSystemMailboxes {
+  sent: string | null;
+  archive: string | null;
+  spam: string | null;
+  trash: string | null;
+  pathToFolder: Map<string, StoredFolder>;
+}
+
+export function resolveSystemMailboxes(list: ListResponse[]): ResolvedSystemMailboxes {
+  const used = new Set<string>();
+  const pathToFolder = new Map<string, StoredFolder>();
+
+  const inbox = list.find((m) => m.path.toUpperCase() === "INBOX");
+  if (inbox) {
+    used.add(inbox.path);
+    pathToFolder.set(inbox.path, "inbox");
+  } else {
+    used.add("INBOX");
+    pathToFolder.set("INBOX", "inbox");
+  }
+
+  const sent = findMailboxBySpecialUse(list, "\\Sent", SENT_FALLBACK_NAMES, used);
+  if (sent) {
+    used.add(sent);
+    pathToFolder.set(sent, "sent");
+  }
+
+  const archive = findMailboxBySpecialUse(list, "\\Archive", ARCHIVE_FALLBACK_NAMES, used);
+  if (archive) {
+    used.add(archive);
+    pathToFolder.set(archive, "archive");
+  }
+
+  const spam = findMailboxBySpecialUse(list, "\\Junk", SPAM_FALLBACK_NAMES, used);
+  if (spam) {
+    used.add(spam);
+    pathToFolder.set(spam, "spam");
+  }
+
+  const trash = findMailboxBySpecialUse(list, "\\Trash", TRASH_FALLBACK_NAMES, used);
+  if (trash) {
+    used.add(trash);
+    pathToFolder.set(trash, "trash");
+  }
+
+  return { sent, archive, spam, trash, pathToFolder };
+}
+
+export async function listImapMailboxes(config: ImapConfig): Promise<RemoteMailboxInfo[]> {
+  const client = createImapClient(config);
+  client.on("error", () => {});
+  await client.connect();
+  try {
+    let mailboxes: ListResponse[];
+    try {
+      mailboxes = await client.list({ statusQuery: { messages: true, unseen: true } });
+    } catch {
+      mailboxes = await client.list();
+    }
+
+    const resolved = resolveSystemMailboxes(mailboxes);
+    const items: RemoteMailboxInfo[] = mailboxes.map((m) => {
+      const mapped =
+        m.path.toUpperCase() === "INBOX" ? "inbox" : resolved.pathToFolder.get(m.path);
+      return {
+        path: m.path,
+        name: m.name || m.path,
+        delimiter: m.delimiter || undefined,
+        specialUse: m.specialUse || undefined,
+        selectable: isMailboxSelectable(m),
+        mappedSystemFolder: mapped,
+        messages:
+          typeof m.status?.messages === "number" && Number.isFinite(m.status.messages)
+            ? Math.max(0, Math.floor(m.status.messages))
+            : undefined,
+        unseen:
+          typeof m.status?.unseen === "number" && Number.isFinite(m.status.unseen)
+            ? Math.max(0, Math.floor(m.status.unseen))
+            : undefined,
+      };
+    });
+
+    items.sort((a, b) => {
+      if (a.path.toUpperCase() === "INBOX") return -1;
+      if (b.path.toUpperCase() === "INBOX") return 1;
+      return a.path.localeCompare(b.path, undefined, { sensitivity: "base" });
+    });
+
+    return items;
+  } finally {
+    await client.logout().catch(() => client.close());
+  }
 }
 
 export async function testImapConnection(config: ImapConfig): Promise<void> {
@@ -210,7 +348,15 @@ export async function syncImapAccount(
   accountId: string,
   config: ImapConfig,
   knownUidsByMailbox: Map<string, Set<string>>,
-  limits: { inbox?: number; sent?: number; trash?: number } = {},
+  limits: {
+    inbox?: number;
+    sent?: number;
+    archive?: number;
+    spam?: number;
+    trash?: number;
+    custom?: number;
+  } = {},
+  subscribedMailboxes: readonly string[] = [],
 ): Promise<ImapSyncResult> {
   const client = createImapClient(config);
   client.on("error", () => {});
@@ -222,17 +368,46 @@ export async function syncImapAccount(
 
   try {
     const mailboxes = await client.list();
-    const sentPath = findMailboxBySpecialUse(mailboxes, "\\Sent", SENT_FALLBACK_NAMES);
-    const trashPath = findMailboxBySpecialUse(mailboxes, "\\Trash", TRASH_FALLBACK_NAMES);
+    const resolved = resolveSystemMailboxes(mailboxes);
+    const seenPaths = new Set<string>(["INBOX"]);
 
     const targets: Array<{ path: string; folder: StoredFolder; max: number }> = [
       { path: "INBOX", folder: "inbox", max: limits.inbox ?? 50 },
     ];
-    if (sentPath && sentPath !== "INBOX") {
-      targets.push({ path: sentPath, folder: "sent", max: limits.sent ?? 25 });
+    if (resolved.sent) {
+      seenPaths.add(resolved.sent);
+      targets.push({ path: resolved.sent, folder: "sent", max: limits.sent ?? 25 });
     }
-    if (trashPath && trashPath !== "INBOX" && trashPath !== sentPath) {
-      targets.push({ path: trashPath, folder: "trash", max: limits.trash ?? 20 });
+    if (resolved.archive) {
+      seenPaths.add(resolved.archive);
+      targets.push({ path: resolved.archive, folder: "archive", max: limits.archive ?? 25 });
+    }
+    if (resolved.spam) {
+      seenPaths.add(resolved.spam);
+      targets.push({ path: resolved.spam, folder: "spam", max: limits.spam ?? 20 });
+    }
+    if (resolved.trash) {
+      seenPaths.add(resolved.trash);
+      targets.push({ path: resolved.trash, folder: "trash", max: limits.trash ?? 20 });
+    }
+
+    const selectableByPath = new Map<string, ListResponse>();
+    for (const m of mailboxes) {
+      if (isMailboxSelectable(m)) {
+        selectableByPath.set(m.path, m);
+      }
+    }
+
+    for (const rawPath of subscribedMailboxes) {
+      const subPath = rawPath.trim();
+      if (!subPath || subPath.toUpperCase() === "INBOX" || seenPaths.has(subPath)) {
+        continue;
+      }
+      if (!selectableByPath.has(subPath)) {
+        continue;
+      }
+      seenPaths.add(subPath);
+      targets.push({ path: subPath, folder: "custom", max: limits.custom ?? 25 });
     }
 
     for (const target of targets) {
@@ -476,7 +651,7 @@ export async function moveImapMessage(
   config: ImapConfig,
   fromMailbox: string,
   uid: string,
-  targetFolder: "inbox" | "trash",
+  target: ImapMoveTarget,
 ): Promise<ImapMoveResult | null> {
   const numericUid = parsePositiveUid(uid);
   if (numericUid === null) return null;
@@ -485,10 +660,17 @@ export async function moveImapMessage(
   client.on("error", () => {});
   await client.connect();
   try {
-    let targetPath: string | null = targetFolder === "inbox" ? "INBOX" : null;
-    if (targetFolder === "trash") {
+    let targetPath: string | null = null;
+    if (typeof target === "object") {
+      targetPath = target.mailbox.trim() || null;
+    } else if (target === "inbox") {
+      targetPath = "INBOX";
+    } else {
       const mailboxes = await client.list();
-      targetPath = findMailboxBySpecialUse(mailboxes, "\\Trash", TRASH_FALLBACK_NAMES);
+      const resolved = resolveSystemMailboxes(mailboxes);
+      if (target === "archive") targetPath = resolved.archive;
+      else if (target === "spam") targetPath = resolved.spam;
+      else if (target === "trash") targetPath = resolved.trash;
     }
     if (!targetPath || targetPath === fromMailbox) return null;
 
@@ -561,18 +743,22 @@ export async function deleteImapMessagePermanently(
   await deleteImapMessagesBatch(config, mailbox, [uid]);
 }
 
-export async function emptyImapTrashMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
+async function emptyImapSpecialMailbox(
+  config: ImapConfig,
+  folder: "trash" | "spam",
+): Promise<ImapEmptyTrashResult> {
   const client = createImapClient(config);
   client.on("error", () => {});
   await client.connect();
   try {
     const mailboxes = await client.list();
-    const trashPath = findMailboxBySpecialUse(mailboxes, "\\Trash", TRASH_FALLBACK_NAMES);
-    if (!trashPath || trashPath.toUpperCase() === "INBOX") {
+    const resolved = resolveSystemMailboxes(mailboxes);
+    const targetPath = folder === "trash" ? resolved.trash : resolved.spam;
+    if (!targetPath || targetPath.toUpperCase() === "INBOX") {
       return { mailbox: null, deletedCount: 0 };
     }
 
-    const lock = await client.getMailboxLock(trashPath);
+    const lock = await client.getMailboxLock(targetPath);
     try {
       const mailboxInfo = client.mailbox;
       const exists =
@@ -580,19 +766,27 @@ export async function emptyImapTrashMailbox(config: ImapConfig): Promise<ImapEmp
           ? mailboxInfo.exists
           : 0;
       if (exists <= 0) {
-        return { mailbox: trashPath, deletedCount: 0 };
+        return { mailbox: targetPath, deletedCount: 0 };
       }
 
       const deleted = await client.messageDelete("1:*");
       if (!deleted) {
-        throw new Error(`Failed to empty IMAP trash mailbox "${trashPath}"`);
+        throw new Error(`Failed to empty IMAP ${folder} mailbox "${targetPath}"`);
       }
 
-      return { mailbox: trashPath, deletedCount: exists };
+      return { mailbox: targetPath, deletedCount: exists };
     } finally {
       lock.release();
     }
   } finally {
     await client.logout().catch(() => client.close());
   }
+}
+
+export async function emptyImapTrashMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
+  return emptyImapSpecialMailbox(config, "trash");
+}
+
+export async function emptyImapSpamMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
+  return emptyImapSpecialMailbox(config, "spam");
 }

@@ -38,6 +38,7 @@ import {
   deleteImapMessagesBatch,
   emptyImapTrashMailbox,
   extractEnvelopeReplyTo,
+  resolveSystemMailboxes,
   type ImapConfig,
 } from "../server/imap";
 import { parseRawEmail, sanitizeEmailHtml } from "../server/mime";
@@ -1896,6 +1897,8 @@ test("EmailStorage.computeCountsAndAccounts populates per-account folderCounts a
       starred: 2,
       sent: 1,
       drafts: 1,
+      archive: 0,
+      spam: 0,
       trash: 1,
     });
 
@@ -1906,6 +1909,8 @@ test("EmailStorage.computeCountsAndAccounts populates per-account folderCounts a
       starred: 2,
       sent: 2,
       drafts: 1,
+      archive: 0,
+      spam: 0,
       trash: 2,
     });
 
@@ -1915,6 +1920,8 @@ test("EmailStorage.computeCountsAndAccounts populates per-account folderCounts a
       starred: accA.folderCounts.starred + accB.folderCounts.starred,
       sent: accA.folderCounts.sent + accB.folderCounts.sent,
       drafts: accA.folderCounts.drafts + accB.folderCounts.drafts,
+      archive: accA.folderCounts.archive + accB.folderCounts.archive,
+      spam: accA.folderCounts.spam + accB.folderCounts.spam,
       trash: accA.folderCounts.trash + accB.folderCounts.trash,
     });
     assert.deepEqual(counts, {
@@ -1923,6 +1930,8 @@ test("EmailStorage.computeCountsAndAccounts populates per-account folderCounts a
       starred: 4,
       sent: 3,
       drafts: 2,
+      archive: 0,
+      spam: 0,
       trash: 3,
     });
   } finally {
@@ -4511,6 +4520,8 @@ test("SMTP-only accounts ignore legacy inbox messages in counts and inbox querie
       starred: 1,
       sent: 1,
       drafts: 1,
+      archive: 0,
+      spam: 0,
       trash: 0,
     });
     assert.equal(stateAcc2.folderCounts?.inboxTotal, 2);
@@ -4521,6 +4532,8 @@ test("SMTP-only accounts ignore legacy inbox messages in counts and inbox querie
       starred: 1,
       sent: 1,
       drafts: 1,
+      archive: 0,
+      spam: 0,
       trash: 0,
     });
 
@@ -4544,6 +4557,8 @@ test("SMTP-only accounts ignore legacy inbox messages in counts and inbox querie
       starred: 1,
       sent: 1,
       drafts: 1,
+      archive: 0,
+      spam: 0,
       trash: 0,
     });
 
@@ -4574,9 +4589,9 @@ test("SMTP-only folder landing/starred entry, AccountModal prefix switch preserv
   assert.ok(
     emailScreenSrc.includes('accounts.length > 0 && accounts.every((a) => a.receiveProtocol === "none")'),
   );
-  assert.ok(emailScreenSrc.includes('FOLDERS.filter((f) => f.id !== "inbox")'));
+  assert.ok(emailScreenSrc.includes("FOLDERS.filter((f) => !SMTP_ONLY_HIDDEN_FOLDERS.has(f.id))"));
   assert.ok(!emailScreenSrc.includes('f.id === "sent" || f.id === "drafts" || f.id === "trash"'));
-  assert.ok(emailScreenSrc.includes('if (folder !== "inbox") return;'));
+  assert.ok(emailScreenSrc.includes("if (!SMTP_ONLY_HIDDEN_FOLDERS.has(folder)) return;"));
   assert.ok(emailScreenSrc.includes('activeAccount?.receiveProtocol === "none"'));
   assert.ok(emailScreenSrc.includes("selectedAccountId === null && allAccountsSmtpOnly"));
   assert.ok(emailScreenSrc.includes('setFolder("sent")'));
@@ -7235,4 +7250,977 @@ test("EmailService awaits in-flight IMAP move-to-trash before deleteMessagePerma
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("resolveSystemMailboxes maps Archive/Spam/Sent/Trash, skips Noselect, and leaves Gmail All Mail unmapped", () => {
+  const fakeList = [
+    { path: "INBOX", name: "INBOX", flags: new Set<string>() },
+    { path: "[Gmail]", name: "[Gmail]", flags: new Set(["\\Noselect"]) },
+    { path: "[Gmail]/All Mail", name: "All Mail", specialUse: "\\All", flags: new Set<string>() },
+    { path: "[Gmail]/Sent Mail", name: "Sent Mail", specialUse: "\\Sent", flags: new Set<string>() },
+    { path: "[Gmail]/Spam", name: "Spam", specialUse: "\\Junk", flags: new Set<string>() },
+    { path: "[Gmail]/Trash", name: "Trash", specialUse: "\\Trash", flags: new Set<string>() },
+    { path: "Archive", name: "Archive", flags: new Set(["\\Noselect"]) },
+    { path: "Work/Receipts", name: "Receipts", delimiter: "/", flags: new Set<string>() },
+  ] as unknown as Parameters<typeof resolveSystemMailboxes>[0];
+
+  const resolved = resolveSystemMailboxes(fakeList);
+  assert.equal(resolved.sent, "[Gmail]/Sent Mail");
+  assert.equal(resolved.spam, "[Gmail]/Spam");
+  assert.equal(resolved.trash, "[Gmail]/Trash");
+  assert.equal(resolved.archive, null, "Must skip \\Noselect Archive and must not map [Gmail]/All Mail as Archive");
+  assert.equal(resolved.pathToFolder.get("[Gmail]/All Mail"), undefined);
+  assert.equal(resolved.pathToFolder.get("Work/Receipts"), undefined);
+
+  const fallbackList = [
+    { path: "INBOX", name: "INBOX", flags: new Set<string>() },
+    { path: "已归档", name: "已归档", flags: new Set<string>() },
+    { path: "垃圾邮件", name: "垃圾邮件", flags: new Set<string>() },
+    { path: "已发送", name: "已发送", flags: new Set<string>() },
+    { path: "已删除", name: "已删除", flags: new Set<string>() },
+  ] as unknown as Parameters<typeof resolveSystemMailboxes>[0];
+  const resolvedZh = resolveSystemMailboxes(fallbackList);
+  assert.equal(resolvedZh.archive, "已归档");
+  assert.equal(resolvedZh.spam, "垃圾邮件");
+  assert.equal(resolvedZh.sent, "已发送");
+  assert.equal(resolvedZh.trash, "已删除");
+});
+
+test("EmailStorage tracks Archive, Spam, and subscribed custom folders while excluding Spam from Starred", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-folders-"));
+  try {
+    const storage = new EmailStorage(dataDir);
+    await storage.saveAccount({
+      ...makeStoredAccountInput("acc-sub"),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [
+        { path: "Work/Projects", name: "Projects", delimiter: "/" },
+        { path: "Receipts", name: "Receipts", delimiter: "/" },
+      ],
+    });
+
+    await storage.mutateAccountIndex("acc-sub", (idx) => {
+      idx.messages.push(
+        makeImapTestMessage("acc-sub", {
+          id: "imap:Archive:1",
+          folder: "archive",
+          remoteMailbox: "Archive",
+          remoteUid: "1",
+          starred: true,
+          read: true,
+        }),
+        makeImapTestMessage("acc-sub", {
+          id: "imap:Spam:2",
+          folder: "spam",
+          remoteMailbox: "Spam",
+          remoteUid: "2",
+          starred: true,
+          read: false,
+        }),
+        makeImapTestMessage("acc-sub", {
+          id: "imap:Work/Projects:3",
+          folder: "custom",
+          remoteMailbox: "Work/Projects",
+          remoteUid: "3",
+          starred: true,
+          read: false,
+        }),
+        makeImapTestMessage("acc-sub", {
+          id: "imap:Work/Projects:4",
+          folder: "custom",
+          remoteMailbox: "Work/Projects",
+          remoteUid: "4",
+          starred: false,
+          read: true,
+        }),
+      );
+    });
+
+    const { accounts, counts } = await storage.computeCountsAndAccounts();
+    const acc = accounts.find((a) => a.id === "acc-sub")!;
+    assert.equal(acc.subscribedMailboxes.length, 2);
+    assert.equal(counts.archive, 1);
+    assert.equal(counts.spam, 1);
+    assert.equal(counts.starred, 2, "Starred includes Archive and Custom but excludes Spam");
+    assert.deepEqual(acc.customFolderCounts, {
+      "Work/Projects": { total: 2, unread: 1 },
+      Receipts: { total: 0, unread: 0 },
+    });
+
+    const starredRes = await storage.queryMessages({ folder: "starred", accountId: "acc-sub" });
+    assert.deepEqual(
+      starredRes.messages.map((m) => m.id).sort(),
+      ["imap:Archive:1", "imap:Work/Projects:3"],
+    );
+
+    const customRes = await storage.queryMessages({
+      folder: "custom",
+      remoteMailbox: "Work/Projects",
+      accountId: "acc-sub",
+    });
+    assert.equal(customRes.total, 2);
+    assert.ok(customRes.messages.every((m) => m.remoteMailbox === "Work/Projects"));
+
+    const emptyCustomRes = await storage.queryMessages({
+      folder: "custom",
+      remoteMailbox: "Receipts",
+      accountId: "acc-sub",
+    });
+    assert.equal(emptyCustomRes.total, 0);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService remote folder subscription syncs checked folders and clears local cache only on unsubscribe", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-sub-unsub-"));
+  const syncedSubscriptions: string[][] = [];
+  const remoteDeletes: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      testImapConnection: async () => {},
+      listImapMailboxes: async () => [
+        { path: "INBOX", name: "INBOX", selectable: true, mappedSystemFolder: "inbox", messages: 1 },
+        { path: "Work", name: "Work", delimiter: "/", selectable: true, messages: 2 },
+        { path: "Newsletters", name: "Newsletters", delimiter: "/", selectable: true, messages: 1 },
+      ],
+      syncImapAccount: async (accountId, _config, _known, _limits, subscribed = []) => {
+        syncedSubscriptions.push([...subscribed]);
+        const downloaded = subscribed.map((mb, idx) => ({
+          summary: makeImapTestMessage(accountId, {
+            id: `imap:${mb}:${idx + 10}`,
+            folder: "custom",
+            remoteMailbox: mb,
+            remoteUid: String(idx + 10),
+            subject: `Mail in ${mb}`,
+            read: false,
+          }),
+          parsed: {
+            subject: `Mail in ${mb}`,
+            from: { address: "sender@example.com" },
+            to: [{ address: "me@example.com" }],
+            cc: [],
+            bcc: [],
+            date: "2026-12-18T00:00:00.000Z",
+            text: `Body for ${mb}`,
+            html: null,
+            snippet: `Body for ${mb}`,
+            attachments: [],
+            hasExternalImages: false,
+            externalImageOrigins: [],
+            references: [],
+            replyTo: [],
+          },
+          raw: Buffer.from(`Subject: Mail in ${mb}\r\n\r\nBody for ${mb}`),
+        }));
+        return { downloaded, flagUpdates: [], syncedWindows: [] };
+      },
+      deleteImapMessagePermanently: async (_config, mailbox, uid) => {
+        remoteDeletes.push(`one:${mailbox}:${uid}`);
+      },
+      deleteImapMessagesBatch: async (_config, mailbox, uids) => {
+        remoteDeletes.push(`batch:${mailbox}:${uids.join(",")}`);
+      },
+    },
+  });
+
+  try {
+    const saved = await service.saveAccount({
+      email: "user@example.com",
+      password: "secret",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      subscribedMailboxes: [
+        { path: "Work", name: "Work", delimiter: "/" },
+        { path: "Newsletters", name: "Newsletters", delimiter: "/" },
+      ],
+      skipVerify: true,
+    });
+
+    // Wait for background sync kicked off by saveAccount
+    await service.syncAccounts({ accountId: saved.id, notify: false });
+
+    const remoteList = await service.listAccountMailboxes({ accountId: saved.id });
+    assert.equal(remoteList.mailboxes.length, 3);
+    assert.equal(remoteList.mailboxes[0]?.mappedSystemFolder, "inbox");
+
+    assert.ok(syncedSubscriptions.some((list) => list.includes("Work") && list.includes("Newsletters")));
+
+    const beforeWork = await service.listMessages({
+      folder: "custom",
+      remoteMailbox: "Work",
+      accountId: saved.id,
+    });
+    const beforeNews = await service.listMessages({
+      folder: "custom",
+      remoteMailbox: "Newsletters",
+      accountId: saved.id,
+    });
+    assert.equal(beforeWork.total, 1);
+    assert.equal(beforeNews.total, 1);
+    const newsMsgId = beforeNews.messages[0]!.id;
+    assert.ok(await service.storage.loadMessageBody(saved.id, newsMsgId));
+
+    // Unsubscribe from Newsletters only
+    await service.saveAccount({
+      id: saved.id,
+      email: "user@example.com",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+      skipVerify: true,
+    });
+    await service.syncAccounts({ accountId: saved.id, notify: false });
+
+    // Local cache for Newsletters is removed, Work remains intact, and ZERO IMAP deletes were sent
+    const afterWork = await service.listMessages({
+      folder: "custom",
+      remoteMailbox: "Work",
+      accountId: saved.id,
+    });
+    const afterNews = await service.listMessages({
+      folder: "custom",
+      remoteMailbox: "Newsletters",
+      accountId: saved.id,
+    });
+    assert.equal(afterWork.total, 1);
+    assert.equal(afterNews.total, 0);
+    assert.equal(await service.storage.loadMessageBody(saved.id, newsMsgId), null);
+    assert.deepEqual(remoteDeletes, []);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService moves messages to Archive, Spam, and custom IMAP folders and empties Spam", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-spam-"));
+  const moves: string[] = [];
+  const spamEmpties: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async (_config, fromMailbox, uid, target) => {
+        const label = typeof target === "object" ? `custom:${target.mailbox}` : target;
+        moves.push(`${fromMailbox}:${uid}->${label}`);
+        if (typeof target === "object") {
+          return { mailbox: target.mailbox, newUid: "501" };
+        }
+        if (target === "archive") return { mailbox: "Archive", newUid: "301" };
+        if (target === "spam") return { mailbox: "Spam", newUid: "401" };
+        return { mailbox: "INBOX", newUid: "601" };
+      },
+      emptyImapSpamMailbox: async () => {
+        spamEmpties.push("Spam");
+        return { mailbox: "Spam", deletedCount: 1 };
+      },
+      deleteImapMessagesBatch: async () => {},
+    },
+  });
+
+  try {
+    const accountId = "acc-move-test";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+
+    const msgArchive = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    const msgCustom = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:11",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "11",
+    });
+    const msgSpam = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:12",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "12",
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msgArchive, msgCustom, msgSpam);
+    });
+
+    // Reject moving to custom without targetMailbox
+    await assert.rejects(
+      () => service.updateMessage({ accountId, id: msgCustom.id, folder: "custom" }),
+      /Target mailbox is required/,
+    );
+
+    // Move to Archive, Custom ("Work"), and Spam
+    await service.updateMessage({ accountId, id: msgArchive.id, folder: "archive" });
+    await service.updateMessage({
+      accountId,
+      id: msgCustom.id,
+      folder: "custom",
+      targetMailbox: "Work",
+    });
+    await service.updateMessage({ accountId, id: msgSpam.id, folder: "spam" });
+
+    // Empty Spam (implicitly waits for the pending move-to-spam first!)
+    const emptied = await service.emptySpam(accountId);
+    assert.equal(emptied, 1);
+    assert.deepEqual(spamEmpties, ["Spam"]);
+
+    // Verify all moves completed and updated remoteMailbox/remoteUid
+    assert.deepEqual(moves, [
+      "INBOX:10->archive",
+      "INBOX:11->custom:Work",
+      "INBOX:12->spam",
+    ]);
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    const archivedItem = idx.messages.find((m) => m.id === msgArchive.id);
+    const customItem = idx.messages.find((m) => m.id === msgCustom.id);
+    const spamItem = idx.messages.find((m) => m.id === msgSpam.id);
+    assert.equal(archivedItem?.folder, "archive");
+    assert.equal(archivedItem?.remoteMailbox, "Archive");
+    assert.equal(archivedItem?.remoteUid, "301");
+    assert.equal(customItem?.folder, "custom");
+    assert.equal(customItem?.remoteMailbox, "Work");
+    assert.equal(customItem?.remoteUid, "501");
+    assert.equal(spamItem, undefined, "Empty spam should remove local spam message");
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService serializes sequential/concurrent IMAP moves on the same message without stale mailbox or UID", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-serialize-"));
+  const moveTrace: string[] = [];
+  const flagCalls: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async (_config, fromMailbox, uid, target) => {
+        const label = typeof target === "object" ? `custom:${target.mailbox}` : target;
+        moveTrace.push(`start:${fromMailbox}:${uid}->${label}`);
+        if (typeof target === "object" && target.mailbox === "Work") {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          moveTrace.push(`end:${fromMailbox}:${uid}->${label}`);
+          return { mailbox: "Work", newUid: "501" };
+        }
+        if (target === "trash") {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          moveTrace.push(`end:${fromMailbox}:${uid}->${label}`);
+          return { mailbox: "Trash", newUid: "701" };
+        }
+        throw new Error(`Unexpected move target: ${label}`);
+      },
+      updateImapFlags: async (_config, mailbox, uid, flags) => {
+        flagCalls.push(`${mailbox}:${uid}:read=${String(flags.read)}`);
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-move-serial";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+
+    const msg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg);
+    });
+
+    // Fire move INBOX -> custom "Work" and immediately move the same message -> "trash"
+    const moveToWork = service.updateMessage({
+      accountId,
+      id: msg.id,
+      folder: "custom",
+      targetMailbox: "Work",
+    });
+    const moveToTrash = service.updateMessage({
+      accountId,
+      id: msg.id,
+      folder: "trash",
+    });
+    await Promise.all([moveToWork, moveToTrash]);
+
+    // Wait for the second background IMAP move to settle via a serialized update on the same message
+    await service.updateMessage({
+      accountId,
+      id: msg.id,
+      read: false,
+    });
+
+    assert.deepEqual(moveTrace, [
+      "start:INBOX:10->custom:Work",
+      "end:INBOX:10->custom:Work",
+      "start:Work:501->trash",
+      "end:Work:501->trash",
+    ]);
+    assert.deepEqual(flagCalls, ["Trash:701:read=false"]);
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    const finalMsg = idx.messages.find((m) => m.id === msg.id);
+    assert.equal(finalMsg?.folder, "trash");
+    assert.equal(finalMsg?.remoteMailbox, "Trash");
+    assert.equal(finalMsg?.remoteUid, "701");
+    assert.equal(finalMsg?.read, false);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService rolls back custom folder move cleanly when moveImapMessage rejects or returns null", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-rollback-"));
+  const flagCalls: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async (_config, _fromMailbox, uid) => {
+        if (uid === "10") {
+          throw new Error("NO [TRYCREATE] Mailbox does not exist");
+        }
+        return null;
+      },
+      updateImapFlags: async (_config, mailbox, uid, flags) => {
+        flagCalls.push(`${mailbox}:${uid}:read=${String(flags.read)}`);
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-move-rollback";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+
+    const msgReject = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+      read: true,
+    });
+    const msgNull = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:11",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "11",
+      read: true,
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msgReject, msgNull);
+    });
+
+    // 1. Rejection rollback
+    await service.updateMessage({
+      accountId,
+      id: msgReject.id,
+      folder: "custom",
+      targetMailbox: "Work",
+    });
+    // Wait for pending move via another updateMessage on the same message
+    await service.updateMessage({ accountId, id: msgReject.id, read: false });
+
+    // 2. Null-result rollback
+    await service.updateMessage({
+      accountId,
+      id: msgNull.id,
+      folder: "custom",
+      targetMailbox: "Work",
+    });
+    await service.updateMessage({ accountId, id: msgNull.id, read: false });
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    const rolledBackReject = idx.messages.find((m) => m.id === msgReject.id);
+    const rolledBackNull = idx.messages.find((m) => m.id === msgNull.id);
+
+    assert.equal(rolledBackReject?.folder, "inbox");
+    assert.equal(rolledBackReject?.remoteMailbox, "INBOX");
+    assert.equal(rolledBackReject?.remoteUid, "10");
+
+    assert.equal(rolledBackNull?.folder, "inbox");
+    assert.equal(rolledBackNull?.remoteMailbox, "INBOX");
+    assert.equal(rolledBackNull?.remoteUid, "11");
+
+    // Subsequent flag updates targeted the restored INBOX + original UIDs
+    assert.deepEqual(flagCalls, ["INBOX:10:read=false", "INBOX:11:read=false"]);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService updateMessage enforces protocol/subscription validation and treats same-folder moves as no-ops", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-validation-"));
+  const remoteMoves: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async (_config, fromMailbox, uid, target) => {
+        const label = typeof target === "object" ? `custom:${target.mailbox}` : target;
+        remoteMoves.push(`${fromMailbox}:${uid}->${label}`);
+        return { mailbox: typeof target === "object" ? target.mailbox : target, newUid: "999" };
+      },
+    },
+  });
+
+  try {
+    // 1. SMTP-only account: rejects inbox/archive/spam/custom, allows sent <-> trash
+    const smtpOnlyId = "acc-smtp-only-val";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(smtpOnlyId),
+      receiveProtocol: "none",
+      receiveHost: "",
+      receivePort: 0,
+    });
+    const smtpSentMsg = makeImapTestMessage(smtpOnlyId, {
+      id: "sent-1",
+      folder: "sent",
+    });
+    await service.storage.mutateAccountIndex(smtpOnlyId, (idx) => {
+      idx.messages.push(smtpSentMsg);
+    });
+
+    for (const disallowed of ["inbox", "archive", "spam"] as const) {
+      await assert.rejects(
+        () => service.updateMessage({ accountId: smtpOnlyId, id: smtpSentMsg.id, folder: disallowed }),
+        /SMTP-only accounts do not support incoming folders/,
+      );
+    }
+    await assert.rejects(
+      () =>
+        service.updateMessage({
+          accountId: smtpOnlyId,
+          id: smtpSentMsg.id,
+          folder: "custom",
+          targetMailbox: "Work",
+        }),
+      /SMTP-only accounts do not support incoming folders/,
+    );
+
+    const trashed = await service.updateMessage({
+      accountId: smtpOnlyId,
+      id: smtpSentMsg.id,
+      folder: "trash",
+    });
+    assert.equal(trashed.folder, "trash");
+
+    const restored = await service.updateMessage({
+      accountId: smtpOnlyId,
+      id: smtpSentMsg.id,
+      folder: "sent",
+    });
+    assert.equal(restored.folder, "sent");
+
+    // 2. POP3 account: rejects moving to custom folder
+    const pop3Id = "acc-pop3-val";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(pop3Id),
+      receiveProtocol: "pop3",
+    });
+    const pop3Msg = makeImapTestMessage(pop3Id, {
+      id: "pop3:1",
+      folder: "inbox",
+      remoteUid: "1",
+    });
+    await service.storage.mutateAccountIndex(pop3Id, (idx) => {
+      idx.messages.push(pop3Msg);
+    });
+
+    await assert.rejects(
+      () =>
+        service.updateMessage({
+          accountId: pop3Id,
+          id: pop3Msg.id,
+          folder: "custom",
+          targetMailbox: "Work",
+        }),
+      /Custom folders are only supported for IMAP accounts/,
+    );
+
+    // 3. IMAP account: rejects custom target INBOX (case-insensitive) & unsubscribed mailboxes
+    const imapId = "acc-imap-val";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(imapId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+    const imapInboxMsg = makeImapTestMessage(imapId, {
+      id: "imap:INBOX:10",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    const imapCustomMsg = makeImapTestMessage(imapId, {
+      id: "imap:Work:501",
+      folder: "custom",
+      remoteMailbox: "Work",
+      remoteUid: "501",
+    });
+    await service.storage.mutateAccountIndex(imapId, (idx) => {
+      idx.messages.push(imapInboxMsg, imapCustomMsg);
+    });
+
+    for (const inboxAlias of ["INBOX", "inbox", "InBoX"]) {
+      await assert.rejects(
+        () =>
+          service.updateMessage({
+            accountId: imapId,
+            id: imapInboxMsg.id,
+            folder: "custom",
+            targetMailbox: inboxAlias,
+          }),
+        /INBOX cannot be used as a custom target mailbox/,
+      );
+    }
+
+    await assert.rejects(
+      () =>
+        service.updateMessage({
+          accountId: imapId,
+          id: imapInboxMsg.id,
+          folder: "custom",
+          targetMailbox: "Unsubscribed/Folder",
+        }),
+      /Target mailbox is not subscribed/,
+    );
+
+    // 4. Same-folder and same-custom-mailbox moves are no-ops and preserve remoteUid
+    const sameInbox = await service.updateMessage({
+      accountId: imapId,
+      id: imapInboxMsg.id,
+      folder: "inbox",
+    });
+    assert.equal(sameInbox.folder, "inbox");
+    assert.equal(sameInbox.remoteMailbox, "INBOX");
+    assert.equal(sameInbox.remoteUid, "10");
+
+    const sameCustom = await service.updateMessage({
+      accountId: imapId,
+      id: imapCustomMsg.id,
+      folder: "custom",
+      targetMailbox: "Work",
+    });
+    assert.equal(sameCustom.folder, "custom");
+    assert.equal(sameCustom.remoteMailbox, "Work");
+    assert.equal(sameCustom.remoteUid, "501");
+
+    assert.deepEqual(remoteMoves, []);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService deduplicates non-UIDPLUS moved messages across non-custom folders (archive and inbox) on sync", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-non-uidplus-dedup-"));
+  let syncRound = 0;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async (_config, _fromMailbox, _uid, target) => {
+        if (target === "archive") {
+          return { mailbox: "Archive" }; // Non-UIDPLUS: no newUid
+        }
+        if (target === "inbox") {
+          return { mailbox: "INBOX" }; // Non-UIDPLUS: no newUid
+        }
+        return null;
+      },
+      syncImapAccount: async (accountId) => {
+        syncRound += 1;
+        if (syncRound === 1) {
+          return {
+            downloaded: [
+              {
+                summary: makeImapTestMessage(accountId, {
+                  id: "imap:Archive:901",
+                  folder: "archive",
+                  remoteMailbox: "Archive",
+                  remoteUid: "901",
+                  messageId: "<dedup-archive-1@example.com>",
+                  subject: "Archive Dedup Test",
+                }),
+                parsed: {
+                  subject: "Archive Dedup Test",
+                  from: { address: "sender@example.com" },
+                  to: [{ address: "me@example.com" }],
+                  cc: [],
+                  bcc: [],
+                  date: "2026-12-18T00:00:00.000Z",
+                  text: "Archived body from server",
+                  html: null,
+                  snippet: "Archived body from server",
+                  attachments: [],
+                  hasExternalImages: false,
+                  externalImageOrigins: [],
+                  references: [],
+                  replyTo: [],
+                },
+                raw: Buffer.from(
+                  "Message-ID: <dedup-archive-1@example.com>\r\nSubject: Archive Dedup Test\r\n\r\nArchived body from server",
+                ),
+              },
+            ],
+            flagUpdates: [],
+            syncedWindows: [],
+          };
+        }
+
+        return {
+          downloaded: [
+            {
+              summary: makeImapTestMessage(accountId, {
+                id: "imap:INBOX:902",
+                folder: "inbox",
+                remoteMailbox: "INBOX",
+                remoteUid: "902",
+                messageId: "<dedup-archive-1@example.com>",
+                subject: "Archive Dedup Test",
+                read: false,
+              }),
+              parsed: {
+                subject: "Archive Dedup Test",
+                from: { address: "sender@example.com" },
+                to: [{ address: "me@example.com" }],
+                cc: [],
+                bcc: [],
+                date: "2026-12-18T00:00:00.000Z",
+                text: "Restored inbox body from server",
+                html: null,
+                snippet: "Restored inbox body from server",
+                attachments: [],
+                hasExternalImages: false,
+                externalImageOrigins: [],
+                references: [],
+                replyTo: [],
+              },
+              raw: Buffer.from(
+                "Message-ID: <dedup-archive-1@example.com>\r\nSubject: Archive Dedup Test\r\n\r\nRestored inbox body from server",
+              ),
+            },
+          ],
+          flagUpdates: [],
+          syncedWindows: [],
+        };
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-non-uidplus-dedup";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const originalMsg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+      messageId: "<dedup-archive-1@example.com>",
+      subject: "Archive Dedup Test",
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(originalMsg);
+    });
+    await service.storage.saveMessageBody(
+      accountId,
+      originalMsg.id,
+      makeEmptyStoredBody("Original body"),
+    );
+
+    // Move to archive on a non-UIDPLUS server -> clears remoteMailbox/remoteUid
+    await service.updateMessage({ accountId, id: originalMsg.id, folder: "archive" });
+    // Flush pending move with a same-folder no-op update to inspect intermediate state
+    await service.updateMessage({ accountId, id: originalMsg.id, folder: "archive" });
+    const preSyncIdx = await service.storage.loadAccountIndex(accountId);
+    const localArchiveCopy = preSyncIdx.messages.find((m) => m.id === originalMsg.id);
+    assert.equal(localArchiveCopy?.folder, "archive");
+    assert.equal(localArchiveCopy?.remoteMailbox, undefined);
+    assert.equal(localArchiveCopy?.remoteUid, undefined);
+
+    // Sync returns server copy in Archive with same messageId and new UID 901
+    await service.syncAccounts({ accountId, notify: false });
+
+    const archiveRes = await service.listMessages({ folder: "archive", accountId });
+    assert.equal(archiveRes.total, 1, "Archive should deduplicate UID-less local copy");
+    assert.equal(archiveRes.messages[0]?.id, "imap:Archive:901");
+    assert.equal(archiveRes.messages[0]?.remoteMailbox, "Archive");
+    assert.equal(archiveRes.messages[0]?.remoteUid, "901");
+    assert.equal(
+      await service.storage.loadMessageBody(accountId, originalMsg.id),
+      null,
+      "Superseded local message artifacts should be removed",
+    );
+
+    // Move back to inbox on a non-UIDPLUS server, then sync -> deduplicates in inbox as well
+    await service.updateMessage({ accountId, id: "imap:Archive:901", folder: "inbox" });
+    await service.syncAccounts({ accountId, notify: false });
+
+    const inboxRes = await service.listMessages({ folder: "inbox", accountId });
+    assert.equal(inboxRes.total, 1, "Inbox should deduplicate UID-less local copy");
+    assert.equal(inboxRes.messages[0]?.id, "imap:INBOX:902");
+    assert.equal(inboxRes.messages[0]?.remoteMailbox, "INBOX");
+    assert.equal(inboxRes.messages[0]?.remoteUid, "902");
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Client UI wiring: SMTP-only restore/move options, actionable Move dropdown gating, and AccountModal orphaned/stale remote mailboxes", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [emailScreenSrc, mailDetailSrc, selectedPaneSrc, accountModalSrc, i18nSrc] =
+    await Promise.all([
+      readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+      readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+      readFile(join(rootDir, "client/SelectedMessagesPane.tsx"), "utf8"),
+      readFile(join(rootDir, "client/AccountModal.tsx"), "utf8"),
+      readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+    ]);
+
+  // 1. EmailScreen: SMTP-only Trash restore goes to "sent" in both MailDetail onRestore and batchMutation restore
+  const batchRestoreStart = emailScreenSrc.indexOf('} else if (input.kind === "restore") {');
+  const batchRestoreEnd = emailScreenSrc.indexOf('} else if (input.kind === "deleteForever") {', batchRestoreStart);
+  assert.ok(batchRestoreStart > 0 && batchRestoreEnd > batchRestoreStart);
+  const batchRestoreBlock = emailScreenSrc.slice(batchRestoreStart, batchRestoreEnd);
+  assert.ok(
+    batchRestoreBlock.includes('folder: msgAcc?.receiveProtocol === "none" ? "sent" : "inbox"'),
+    "batchMutation restore must restore SMTP-only Trash messages to sent",
+  );
+
+  const detailRestoreStart = emailScreenSrc.indexOf("onRestore={(msg) =>");
+  const detailRestoreEnd = emailScreenSrc.indexOf("onArchive={(msg) =>", detailRestoreStart);
+  assert.ok(detailRestoreStart > 0 && detailRestoreEnd > detailRestoreStart);
+  const detailRestoreBlock = emailScreenSrc.slice(detailRestoreStart, detailRestoreEnd);
+  assert.ok(
+    detailRestoreBlock.includes('detailAccount?.receiveProtocol === "none"') &&
+      detailRestoreBlock.includes('{ folder: "sent", label: t("folders.sent") }') &&
+      detailRestoreBlock.includes('{ folder: "inbox", label: t("folders.inbox") }'),
+    "MailDetail onRestore must restore SMTP-only Trash messages to sent",
+  );
+
+  // EmailScreen: buildMoveOptions includes "sent" for SMTP-only accounts
+  const buildMoveStart = emailScreenSrc.indexOf("const buildMoveOptions = (");
+  const buildMoveEnd = emailScreenSrc.indexOf("const sortFieldLabel =", buildMoveStart);
+  assert.ok(buildMoveStart > 0 && buildMoveEnd > buildMoveStart);
+  const buildMoveBlock = emailScreenSrc.slice(buildMoveStart, buildMoveEnd);
+  assert.ok(
+    buildMoveBlock.includes("if (isSmtpOnly)") &&
+      buildMoveBlock.includes('folder: "sent"') &&
+      buildMoveBlock.includes('label: t("folders.sent")'),
+    'buildMoveOptions must include "sent" for SMTP-only accounts',
+  );
+
+  // 2. MailDetail & SelectedMessagesPane gate Move dropdown on hasActionableMoveOptions
+  assert.ok(
+    mailDetailSrc.includes(
+      "const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);",
+    ),
+    "MailDetail must compute hasActionableMoveOptions via some((opt) => !opt.isCurrent)",
+  );
+  assert.ok(
+    mailDetailSrc.includes(
+      "hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey",
+    ),
+    "MailDetail must gate moveMenuOpen on hasActionableMoveOptions",
+  );
+  assert.ok(
+    mailDetailSrc.includes("{!isDraft && onMoveToFolder && hasActionableMoveOptions && ("),
+    "MailDetail must gate Move dropdown button rendering on hasActionableMoveOptions",
+  );
+
+  assert.ok(
+    selectedPaneSrc.includes(
+      "const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);",
+    ),
+    "SelectedMessagesPane must compute hasActionableMoveOptions via some((opt) => !opt.isCurrent)",
+  );
+  assert.ok(
+    selectedPaneSrc.includes("const effectiveMoveMenuOpen = moveMenuOpen && hasActionableMoveOptions;"),
+    "SelectedMessagesPane must gate effectiveMoveMenuOpen on hasActionableMoveOptions",
+  );
+  assert.ok(
+    selectedPaneSrc.includes("{!allDrafts && onBatchMoveToFolder && hasActionableMoveOptions && ("),
+    "SelectedMessagesPane must gate batch Move dropdown button rendering on hasActionableMoveOptions",
+  );
+
+  // 3. AccountModal renders orphanedSubscribedMailboxes with account.remoteFoldersUnavailableTag
+  assert.ok(
+    accountModalSrc.includes("const orphanedSubscribedMailboxes = remoteMailboxes"),
+    "AccountModal must derive orphanedSubscribedMailboxes from remoteMailboxes",
+  );
+  assert.ok(
+    accountModalSrc.includes("{orphanedSubscribedMailboxes.map((sub) => (") &&
+      accountModalSrc.includes('t("account.remoteFoldersUnavailableTag")'),
+    "AccountModal must render orphanedSubscribedMailboxes with account.remoteFoldersUnavailableTag",
+  );
+  assert.ok(
+    i18nSrc.includes("remoteFoldersUnavailableTag:"),
+    "i18n must define account.remoteFoldersUnavailableTag",
+  );
+
+  // AccountModal resets stale remoteMailboxes on preset, protocol, and host changes
+  assert.ok(
+    accountModalSrc.includes("const resetRemoteMailboxes = (clearSubscribed = false) => {"),
+    "AccountModal must define resetRemoteMailboxes helper",
+  );
+
+  const applyPresetStart = accountModalSrc.indexOf("const applyPreset = (");
+  const applyPresetEnd = accountModalSrc.indexOf("const handleEmailChange =", applyPresetStart);
+  assert.ok(applyPresetStart > 0 && applyPresetEnd > applyPresetStart);
+  assert.ok(
+    accountModalSrc.slice(applyPresetStart, applyPresetEnd).includes("resetRemoteMailboxes("),
+    "AccountModal applyPreset must reset stale remoteMailboxes",
+  );
+
+  const protocolSwitchStart = accountModalSrc.indexOf("const handleProtocolSwitch = (");
+  const protocolSwitchEnd = accountModalSrc.indexOf("const mapErrorCode =", protocolSwitchStart);
+  assert.ok(protocolSwitchStart > 0 && protocolSwitchEnd > protocolSwitchStart);
+  assert.ok(
+    accountModalSrc.slice(protocolSwitchStart, protocolSwitchEnd).includes("resetRemoteMailboxes("),
+    "AccountModal handleProtocolSwitch must reset stale remoteMailboxes",
+  );
+
+  const receiveHostInputStart = accountModalSrc.indexOf("value={receiveHost}");
+  const receiveHostInputEnd = accountModalSrc.indexOf('placeholder={t("account.host")}', receiveHostInputStart);
+  assert.ok(receiveHostInputStart > 0 && receiveHostInputEnd > receiveHostInputStart);
+  assert.ok(
+    accountModalSrc
+      .slice(receiveHostInputStart, receiveHostInputEnd)
+      .includes("resetRemoteMailboxes("),
+    "AccountModal receiveHost input onChangeText must reset stale remoteMailboxes",
+  );
 });

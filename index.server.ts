@@ -5,11 +5,13 @@ import {
   deleteMessageRpc,
   emailEventsSub,
   EmailSettings,
+  emptySpamRpc,
   emptyTrashRpc,
   exportMessageRpc,
   getAttachmentRpc,
   getMessageRawRpc,
   getMessageRpc,
+  listAccountMailboxesRpc,
   listMessagesRpc,
   listStateRpc,
   saveAccountRpc,
@@ -62,6 +64,8 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true };
   });
 
+  server.handle(listAccountMailboxesRpc, async (input) => service.listAccountMailboxes(input));
+
   server.handle(syncAccountsRpc, async (input) =>
     service.syncAccounts({ accountId: input.accountId, notify: false }),
   );
@@ -77,6 +81,10 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(emptyTrashRpc, async (input) => ({
     deleted: await service.emptyTrash(input.accountId),
+  }));
+
+  server.handle(emptySpamRpc, async (input) => ({
+    deleted: await service.emptySpam(input.accountId),
   }));
 
   server.handle(sendEmailRpc, async (input) => ({

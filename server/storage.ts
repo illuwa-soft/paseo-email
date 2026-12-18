@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import type {
   AccountPublic,
   AttachmentMeta,
+  CustomFolderCount,
   EmailAddress,
   FolderCounts,
   FolderId,
@@ -12,6 +13,7 @@ import type {
   MessageSummary,
   ReceiveProtocol,
   SecurityMode,
+  SubscribedMailbox,
 } from "../shared/contracts";
 import { SecretBox } from "./crypto";
 
@@ -33,6 +35,7 @@ export interface StoredAccountRecord {
   encryptedPassword: string;
   allowCustomFromPrefix?: boolean;
   recentFromPrefixes?: string[];
+  subscribedMailboxes?: SubscribedMailbox[];
   lastSyncAt: string | null;
   lastError: string | null;
   createdAt: string;
@@ -207,6 +210,26 @@ export class EmailStorage {
           ? record.recentFromPrefixes
           : existingRecord?.recentFromPrefixes;
 
+      const rawSubscribed =
+        record.receiveProtocol === "imap"
+          ? record.subscribedMailboxes !== undefined
+            ? record.subscribedMailboxes
+            : existingRecord?.subscribedMailboxes
+          : [];
+      const seenPaths = new Set<string>();
+      const subscribedMailboxes: SubscribedMailbox[] = [];
+      for (const item of Array.isArray(rawSubscribed) ? rawSubscribed : []) {
+        const path = item?.path?.trim();
+        if (!path || path.toUpperCase() === "INBOX" || seenPaths.has(path)) continue;
+        seenPaths.add(path);
+        const name = item?.name?.trim() || path;
+        subscribedMailboxes.push({
+          path,
+          name,
+          ...(item?.delimiter ? { delimiter: item.delimiter } : {}),
+        });
+      }
+
       const stored: StoredAccountRecord = {
         id: record.id,
         name: record.name,
@@ -225,6 +248,7 @@ export class EmailStorage {
         encryptedPassword,
         allowCustomFromPrefix: Boolean(record.allowCustomFromPrefix),
         recentFromPrefixes: Array.isArray(recentFromPrefixes) ? recentFromPrefixes : [],
+        subscribedMailboxes,
         lastSyncAt: record.lastSyncAt,
         lastError: record.lastError,
         createdAt: record.createdAt,
@@ -425,6 +449,8 @@ export class EmailStorage {
       starred: 0,
       sent: 0,
       drafts: 0,
+      archive: 0,
+      spam: 0,
       trash: 0,
     };
 
@@ -440,10 +466,29 @@ export class EmailStorage {
         starred: 0,
         sent: 0,
         drafts: 0,
+        archive: 0,
+        spam: 0,
         trash: 0,
       };
+      const subscribedMailboxes =
+        acc.receiveProtocol === "imap" && Array.isArray(acc.subscribedMailboxes)
+          ? acc.subscribedMailboxes
+          : [];
+      const customFolderCounts: Record<string, CustomFolderCount> = {};
+      for (const sub of subscribedMailboxes) {
+        customFolderCounts[sub.path] = { total: 0, unread: 0 };
+      }
+
       for (const msg of idx.messages) {
-        if (isSmtpOnly && msg.folder === "inbox") continue;
+        if (
+          isSmtpOnly &&
+          (msg.folder === "inbox" ||
+            msg.folder === "archive" ||
+            msg.folder === "spam" ||
+            msg.folder === "custom")
+        ) {
+          continue;
+        }
         if (msg.folder === "inbox") {
           counts.inboxTotal += 1;
           accCounts.inboxTotal += 1;
@@ -457,11 +502,22 @@ export class EmailStorage {
         } else if (msg.folder === "drafts") {
           counts.drafts += 1;
           accCounts.drafts += 1;
+        } else if (msg.folder === "archive") {
+          counts.archive += 1;
+          accCounts.archive += 1;
+        } else if (msg.folder === "spam") {
+          counts.spam += 1;
+          accCounts.spam += 1;
         } else if (msg.folder === "trash") {
           counts.trash += 1;
           accCounts.trash += 1;
+        } else if (msg.folder === "custom" && msg.remoteMailbox) {
+          const entry = customFolderCounts[msg.remoteMailbox] ?? { total: 0, unread: 0 };
+          entry.total += 1;
+          if (!msg.read) entry.unread += 1;
+          customFolderCounts[msg.remoteMailbox] = entry;
         }
-        if (msg.starred && msg.folder !== "trash") {
+        if (msg.starred && msg.folder !== "trash" && msg.folder !== "spam") {
           counts.starred += 1;
           accCounts.starred += 1;
         }
@@ -488,10 +544,12 @@ export class EmailStorage {
         smtpUsername: acc.smtpUsername || acc.username,
         allowCustomFromPrefix: Boolean(acc.allowCustomFromPrefix),
         recentFromPrefixes: Array.isArray(acc.recentFromPrefixes) ? acc.recentFromPrefixes : [],
+        subscribedMailboxes,
         lastSyncAt: acc.lastSyncAt,
         lastError: acc.lastError,
         unreadCount: accCounts.inboxUnread,
         folderCounts: accCounts,
+        customFolderCounts,
         createdAt: acc.createdAt,
       });
     }
@@ -501,6 +559,7 @@ export class EmailStorage {
 
   async queryMessages(params: {
     folder: FolderId;
+    remoteMailbox?: string;
     accountId?: string | null;
     query?: string;
     limit?: number;
@@ -518,6 +577,8 @@ export class EmailStorage {
       starred: 0,
       sent: 0,
       drafts: 0,
+      archive: 0,
+      spam: 0,
       trash: 0,
     };
 
@@ -525,7 +586,15 @@ export class EmailStorage {
       const isSmtpOnly = acc.receiveProtocol === "none";
       const idx = await this.loadAccountIndex(acc.id);
       for (const msg of idx.messages) {
-        if (isSmtpOnly && msg.folder === "inbox") continue;
+        if (
+          isSmtpOnly &&
+          (msg.folder === "inbox" ||
+            msg.folder === "archive" ||
+            msg.folder === "spam" ||
+            msg.folder === "custom")
+        ) {
+          continue;
+        }
         if (msg.folder === "inbox") {
           counts.inboxTotal += 1;
           if (!msg.read) counts.inboxUnread += 1;
@@ -533,17 +602,25 @@ export class EmailStorage {
           counts.sent += 1;
         } else if (msg.folder === "drafts") {
           counts.drafts += 1;
+        } else if (msg.folder === "archive") {
+          counts.archive += 1;
+        } else if (msg.folder === "spam") {
+          counts.spam += 1;
         } else if (msg.folder === "trash") {
           counts.trash += 1;
         }
-        if (msg.starred && msg.folder !== "trash") {
+        if (msg.starred && msg.folder !== "trash" && msg.folder !== "spam") {
           counts.starred += 1;
         }
 
         const matchesFolder =
           params.folder === "starred"
-            ? msg.starred && msg.folder !== "trash"
-            : msg.folder === params.folder;
+            ? msg.starred && msg.folder !== "trash" && msg.folder !== "spam"
+            : params.folder === "custom"
+              ? msg.folder === "custom" &&
+                Boolean(params.remoteMailbox) &&
+                msg.remoteMailbox === params.remoteMailbox
+              : msg.folder === params.folder;
         if (matchesFolder) {
           all.push(msg);
         }

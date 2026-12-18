@@ -11,6 +11,7 @@ import {
   type ExportFormat,
   type MailFormat,
   type MessageDetail,
+  type StoredFolder,
 } from "../shared/contracts";
 import {
   formatAccountEmailLabel,
@@ -140,6 +141,16 @@ function HeaderActionButton({
   );
 }
 
+export interface MoveFolderOption {
+  folder: StoredFolder;
+  remoteMailbox?: string;
+  label: string;
+  icon: string;
+  color?: string;
+  isCurrent?: boolean;
+  isCustom?: boolean;
+}
+
 interface MailDetailProps {
   message: MessageDetail | null;
   loading: boolean;
@@ -161,6 +172,15 @@ interface MailDetailProps {
   onMoveTrash: (message: MessageDetail) => void;
   onRestore: (message: MessageDetail) => void;
   onDeleteForever: (message: MessageDetail) => void;
+  onArchive?: (message: MessageDetail) => void;
+  onMarkSpam?: (message: MessageDetail) => void;
+  onNotSpam?: (message: MessageDetail) => void;
+  moveOptions?: MoveFolderOption[];
+  onMoveToFolder?: (
+    message: MessageDetail,
+    target: { folder: StoredFolder; remoteMailbox?: string; label: string },
+  ) => void;
+  isSmtpOnlyAccount?: boolean;
 }
 
 export function MailDetail({
@@ -184,6 +204,12 @@ export function MailDetail({
   onMoveTrash,
   onRestore,
   onDeleteForever,
+  onArchive,
+  onMarkSpam,
+  onNotSpam,
+  moveOptions,
+  onMoveToFolder,
+  isSmtpOnlyAccount = false,
 }: MailDetailProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
@@ -206,6 +232,7 @@ export function MailDetail({
   const [fullEmlMessageKey, setFullEmlMessageKey] = useState<string | null>(null);
   const [confirmDeleteMessageKey, setConfirmDeleteMessageKey] = useState<string | null>(null);
   const [exportMenuMessageKey, setExportMenuMessageKey] = useState<string | null>(null);
+  const [moveMenuMessageKey, setMoveMenuMessageKey] = useState<string | null>(null);
   const [privacyModalState, setPrivacyModalState] = useState<{
     messageKey: string;
     initialSection?: PrivacySectionKey;
@@ -216,6 +243,7 @@ export function MailDetail({
   } | null>(null);
   const [actionBarWidth, setActionBarWidth] = useState(0);
   const [exportBtnX, setExportBtnX] = useState(0);
+  const [moveBtnX, setMoveBtnX] = useState(0);
   const [attachmentsOverride, setAttachmentsOverride] = useState<{
     messageKey: string;
     expanded: boolean;
@@ -243,9 +271,13 @@ export function MailDetail({
       ? formatOverride.format
       : defaultFormat;
 
+  const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);
   const loadFullEml = messageKey !== null && fullEmlMessageKey === messageKey;
   const confirmDeleteForever = messageKey !== null && confirmDeleteMessageKey === messageKey;
   const exportMenuOpen = messageKey !== null && exportMenuMessageKey === messageKey;
+  const moveMenuOpen =
+    hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey;
+  const anyActionMenuOpen = exportMenuOpen || moveMenuOpen;
   const privacyModalOpen =
     messageKey !== null && privacyModalState?.messageKey === messageKey;
   const privacyModalInitialSection = privacyModalOpen
@@ -313,11 +345,19 @@ export function MailDetail({
 
   const handleToggleExportMenu = useCallback(() => {
     if (!messageKey) return;
+    setMoveMenuMessageKey(null);
     setExportMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
   }, [messageKey]);
 
-  const handleCloseExportMenu = useCallback(() => {
+  const handleToggleMoveMenu = useCallback(() => {
+    if (!messageKey) return;
     setExportMenuMessageKey(null);
+    setMoveMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
+  }, [messageKey]);
+
+  const handleCloseActionMenus = useCallback(() => {
+    setExportMenuMessageKey(null);
+    setMoveMenuMessageKey(null);
   }, []);
 
   const handleToggleAttachments = useCallback(() => {
@@ -758,7 +798,12 @@ export function MailDetail({
   }
 
   const isTrash = message.folder === "trash";
+  const isSpam = message.folder === "spam";
+  const isArchive = message.folder === "archive";
   const isDraft = message.folder === "drafts";
+  const isPermanentDeleteFolder = isTrash || isSpam;
+  const builtinMoveOptions = (moveOptions ?? []).filter((opt) => !opt.isCustom);
+  const customMoveOptions = (moveOptions ?? []).filter((opt) => opt.isCustom);
   const showActionLabels = !compact;
   const replyToText = message.replyTo ? message.replyTo.map(formatAddressFull).join(", ") : "";
   const toText = message.to.map(formatAddressFull).join(", ");
@@ -784,12 +829,12 @@ export function MailDetail({
             borderBottomColor: theme.colors.border,
             paddingHorizontal: compact ? 12 : 16,
             paddingVertical: compact ? 10 : 12,
-            zIndex: exportMenuOpen ? 30 : 1,
+            zIndex: anyActionMenuOpen ? 30 : 1,
           },
         ]}
       >
         {/* Top Row: Back (compact) / Thunderbird Action Buttons */}
-        <View style={[styles.headerTopRow, { zIndex: exportMenuOpen ? 30 : 1 }]}>
+        <View style={[styles.headerTopRow, { zIndex: anyActionMenuOpen ? 30 : 1 }]}>
           {compact && onBack ? (
             <Pressable
               accessibilityRole="button"
@@ -960,14 +1005,174 @@ export function MailDetail({
               )}
             </View>
 
-            {isTrash ? (
+            {!isDraft && !isSmtpOnlyAccount && !isArchive && !isTrash && !isSpam && onArchive && (
+              <HeaderActionButton
+                icon="Archive"
+                label={t("mail.archive")}
+                showLabel={showActionLabels}
+                disabled={deleting}
+                theme={theme}
+                onPress={() => onArchive(message)}
+              />
+            )}
+
+            {!isDraft && !isSmtpOnlyAccount && !isSpam && !isTrash && onMarkSpam && (
+              <HeaderActionButton
+                icon="ShieldAlert"
+                label={t("mail.markSpam")}
+                showLabel={showActionLabels}
+                disabled={deleting}
+                theme={theme}
+                onPress={() => onMarkSpam(message)}
+              />
+            )}
+
+            {!isDraft && onMoveToFolder && hasActionableMoveOptions && (
+              <View
+                onLayout={(e) => setMoveBtnX(e.nativeEvent.layout.x)}
+                style={styles.exportWrap}
+              >
+                <HeaderActionButton
+                  icon="FolderInput"
+                  trailingIcon="ChevronDown"
+                  label={t("mail.moveTo")}
+                  showLabel={showActionLabels}
+                  active={moveMenuOpen}
+                  disabled={deleting}
+                  theme={theme}
+                  onPress={handleToggleMoveMenu}
+                />
+                {moveMenuOpen && (
+                  <View
+                    style={[
+                      styles.exportDropdown,
+                      styles.moveDropdown,
+                      actionBarWidth > 0 && moveBtnX + 210 > actionBarWidth
+                        ? styles.exportDropdownRight
+                        : styles.exportDropdownLeft,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <ScrollView style={styles.moveDropdownScroll}>
+                      {builtinMoveOptions.map((opt) => (
+                        <Pressable
+                          key={`${opt.folder}:${opt.remoteMailbox ?? ""}`}
+                          accessibilityRole="button"
+                          disabled={opt.isCurrent}
+                          onPress={() => {
+                            if (opt.isCurrent) return;
+                            setMoveMenuMessageKey(null);
+                            onMoveToFolder(message, {
+                              folder: opt.folder,
+                              remoteMailbox: opt.remoteMailbox,
+                              label: opt.label,
+                            });
+                          }}
+                          style={({ pressed }) => [
+                            styles.exportMenuItem,
+                            pressed && !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
+                            opt.isCurrent && { opacity: 0.5 },
+                          ]}
+                        >
+                          <Icon
+                            name={opt.icon}
+                            size={14}
+                            color={opt.color ?? theme.colors.foregroundMuted}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: fontSizeSm,
+                              fontWeight: opt.isCurrent ? "600" : "500",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {opt.label}
+                          </Text>
+                          {opt.isCurrent ? (
+                            <Icon name="Check" size={12} color={theme.colors.accent} />
+                          ) : null}
+                        </Pressable>
+                      ))}
+                      {customMoveOptions.length > 0 && (
+                        <>
+                          <View
+                            style={[
+                              styles.exportMenuDivider,
+                              { backgroundColor: theme.colors.border },
+                            ]}
+                          />
+                          <Text
+                            style={[
+                              styles.moveGroupLabel,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {t("mail.subscribedFoldersGroup")}
+                          </Text>
+                          {customMoveOptions.map((opt) => (
+                            <Pressable
+                              key={`custom:${opt.remoteMailbox ?? opt.label}`}
+                              accessibilityRole="button"
+                              disabled={opt.isCurrent}
+                              onPress={() => {
+                                if (opt.isCurrent) return;
+                                setMoveMenuMessageKey(null);
+                                onMoveToFolder(message, {
+                                  folder: opt.folder,
+                                  remoteMailbox: opt.remoteMailbox,
+                                  label: opt.label,
+                                });
+                              }}
+                              style={({ pressed }) => [
+                                styles.exportMenuItem,
+                                pressed &&
+                                  !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
+                                opt.isCurrent && { opacity: 0.5 },
+                              ]}
+                            >
+                              <Icon
+                                name={opt.icon}
+                                size={14}
+                                color={opt.color ?? theme.colors.accent}
+                              />
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  flex: 1,
+                                  fontSize: fontSizeSm,
+                                  fontWeight: opt.isCurrent ? "600" : "500",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {opt.label}
+                              </Text>
+                              {opt.isCurrent ? (
+                                <Icon name="Check" size={12} color={theme.colors.accent} />
+                              ) : null}
+                            </Pressable>
+                          ))}
+                        </>
+                      )}
+                    </ScrollView>
+                  </View>
+                )}
+              </View>
+            )}
+
+            {isPermanentDeleteFolder ? (
               <>
                 <HeaderActionButton
                   icon="RotateCcw"
-                  label={t("mail.restore")}
+                  label={isSpam ? t("mail.notSpam") : t("mail.restore")}
                   showLabel={showActionLabels}
+                  disabled={deleting}
                   theme={theme}
-                  onPress={() => onRestore(message)}
+                  onPress={() => (isSpam && onNotSpam ? onNotSpam(message) : onRestore(message))}
                 />
                 {confirmDeleteForever ? (
                   <Pressable
@@ -1388,11 +1593,11 @@ export function MailDetail({
         </View>
       </View>
 
-      {exportMenuOpen && (
+      {anyActionMenuOpen && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("app.cancel")}
-          onPress={handleCloseExportMenu}
+          onPress={handleCloseActionMenus}
           style={styles.exportBackdrop}
         />
       )}
@@ -1844,6 +2049,21 @@ const styles = StyleSheet.create({
   exportMenuDivider: {
     height: StyleSheet.hairlineWidth,
     marginVertical: 2,
+  },
+  moveDropdown: {
+    minWidth: 196,
+  },
+  moveDropdownScroll: {
+    maxHeight: 260,
+  },
+  moveGroupLabel: {
+    fontSize: 10,
+    fontWeight: "700",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
+    paddingHorizontal: 10,
+    paddingTop: 5,
+    paddingBottom: 3,
   },
   formatSegment: {
     flexDirection: "row",
