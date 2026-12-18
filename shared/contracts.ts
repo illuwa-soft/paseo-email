@@ -167,6 +167,7 @@ export const EmailSettings = defineSettings({
     autoLoadImages: z.boolean().default(false),
     defaultFormat: MailFormatSchema.default("html"),
     blockTrackers: z.boolean().default(true),
+    blockTrackingLinks: z.boolean().default(true),
     layoutMode: LayoutModeSchema.default("vertical"),
     messageListStyle: MessageListStyleSchema.default("cards"),
     unifiedFolders: z.boolean().default(false),
@@ -379,6 +380,7 @@ export const exportMessageRpc = defineRpc({
     saveToDownloads: z.boolean().optional(),
     showImages: z.boolean().optional(),
     blockTrackers: z.boolean().optional(),
+    blockTrackingLinks: z.boolean().optional(),
     locale: z.string().optional(),
   }),
   output: z.object({

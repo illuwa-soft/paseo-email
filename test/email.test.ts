@@ -40,7 +40,12 @@ import { Pop3Client } from "../server/pop3";
 import { EmailService, resolveOutgoingFrom, sliceUtf8Buffer, type EmailEvent } from "../server/service";
 import { sendSmtpMail } from "../server/smtp";
 import { EmailStorage, type StoredMessageBody } from "../server/storage";
-import { AccountInputSchema, EmailSettings, type MessageSummary } from "../shared/contracts";
+import {
+  AccountInputSchema,
+  EmailSettings,
+  type MessageDetail,
+  type MessageSummary,
+} from "../shared/contracts";
 import {
   buildExportFilename,
   formatAddressFull,
@@ -67,6 +72,8 @@ import {
   inspectTrackingLink,
   isTrackingResourceUrl,
   prepareEmailHtmlDocument,
+  resolvePrivacyInspectorVisualState,
+  resolvePrivacyPillState,
   stripEmailTrackers,
   stripTrackingParamsFromUrl,
 } from "../shared/html-doc";
@@ -1569,6 +1576,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     autoLoadImages: false,
     defaultFormat: "html",
     blockTrackers: true,
+    blockTrackingLinks: true,
     layoutMode: "vertical",
     messageListStyle: "cards",
     unifiedFolders: false,
@@ -1580,6 +1588,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     autoLoadImages: true,
     defaultFormat: "txt",
     blockTrackers: false,
+    blockTrackingLinks: false,
     layoutMode: "classic",
     messageListStyle: "table",
     unifiedFolders: true,
@@ -1589,6 +1598,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
   assert.equal(valid.autoLoadImages, true);
   assert.equal(valid.defaultFormat, "txt");
   assert.equal(valid.blockTrackers, false);
+  assert.equal(valid.blockTrackingLinks, false);
   assert.equal(valid.layoutMode, "classic");
   assert.equal(valid.messageListStyle, "table");
   assert.equal(valid.unifiedFolders, true);
@@ -1600,6 +1610,7 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
   assert.equal(EmailSettings.schema.parse({ defaultFormat: "eml" }).defaultFormat, "eml");
   assert.equal(EmailSettings.schema.safeParse({ defaultFormat: "markdown" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ blockTrackers: "yes" }).success, false);
+  assert.equal(EmailSettings.schema.safeParse({ blockTrackingLinks: "yes" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ layoutMode: "grid" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ messageListStyle: "compact" }).success, false);
   assert.equal(EmailSettings.schema.safeParse({ unifiedFolders: "yes" }).success, false);
@@ -5683,4 +5694,895 @@ test("privacy inspector reports links and ping when blockTrackers is false, uses
   assert.deepEqual(plainStripped.trackingLinks[0]?.removedParams, ["utm_medium"]);
   assert.equal(plainStripped.cleanedLinks.length, 1);
   assert.equal(plainStripped.cleanedLinks[0]?.cleanedUrl, "https://example.org/post?id=1");
+});
+
+test("independent privacy switches control trackers, external images, and tracking links separately", async () => {
+  const themeColors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#dddddd",
+    accent: "#2563eb",
+  };
+  const inlinePng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const html = `
+    <style>.bg-track { background-image: url("https://track.hubspot.com/style.gif"); } .bg-ok { background-image: url("https://cdn.example.org/bg.jpg"); }</style>
+    <p>
+      <img src="https://track.hubspot.com/open.gif" width="1" height="1" />
+      <img src="https://cdn.example.org/hero.png" width="320" height="180" alt="Hero" />
+      <img src="${inlinePng}" width="64" height="64" alt="Inline" />
+      <a href="https://example.org/article?id=7&amp;utm_source=digest&amp;fbclid=abc" ping="https://beacon.vendor.net/ping">Read</a>
+      <a href="https://click.vendor.net/redirect/xyz?utm_medium=email">Offer</a>
+    </p>
+  `;
+
+  // 1. Trackers ON, External Images allowed (showImages: true), Tracking Links OFF
+  const trackersOnly = prepareEmailHtmlDocument(html, themeColors, {
+    showImages: true,
+    allowInlineImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: false,
+    senderDomain: "news@example.com",
+  });
+  assert.ok(!trackersOnly.html.includes("track.hubspot.com/open.gif"));
+  assert.ok(!trackersOnly.html.includes("track.hubspot.com/style.gif"));
+  assert.ok(!trackersOnly.html.includes("ping="));
+  assert.ok(trackersOnly.html.includes("https://cdn.example.org/hero.png"));
+  assert.ok(trackersOnly.html.includes("utm_source=digest"));
+  assert.ok(trackersOnly.html.includes("fbclid=abc"));
+  assert.ok(trackersOnly.html.includes("utm_medium=email"));
+  assert.ok(trackersOnly.html.includes('<meta name="referrer" content="no-referrer" />'));
+  assert.equal(trackersOnly.blockedPixels, 3);
+  assert.equal(trackersOnly.cleanedLinks, 0);
+  assert.equal(trackersOnly.privacyReport.blockedPixels.length, 3);
+  assert.equal(trackersOnly.privacyReport.cleanedLinks.length, 0);
+  assert.equal(trackersOnly.privacyReport.trackingLinks.length, 2);
+
+  // 2. Trackers OFF, External Images blocked (showImages: false), Tracking Links ON
+  const linksAndImagesOnly = prepareEmailHtmlDocument(html, themeColors, {
+    showImages: false,
+    allowInlineImages: true,
+    blockTrackers: false,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  // Remote images (including remote pixels) are hidden, local inline image is preserved
+  assert.ok(!linksAndImagesOnly.html.includes("https://cdn.example.org/hero.png"));
+  assert.ok(linksAndImagesOnly.html.includes(`src="${inlinePng}"`));
+  // ping attribute is NOT stripped when blockTrackers is false (reported as suspicious)
+  assert.ok(linksAndImagesOnly.html.includes('ping="https://beacon.vendor.net/ping"'));
+  // Link tracking params ARE stripped when blockTrackingLinks is true
+  assert.ok(linksAndImagesOnly.html.includes('href="https://example.org/article?id=7"'));
+  assert.ok(linksAndImagesOnly.html.includes('href="https://click.vendor.net/redirect/xyz"'));
+  assert.ok(!linksAndImagesOnly.html.includes("utm_source=digest"));
+  assert.ok(!linksAndImagesOnly.html.includes("utm_medium=email"));
+  assert.ok(linksAndImagesOnly.html.includes('<meta name="referrer" content="no-referrer" />'));
+  assert.equal(linksAndImagesOnly.blockedPixels, 0);
+  assert.equal(linksAndImagesOnly.cleanedLinks, 2);
+  assert.equal(linksAndImagesOnly.privacyReport.blockedPixels.length, 0);
+  assert.ok(
+    linksAndImagesOnly.privacyReport.suspiciousImages.some(
+      (item) => item.reasonCode === "link_ping_attribute",
+    ),
+  );
+  assert.ok(
+    linksAndImagesOnly.privacyReport.suspiciousImages.some(
+      (item) => item.url === "https://track.hubspot.com/open.gif",
+    ),
+  );
+  assert.equal(linksAndImagesOnly.privacyReport.cleanedLinks.length, 1);
+  assert.equal(linksAndImagesOnly.privacyReport.trackingLinks.length, 1);
+
+  // 3. Trackers OFF, External Images allowed (showImages: true), Tracking Links ON
+  const linksOnly = prepareEmailHtmlDocument(html, themeColors, {
+    showImages: true,
+    allowInlineImages: true,
+    blockTrackers: false,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.ok(linksOnly.html.includes("track.hubspot.com/open.gif"));
+  assert.ok(linksOnly.html.includes("track.hubspot.com/style.gif"));
+  assert.ok(linksOnly.html.includes("https://cdn.example.org/hero.png"));
+  assert.ok(linksOnly.html.includes('href="https://example.org/article?id=7"'));
+  assert.ok(!linksOnly.html.includes("utm_source=digest"));
+  assert.equal(linksOnly.blockedPixels, 0);
+  assert.equal(linksOnly.cleanedLinks, 2);
+
+  // 4. inspectOutgoingLink honors blockTrackingLinks (stripTracking + warnTrackingRedirect)
+  //    while keeping high-risk anti-phishing checks enabled
+  const redirectAllowed = inspectOutgoingLink(
+    "https://click.vendor.net/redirect/xyz?utm_source=nl",
+    "View offer",
+    { stripTracking: false, warnTrackingRedirect: false },
+  );
+  assert.equal(redirectAllowed.risk, "none");
+  assert.deepEqual(redirectAllowed.reasons, []);
+  assert.equal(redirectAllowed.cleanedUrl, "https://click.vendor.net/redirect/xyz?utm_source=nl");
+  assert.deepEqual(redirectAllowed.strippedParams, []);
+
+  const phishingStillFlagged = inspectOutgoingLink(
+    "https://evil.xyz/login?utm_source=nl",
+    "https://paypal.com/verify",
+    { stripTracking: false, warnTrackingRedirect: false },
+  );
+  assert.equal(phishingStillFlagged.risk, "high");
+  assert.ok(phishingStillFlagged.reasons.includes("display_domain_mismatch"));
+  assert.equal(phishingStillFlagged.cleanedUrl, "https://evil.xyz/login?utm_source=nl");
+
+  // 5. PDF export HTML respects independent blockTrackers & blockTrackingLinks
+  const sampleDetail: MessageDetail = {
+    id: "m-privacy-split",
+    accountId: "acc1",
+    folder: "inbox",
+    subject: "Split Privacy Test",
+    from: { name: "News", address: "news@example.com" },
+    to: [{ address: "me@example.com" }],
+    date: "2026-12-18T00:00:00.000Z",
+    snippet: "Read",
+    read: true,
+    starred: false,
+    hasAttachments: false,
+    attachmentCount: 0,
+    text: "Read",
+    html,
+    attachments: [],
+    hasExternalImages: true,
+    externalImageOrigins: ["https://cdn.example.org/"],
+  };
+  const exportTrackersOnly = buildEmailExportHtml(sampleDetail, {
+    locale: "zh-CN",
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: false,
+  });
+  assert.ok(!exportTrackersOnly.includes("track.hubspot.com/open.gif"));
+  assert.ok(exportTrackersOnly.includes("utm_source=digest"));
+
+  const exportLinksOnly = buildEmailExportHtml(sampleDetail, {
+    locale: "zh-CN",
+    showImages: true,
+    blockTrackers: false,
+    blockTrackingLinks: true,
+  });
+  assert.ok(exportLinksOnly.includes("track.hubspot.com/open.gif"));
+  assert.ok(!exportLinksOnly.includes("utm_source=digest"));
+
+  // 6. SettingsScreen, EmailScreen, MailDetail, PrivacyModals, and i18n wire all 3 independent switches
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [settingsSrc, emailSrc, detailSrc, modalsSrc, i18nSrc] = await Promise.all([
+    readFile(join(rootDir, "client/SettingsScreen.tsx"), "utf8"),
+    readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+    readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+    readFile(join(rootDir, "client/PrivacyModals.tsx"), "utf8"),
+    readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+  ]);
+  assert.ok(settingsSrc.includes('t("settings.blockTrackers")'));
+  assert.ok(settingsSrc.includes('t("settings.blockExternalImages")'));
+  assert.ok(settingsSrc.includes('t("settings.blockTrackingLinks")'));
+  assert.ok(settingsSrc.includes("value={!values.autoLoadImages}"));
+  assert.ok(settingsSrc.includes("autoLoadImages: !next"));
+  assert.ok(settingsSrc.includes("blockTrackingLinks: next"));
+  assert.ok(emailSrc.includes("settings.values.blockTrackingLinks"));
+  assert.ok(emailSrc.includes("blockTrackingLinks={blockTrackingLinks}"));
+  assert.ok(detailSrc.includes("warnTrackingRedirect: blockTrackingLinks"));
+  assert.ok(detailSrc.includes('blockTrackingLinks ? "nolnk" : "lnk"'));
+  assert.ok(modalsSrc.includes("blockTrackingLinks && item.source === \"link\""));
+  assert.ok(modalsSrc.includes("blockTrackingLinks,"));
+  assert.ok(i18nSrc.includes("blockExternalImages:"));
+  assert.ok(i18nSrc.includes("blockTrackingLinks:"));
+});
+
+test("resolvePrivacyPillState distinguishes unblocked tracker warnings, cleaned links, and blocked trackers across HTML and TXT", async () => {
+  const themeColors = {
+    surface0: "#ffffff",
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    border: "#dddddd",
+    accent: "#2563eb",
+  };
+
+  // 1. blockTrackers=false, blockTrackingLinks=true with unblocked trackers + cleaned links -> warning state (ShieldAlert)
+  const trackerAndLinkHtml = `
+    <p>
+      <img src="https://track.hubspot.com/open.gif" width="1" height="1" />
+      <a href="https://example.org/article?id=1&amp;utm_source=nl">Read</a>
+    </p>
+  `;
+  const unblockedTrackerDoc = prepareEmailHtmlDocument(trackerAndLinkHtml, themeColors, {
+    showImages: true,
+    blockTrackers: false,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.equal(unblockedTrackerDoc.blockedPixels, 0);
+  assert.equal(unblockedTrackerDoc.cleanedLinks, 1);
+  assert.equal(unblockedTrackerDoc.privacyReport.suspiciousImages.length, 1);
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: unblockedTrackerDoc.privacyReport,
+      blockTrackers: false,
+      blockTrackingLinks: true,
+      blockedPixels: unblockedTrackerDoc.blockedPixels,
+      cleanedLinks: unblockedTrackerDoc.cleanedLinks,
+    }),
+    {
+      kind: "privacy_notice",
+      count: 1,
+      icon: "ShieldAlert",
+      tone: "warning",
+      showWarningDot: false,
+    },
+  );
+
+  // 2. Only links cleaned (no blocked pixels, no unblocked tracker alerts) -> links_cleaned
+  const linkOnlyHtml = `<p><a href="https://example.org/article?id=1&amp;utm_source=nl">Read</a></p>`;
+  const linkOnlyDoc = prepareEmailHtmlDocument(linkOnlyHtml, themeColors, {
+    showImages: true,
+    blockTrackers: false,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: linkOnlyDoc.privacyReport,
+      blockTrackers: false,
+      blockTrackingLinks: true,
+      blockedPixels: linkOnlyDoc.blockedPixels,
+      cleanedLinks: linkOnlyDoc.cleanedLinks,
+    }),
+    {
+      kind: "links_cleaned",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: false,
+    },
+  );
+
+  // 3. blockTrackers=true, blockTrackingLinks=true with 0 blocked pixels and cleaned links + redirect -> links_cleaned with purely cleaned count + warning dot (HTML & TXT parity)
+  const linkAndRedirectHtml = `
+    <p>
+      <a href="https://example.org/a?utm_source=nl">A</a>
+      <a href="https://click.vendor.net/redirect/xyz?utm_medium=email">Offer</a>
+    </p>
+  `;
+  const linkAndRedirectDoc = prepareEmailHtmlDocument(linkAndRedirectHtml, themeColors, {
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.equal(linkAndRedirectDoc.cleanedLinks, 2);
+  assert.equal(linkAndRedirectDoc.privacyReport.cleanedLinks.length, 1);
+  assert.equal(linkAndRedirectDoc.privacyReport.trackingLinks.length, 1);
+  const htmlLinkAndRedirectPill = resolvePrivacyPillState({
+    format: "html",
+    report: linkAndRedirectDoc.privacyReport,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    blockedPixels: linkAndRedirectDoc.blockedPixels,
+    cleanedLinks: linkAndRedirectDoc.cleanedLinks,
+  });
+  assert.deepEqual(htmlLinkAndRedirectPill, {
+    kind: "links_cleaned",
+    count: 1,
+    icon: "ShieldCheck",
+    tone: "accent",
+    showWarningDot: true,
+  });
+
+  // 4. Both blockedPixels > 0 and cleanedLinks > 0 -> trackers_blocked with combined count
+  const bothBlockedDoc = prepareEmailHtmlDocument(trackerAndLinkHtml, themeColors, {
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: bothBlockedDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: bothBlockedDoc.blockedPixels,
+      cleanedLinks: bothBlockedDoc.cleanedLinks,
+    }),
+    {
+      kind: "trackers_blocked",
+      count: 2,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: false,
+    },
+  );
+
+  // 5. blockTrackers=true, blockTrackingLinks=false with blocked pixel + unstripped link -> trackers_blocked with warning dot
+  const trackersOnlyDoc = prepareEmailHtmlDocument(trackerAndLinkHtml, themeColors, {
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: false,
+    senderDomain: "news@example.com",
+  });
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: trackersOnlyDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: false,
+      blockedPixels: trackersOnlyDoc.blockedPixels,
+      cleanedLinks: trackersOnlyDoc.cleanedLinks,
+    }),
+    {
+      kind: "trackers_blocked",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: true,
+    },
+  );
+
+  // 6. TXT mode parity with HTML:
+  //    a) cleaned links only -> links_cleaned (no warning dot)
+  const txtCleanedReport = analyzePlainTextPrivacy("See https://example.org/post?id=1&utm_source=nl", {
+    senderDomain: "news@example.com",
+    stripTracking: true,
+  });
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "txt",
+      report: txtCleanedReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+    }),
+    {
+      kind: "links_cleaned",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: false,
+    },
+  );
+
+  //    b) cleaned links + tracking redirect -> links_cleaned with purely cleaned count + warning dot (matches HTML)
+  const txtLinkAndRedirectReport = analyzePlainTextPrivacy(
+    "See https://example.org/a?utm_source=nl and https://click.vendor.net/redirect/xyz?utm_medium=email",
+    {
+      senderDomain: "news@example.com",
+      stripTracking: true,
+    },
+  );
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "txt",
+      report: txtLinkAndRedirectReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+    }),
+    htmlLinkAndRedirectPill,
+  );
+
+  //    c) redirect-only with UTM params stripped (report.cleanedLinks.length === 0, preparedHtml.cleanedLinks === 1)
+  //       -> BOTH HTML and TXT show privacy_notice (ShieldAlert / warning), not links_cleaned
+  const redirectOnlyUtmHtml = `<p><a href="https://click.vendor.net/redirect/xyz?utm_medium=email">Offer</a></p>`;
+  const redirectOnlyUtmDoc = prepareEmailHtmlDocument(redirectOnlyUtmHtml, themeColors, {
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.equal(redirectOnlyUtmDoc.cleanedLinks, 1);
+  assert.equal(redirectOnlyUtmDoc.privacyReport.cleanedLinks.length, 0);
+  assert.equal(redirectOnlyUtmDoc.privacyReport.trackingLinks.length, 1);
+
+  const htmlRedirectOnlyPill = resolvePrivacyPillState({
+    format: "html",
+    report: redirectOnlyUtmDoc.privacyReport,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    blockedPixels: redirectOnlyUtmDoc.blockedPixels,
+    cleanedLinks: redirectOnlyUtmDoc.cleanedLinks,
+  });
+  const txtRedirectOnlyReport = analyzePlainTextPrivacy(
+    "Offer: https://click.vendor.net/redirect/xyz?utm_medium=email",
+    {
+      senderDomain: "news@example.com",
+      stripTracking: true,
+    },
+  );
+  const txtRedirectOnlyPill = resolvePrivacyPillState({
+    format: "txt",
+    report: txtRedirectOnlyReport,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+  });
+  const expectedRedirectOnlyPill = {
+    kind: "privacy_notice",
+    count: 1,
+    icon: "ShieldAlert",
+    tone: "warning",
+    showWarningDot: false,
+  };
+  assert.deepEqual(htmlRedirectOnlyPill, expectedRedirectOnlyPill);
+  assert.deepEqual(txtRedirectOnlyPill, expectedRedirectOnlyPill);
+
+  // 7. External image protection status (off / manually allowed) reflected in privacy pill
+  const externalOnlyHtml = `<p><img src="https://cdn.example.org/banner.png" width="600" height="200" /></p>`;
+  const externalOnlyDoc = prepareEmailHtmlDocument(externalOnlyHtml, themeColors, {
+    showImages: false,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.equal(externalOnlyDoc.hasRemoteImages, true);
+  assert.equal(externalOnlyDoc.privacyReport.externalImageHosts.length, 1);
+
+  //    a) external images blocked (protected) -> muted Shield
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: externalOnlyDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: externalOnlyDoc.blockedPixels,
+      cleanedLinks: externalOnlyDoc.cleanedLinks,
+      blockExternalImages: true,
+      remoteImagesHidden: true,
+      hasRemoteImages: true,
+    }),
+    {
+      kind: "external_hosts",
+      count: 1,
+      icon: "Shield",
+      tone: "muted",
+      showWarningDot: false,
+    },
+  );
+
+  //    b) external image blocking turned off -> warning ShieldAlert
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: externalOnlyDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: externalOnlyDoc.blockedPixels,
+      cleanedLinks: externalOnlyDoc.cleanedLinks,
+      blockExternalImages: false,
+      remoteImagesHidden: false,
+      hasRemoteImages: true,
+    }),
+    {
+      kind: "external_hosts",
+      count: 1,
+      icon: "ShieldAlert",
+      tone: "warning",
+      showWarningDot: false,
+    },
+  );
+
+  //    c) external images manually allowed for this email -> warning ShieldAlert
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: externalOnlyDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: externalOnlyDoc.blockedPixels,
+      cleanedLinks: externalOnlyDoc.cleanedLinks,
+      blockExternalImages: true,
+      remoteImagesHidden: false,
+      hasRemoteImages: true,
+    }),
+    {
+      kind: "external_hosts",
+      count: 1,
+      icon: "ShieldAlert",
+      tone: "warning",
+      showWarningDot: false,
+    },
+  );
+
+  //    d) trackers_blocked + external images unprotected -> showWarningDot becomes true
+  const trackerAndExternalHtml = `
+    <p>
+      <img src="https://track.hubspot.com/open.gif" width="1" height="1" />
+      <img src="https://cdn.example.org/banner.png" width="600" height="200" />
+    </p>
+  `;
+  const trackerAndExternalDoc = prepareEmailHtmlDocument(trackerAndExternalHtml, themeColors, {
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: trackerAndExternalDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: trackerAndExternalDoc.blockedPixels,
+      cleanedLinks: trackerAndExternalDoc.cleanedLinks,
+      blockExternalImages: true,
+      remoteImagesHidden: true,
+      hasRemoteImages: true,
+    }),
+    {
+      kind: "trackers_blocked",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: false,
+    },
+  );
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: trackerAndExternalDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: trackerAndExternalDoc.blockedPixels,
+      cleanedLinks: trackerAndExternalDoc.cleanedLinks,
+      blockExternalImages: true,
+      remoteImagesHidden: false,
+      hasRemoteImages: true,
+    }),
+    {
+      kind: "trackers_blocked",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: true,
+    },
+  );
+
+  //    e) links_cleaned + external images unprotected -> showWarningDot becomes true
+  const linkAndExternalHtml = `
+    <p>
+      <img src="https://cdn.example.org/banner.png" width="600" height="200" />
+      <a href="https://example.org/article?id=1&amp;utm_source=nl">Read</a>
+    </p>
+  `;
+  const linkAndExternalDoc = prepareEmailHtmlDocument(linkAndExternalHtml, themeColors, {
+    showImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+    senderDomain: "news@example.com",
+  });
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "html",
+      report: linkAndExternalDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockedPixels: linkAndExternalDoc.blockedPixels,
+      cleanedLinks: linkAndExternalDoc.cleanedLinks,
+      blockExternalImages: false,
+      remoteImagesHidden: false,
+      hasRemoteImages: true,
+    }),
+    {
+      kind: "links_cleaned",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: true,
+    },
+  );
+
+  //    f) TXT format is unaffected by blockExternalImages=false
+  assert.deepEqual(
+    resolvePrivacyPillState({
+      format: "txt",
+      report: txtCleanedReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+      blockExternalImages: false,
+      remoteImagesHidden: false,
+      hasRemoteImages: false,
+    }),
+    {
+      kind: "links_cleaned",
+      count: 1,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: false,
+    },
+  );
+
+  // 8. EML format returns null
+  assert.equal(
+    resolvePrivacyPillState({
+      format: "eml",
+      report: bothBlockedDoc.privacyReport,
+      blockTrackers: true,
+      blockTrackingLinks: true,
+    }),
+    null,
+  );
+
+  // 9. MailDetail and i18n wire resolvePrivacyPillState, external image props, green remote-images banner, and linkCleanedSingle / linksCleaned
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [detailSrc, i18nSrc] = await Promise.all([
+    readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+    readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+  ]);
+  assert.ok(detailSrc.includes("resolvePrivacyPillState("));
+  assert.ok(detailSrc.includes("blockExternalImages: !autoLoadImages"));
+  assert.ok(detailSrc.includes('remoteImagesHidden: effectiveFormat === "html" && !allowImages'));
+  assert.ok(detailSrc.includes('hasRemoteImages: effectiveFormat === "html" && hasRemoteImages'));
+  assert.ok(detailSrc.includes("borderLeftColor: theme.colors.statusSuccess"));
+  assert.ok(
+    detailSrc.includes('<Icon name="ShieldCheck" size={15} color={theme.colors.statusSuccess} />'),
+  );
+  assert.ok(!detailSrc.includes('<Icon name="ShieldAlert" size={15} color={theme.colors.statusWarning} />'));
+  assert.ok(detailSrc.includes('t("mail.linkCleanedSingle")'));
+  assert.ok(detailSrc.includes('t("mail.linksCleaned"'));
+  assert.ok(i18nSrc.includes('linkCleanedSingle: "1 link cleaned"'));
+  assert.ok(i18nSrc.includes('linksCleaned: "{{count}} links cleaned"'));
+  assert.ok(i18nSrc.includes('linkCleanedSingle: "已清理 1 个链接"'));
+  assert.ok(i18nSrc.includes('linksCleaned: "已清理 {{count}} 个链接"'));
+});
+
+test("stripEmailTrackers defaults blockTrackingLinks to blockTrackers and preserves full scanning parity", () => {
+  const html = `
+    <html>
+      <head>
+        <style>.t { background: url("https://track.hubspot.com/head.gif"); } .ok { background: url("https://cdn.example.org/bg.png"); }</style>
+      </head>
+      <body>
+        <picture>
+          <source srcset="https://track.hubspot.com/s.gif 1x, https://cdn.example.org/pic.webp 2x" />
+          <img src="https://track.hubspot.com/open.gif" width="1" height="1" />
+        </picture>
+        <div style="background-image: url('https://track.hubspot.com/inline.gif')"></div>
+        <a href="https://example.org/read?id=9&amp;utm_source=digest" ping="https://beacon.vendor.net/p">Read</a>
+      </body>
+    </html>
+  `;
+
+  // Default (blockTrackers=true -> blockTrackingLinks=true)
+  const defaultRes = stripEmailTrackers(html, { senderDomain: "news@example.com" });
+  assert.ok(!defaultRes.html.includes("track.hubspot.com/head.gif"));
+  assert.ok(!defaultRes.html.includes("track.hubspot.com/s.gif"));
+  assert.ok(!defaultRes.html.includes("track.hubspot.com/open.gif"));
+  assert.ok(!defaultRes.html.includes("track.hubspot.com/inline.gif"));
+  assert.ok(!defaultRes.html.includes("ping="));
+  assert.ok(!defaultRes.html.includes("utm_source=digest"));
+  assert.ok(defaultRes.html.includes("https://cdn.example.org/bg.png"));
+  assert.ok(defaultRes.html.includes("https://cdn.example.org/pic.webp"));
+  assert.equal(defaultRes.blockedPixels, 5);
+  assert.equal(defaultRes.cleanedLinks, 1);
+
+  // blockTrackers=false (blockTrackingLinks omitted -> defaults to false!)
+  const allOffRes = stripEmailTrackers(html, {
+    senderDomain: "news@example.com",
+    blockTrackers: false,
+  });
+  assert.ok(allOffRes.html.includes("track.hubspot.com/head.gif"));
+  assert.ok(allOffRes.html.includes("track.hubspot.com/s.gif"));
+  assert.ok(allOffRes.html.includes("track.hubspot.com/open.gif"));
+  assert.ok(allOffRes.html.includes("track.hubspot.com/inline.gif"));
+  assert.ok(allOffRes.html.includes('ping="https://beacon.vendor.net/p"'));
+  assert.ok(allOffRes.html.includes("utm_source=digest"));
+  assert.equal(allOffRes.blockedPixels, 0);
+  assert.equal(allOffRes.cleanedLinks, 0);
+  assert.equal(allOffRes.blockedTotal, 0);
+  assert.equal(allOffRes.privacyReport.cleanedLinks.length, 0);
+  assert.equal(allOffRes.privacyReport.trackingLinks.length, 1);
+  assert.ok(
+    allOffRes.privacyReport.suspiciousImages.some(
+      (item) => item.url === "https://track.hubspot.com/open.gif",
+    ),
+  );
+  assert.ok(
+    allOffRes.privacyReport.suspiciousImages.some(
+      (item) => item.source === "ping" && item.url === "https://beacon.vendor.net/p",
+    ),
+  );
+
+  // blockTrackers=false with explicit blockTrackingLinks=true -> strips links only
+  const linksOnlyRes = stripEmailTrackers(html, {
+    senderDomain: "news@example.com",
+    blockTrackers: false,
+    blockTrackingLinks: true,
+  });
+  assert.ok(linksOnlyRes.html.includes("track.hubspot.com/head.gif"));
+  assert.ok(linksOnlyRes.html.includes("track.hubspot.com/open.gif"));
+  assert.ok(linksOnlyRes.html.includes('ping="https://beacon.vendor.net/p"'));
+  assert.ok(!linksOnlyRes.html.includes("utm_source=digest"));
+  assert.ok(linksOnlyRes.html.includes('href="https://example.org/read?id=9"'));
+  assert.equal(linksOnlyRes.blockedPixels, 0);
+  assert.equal(linksOnlyRes.cleanedLinks, 1);
+  assert.equal(linksOnlyRes.blockedTotal, 1);
+  assert.equal(linksOnlyRes.privacyReport.cleanedLinks.length, 1);
+  assert.ok(linksOnlyRes.privacyReport.suspiciousImages.length >= 4);
+});
+
+test("resolvePrivacyInspectorVisualState maps module icons to green when enabled and yellow when off or allowed", async () => {
+  const html = `
+    <img src="https://track.hubspot.com/open.gif" width="1" height="1" />
+    <img src="https://cdn.example.org/banner.png" width="600" height="200" />
+    <a href="https://example.org/post?id=1&utm_source=nl">Read</a>
+  `;
+  const protectedDoc = stripEmailTrackers(html, {
+    senderDomain: "news@example.com",
+    blockTrackers: true,
+    blockTrackingLinks: true,
+  });
+
+  // 1. All 3 protections enabled & remote images hidden -> all green icons & green counts
+  const allOn = resolvePrivacyInspectorVisualState({
+    report: protectedDoc.privacyReport,
+    blockTrackers: true,
+    blockExternalImages: true,
+    blockTrackingLinks: true,
+    remoteImagesHidden: true,
+    hasRemoteImages: true,
+  });
+  assert.equal(allOn.allProtected, true);
+  assert.deepEqual(allOn.trackers, {
+    protectionState: "enabled",
+    iconTone: "success",
+    countTone: "success",
+  });
+  assert.deepEqual(allOn.external, {
+    protectionState: "enabled",
+    iconTone: "success",
+    countTone: "success",
+  });
+  assert.deepEqual(allOn.links, {
+    protectionState: "enabled",
+    iconTone: "success",
+    countTone: "success",
+  });
+
+  // 2. External images manually allowed for this message -> external becomes yellow "allowed", others stay green
+  const imagesAllowed = resolvePrivacyInspectorVisualState({
+    report: protectedDoc.privacyReport,
+    blockTrackers: true,
+    blockExternalImages: true,
+    blockTrackingLinks: true,
+    remoteImagesHidden: false,
+    hasRemoteImages: true,
+  });
+  assert.equal(imagesAllowed.allProtected, false);
+  assert.equal(imagesAllowed.trackers.iconTone, "success");
+  assert.deepEqual(imagesAllowed.external, {
+    protectionState: "allowed",
+    iconTone: "warning",
+    countTone: "warning",
+  });
+  assert.equal(imagesAllowed.links.iconTone, "success");
+
+  // 3. TXT / no remote images with blockExternalImages=true -> stays green "enabled" even though remoteImagesHidden=false
+  const noRemoteImages = resolvePrivacyInspectorVisualState({
+    report: {
+      ...protectedDoc.privacyReport,
+      externalImages: [],
+      externalImageHosts: [],
+    },
+    blockTrackers: true,
+    blockExternalImages: true,
+    blockTrackingLinks: true,
+    remoteImagesHidden: false,
+    hasRemoteImages: false,
+  });
+  assert.equal(noRemoteImages.allProtected, true);
+  assert.deepEqual(noRemoteImages.external, {
+    protectionState: "enabled",
+    iconTone: "success",
+    countTone: "muted",
+  });
+
+  // 4. All 3 protections turned off in settings -> all yellow icons & yellow counts when findings exist
+  const allOffDoc = stripEmailTrackers(html, {
+    senderDomain: "news@example.com",
+    blockTrackers: false,
+    blockTrackingLinks: false,
+  });
+  const allOff = resolvePrivacyInspectorVisualState({
+    report: allOffDoc.privacyReport,
+    blockTrackers: false,
+    blockExternalImages: false,
+    blockTrackingLinks: false,
+    remoteImagesHidden: false,
+    hasRemoteImages: true,
+  });
+  assert.equal(allOff.allProtected, false);
+  assert.deepEqual(allOff.trackers, {
+    protectionState: "off",
+    iconTone: "warning",
+    countTone: "warning",
+  });
+  assert.deepEqual(allOff.external, {
+    protectionState: "off",
+    iconTone: "warning",
+    countTone: "warning",
+  });
+  assert.deepEqual(allOff.links, {
+    protectionState: "off",
+    iconTone: "warning",
+    countTone: "warning",
+  });
+
+  // 5. Protections enabled, but suspicious pixel & tracking redirect exist -> icons remain green, counts stay warning
+  const redirectHtml = `
+    <img src="https://analytics.thirdparty.net/open/banner.png?uid=123" width="600" height="200" />
+    <a href="https://click.vendor.net/redirect/abc">Open</a>
+  `;
+  const cautionDoc = stripEmailTrackers(redirectHtml, {
+    senderDomain: "news@example.com",
+    blockTrackers: true,
+    blockTrackingLinks: true,
+  });
+  assert.equal(cautionDoc.privacyReport.suspiciousImages.length, 1);
+  assert.equal(cautionDoc.privacyReport.trackingLinks.length, 1);
+  const cautionState = resolvePrivacyInspectorVisualState({
+    report: cautionDoc.privacyReport,
+    blockTrackers: true,
+    blockExternalImages: true,
+    blockTrackingLinks: true,
+    remoteImagesHidden: true,
+    hasRemoteImages: true,
+  });
+  assert.equal(cautionState.allProtected, true);
+  assert.equal(cautionState.trackers.iconTone, "success");
+  assert.equal(cautionState.trackers.countTone, "warning");
+  assert.equal(cautionState.links.iconTone, "success");
+  assert.equal(cautionState.links.countTone, "warning");
+
+  // 6. Zero findings with protections off -> icons still yellow, counts remain muted
+  const emptyDoc = stripEmailTrackers("<p>Hello world</p>", {
+    senderDomain: "news@example.com",
+    blockTrackers: false,
+    blockTrackingLinks: false,
+  });
+  const emptyOff = resolvePrivacyInspectorVisualState({
+    report: emptyDoc.privacyReport,
+    blockTrackers: false,
+    blockExternalImages: false,
+    blockTrackingLinks: false,
+    remoteImagesHidden: false,
+    hasRemoteImages: false,
+  });
+  assert.equal(emptyOff.allProtected, false);
+  assert.deepEqual(emptyOff.trackers, {
+    protectionState: "off",
+    iconTone: "warning",
+    countTone: "muted",
+  });
+  assert.deepEqual(emptyOff.external, {
+    protectionState: "off",
+    iconTone: "warning",
+    countTone: "muted",
+  });
+  assert.deepEqual(emptyOff.links, {
+    protectionState: "off",
+    iconTone: "warning",
+    countTone: "muted",
+  });
+
+  // 7. MailDetail, PrivacyModals, and i18n wire resolvePrivacyInspectorVisualState and status labels
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const [detailSrc, modalsSrc, i18nSrc] = await Promise.all([
+    readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+    readFile(join(rootDir, "client/PrivacyModals.tsx"), "utf8"),
+    readFile(join(rootDir, "client/i18n.ts"), "utf8"),
+  ]);
+  assert.ok(detailSrc.includes("blockExternalImages={!autoLoadImages}"));
+  assert.ok(modalsSrc.includes("resolvePrivacyInspectorVisualState("));
+  assert.ok(modalsSrc.includes('t("privacy.statusOff")'));
+  assert.ok(modalsSrc.includes('t("privacy.statusAllowed")'));
+  assert.ok(i18nSrc.includes("statusOff:"));
+  assert.ok(i18nSrc.includes("statusAllowed:"));
+  assert.ok(i18nSrc.includes("externalImagesAllowedNotice:"));
+  assert.ok(!modalsSrc.includes("trackerAndLinkProtectionOff"));
+  assert.ok(!modalsSrc.includes("trackerProtectionOff"));
+  assert.ok(!modalsSrc.includes("trackingLinkProtectionOff"));
+  assert.ok(!modalsSrc.includes("externalImagesProtectionOff"));
 });

@@ -431,12 +431,24 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
           />
 
           <SettingsSwitch
-            label={t("settings.autoLoadImages")}
-            hint={t("settings.autoLoadImagesHint")}
-            value={values.autoLoadImages}
+            label={t("settings.blockExternalImages")}
+            hint={t("settings.blockExternalImagesHint")}
+            value={!values.autoLoadImages}
             disabled={settings.saving}
             onValueChange={(next) => {
-              void persist({ ...values, autoLoadImages: next });
+              if (settings.saving) return;
+              void persist({ ...values, autoLoadImages: !next });
+            }}
+          />
+
+          <SettingsSwitch
+            label={t("settings.blockTrackingLinks")}
+            hint={t("settings.blockTrackingLinksHint")}
+            value={values.blockTrackingLinks}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving) return;
+              void persist({ ...values, blockTrackingLinks: next });
             }}
           />
         </SettingsCard>

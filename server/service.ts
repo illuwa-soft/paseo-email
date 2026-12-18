@@ -1672,6 +1672,7 @@ export class EmailService {
     saveToDownloads?: boolean;
     showImages?: boolean;
     blockTrackers?: boolean;
+    blockTrackingLinks?: boolean;
     locale?: string;
   }): Promise<{
     filename: string;
@@ -1736,6 +1737,7 @@ export class EmailService {
         locale: input.locale,
         showImages: input.showImages,
         blockTrackers: input.blockTrackers,
+        blockTrackingLinks: input.blockTrackingLinks,
       });
     }
 

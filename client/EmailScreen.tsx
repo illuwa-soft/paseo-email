@@ -150,6 +150,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     settings.status === "ready" ? settings.values.defaultFormat : "html";
   const blockTrackers =
     settings.status === "ready" ? Boolean(settings.values.blockTrackers) : true;
+  const blockTrackingLinks =
+    settings.status === "ready" ? Boolean(settings.values.blockTrackingLinks) : true;
   const unifiedFoldersEnabled =
     settings.status === "ready" ? Boolean(settings.values.unifiedFolders) : false;
 
@@ -823,6 +825,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             saveToDownloads,
             showImages: autoLoadImages,
             blockTrackers,
+            blockTrackingLinks,
             locale,
           });
           if (res.contentBase64 && Platform.OS === "web") {
@@ -3095,6 +3098,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         autoLoadImages={autoLoadImages}
         defaultFormat={defaultFormat}
         blockTrackers={blockTrackers}
+        blockTrackingLinks={blockTrackingLinks}
         onBack={layout.compact ? () => updateSelectedMessageRef(null) : undefined}
         onReply={handleReply}
         onForward={handleForward}

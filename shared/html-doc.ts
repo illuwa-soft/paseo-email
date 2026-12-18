@@ -23,6 +23,8 @@ export {
   isTrackingQueryParam,
   isTrackingResourceUrl,
   normalizeSenderDomain,
+  resolvePrivacyInspectorVisualState,
+  resolvePrivacyPillState,
   sameSenderHost,
   stripTrackingParamsFromUrl,
   type AnalyzePlainTextPrivacyOptions,
@@ -37,8 +39,17 @@ export {
   type OutgoingLinkInspection,
   type PrivacyConfidence,
   type PrivacyFinding,
+  type PrivacyInspectorVisualState,
+  type PrivacyModuleCountTone,
+  type PrivacyModuleIconTone,
+  type PrivacyModuleProtectionState,
+  type PrivacyModuleVisualState,
+  type PrivacyPillKind,
+  type PrivacyPillState,
   type PrivacyReasonCode,
   type PrivacySourceKind,
+  type ResolvePrivacyInspectorVisualStateInput,
+  type ResolvePrivacyPillInput,
   type TrackingLinkAnalysis,
   type TrackingLinkFinding,
 } from "./privacy";
@@ -182,6 +193,7 @@ export interface BuildEmailHtmlOptions {
   showImages?: boolean;
   allowInlineImages?: boolean;
   blockTrackers?: boolean;
+  blockTrackingLinks?: boolean;
   includeLinkInterceptor?: boolean;
   preserveImageAlt?: boolean;
   senderDomain?: string;
@@ -645,6 +657,35 @@ function evaluateImageUrlPrivacy(
   };
 }
 
+function extractUrlHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function extractStyleTagInnerCss(styleTag: string): string {
+  return styleTag.replace(/^<style\b[^>]*>/i, "").replace(/<\/style\s*>$/i, "");
+}
+
+function recordBlockedPixelDecision(
+  decision: ImagePrivacyDecision,
+  source: PrivacySourceKind,
+  fallbackReason: PrivacyReasonCode,
+  collector?: PrivacyReportCollector,
+): void {
+  if (!collector) return;
+  collector.addBlockedPixel({
+    url: decision.url,
+    host: decision.host,
+    confidence: decision.confidence,
+    reasonCode: decision.reasonCode ?? fallbackReason,
+    signals: decision.signals,
+    source,
+  });
+}
+
 function recordNonBlockedImage(
   decision: ImagePrivacyDecision,
   source: PrivacySourceKind,
@@ -845,17 +886,7 @@ function transformCssUrls(
         const blockedDecisions = decisions.filter((d) => d.block);
         if (blockedDecisions.length > 0) {
           strippedCount += 1;
-          if (collector) {
-            const primary = blockedDecisions[0];
-            collector.addBlockedPixel({
-              url: primary.url,
-              host: primary.host,
-              confidence: primary.confidence,
-              reasonCode: primary.reasonCode ?? "known_tracker_url",
-              signals: primary.signals,
-              source,
-            });
-          }
+          recordBlockedPixelDecision(blockedDecisions[0], source, "known_tracker_url", collector);
           out += "none";
         } else {
           hasKeptUrl = true;
@@ -1002,6 +1033,300 @@ function scanStartTag(
   return { tagName, rawTagName, attrs, selfClosing, tagEnd };
 }
 
+function rebuildStartTag(
+  rawTagName: string,
+  rebuiltAttrs: ReadonlyArray<string>,
+  selfClosing: boolean,
+): string {
+  const attrPart = rebuiltAttrs.length > 0 ? ` ${rebuiltAttrs.join(" ")}` : "";
+  return `<${rawTagName}${attrPart}${selfClosing ? " />" : ">"}`;
+}
+
+function processCssWithTrackerMode(
+  cssBody: string,
+  options: {
+    blockTrackers: boolean;
+    origins?: Set<string>;
+    collector?: PrivacyReportCollector;
+    senderDomain?: string;
+    source: PrivacySourceKind;
+    elementVisualSignals?: ElementVisualSignals | null;
+  },
+): {
+  css: string;
+  blockedCount: number;
+  hasRemainingImages: boolean;
+  hasRemoteImages: boolean;
+  modified: boolean;
+} {
+  const cssRes = transformCssUrls(cssBody, {
+    onlyTrackers: options.blockTrackers,
+    origins: options.origins,
+    collector: options.collector,
+    senderDomain: options.senderDomain,
+    source: options.source,
+    elementVisualSignals: options.elementVisualSignals,
+  });
+  if (options.blockTrackers) {
+    return {
+      css: cssRes.css,
+      blockedCount: cssRes.strippedCount,
+      hasRemainingImages: cssRes.hasKeptUrl,
+      hasRemoteImages: cssRes.hasRemoteUrl,
+      modified: cssRes.strippedCount > 0,
+    };
+  }
+  return {
+    css: cssBody,
+    blockedCount: 0,
+    hasRemainingImages: cssRes.hadUrl,
+    hasRemoteImages: cssRes.hasRemoteUrl,
+    modified: false,
+  };
+}
+
+function processHeadStyleTags(
+  headStyles: ReadonlyArray<string>,
+  options: {
+    blockTrackers: boolean;
+    origins: Set<string>;
+    collector: PrivacyReportCollector;
+    senderDomain?: string;
+  },
+): {
+  headStyles: string[];
+  blockedPixels: number;
+  hasRemainingImages: boolean;
+  hasRemoteImages: boolean;
+} {
+  let blockedPixels = 0;
+  let hasRemainingImages = false;
+  let hasRemoteImages = false;
+  const processedStyles = headStyles.map((styleTag) => {
+    const inner = extractStyleTagInnerCss(styleTag);
+    const cssRes = processCssWithTrackerMode(inner, {
+      blockTrackers: options.blockTrackers,
+      origins: options.origins,
+      collector: options.collector,
+      senderDomain: options.senderDomain,
+      source: "css_style",
+    });
+    blockedPixels += cssRes.blockedCount;
+    if (cssRes.hasRemainingImages) hasRemainingImages = true;
+    if (cssRes.hasRemoteImages) hasRemoteImages = true;
+    return options.blockTrackers ? `<style>${cssRes.css}</style>` : styleTag;
+  });
+  return {
+    headStyles: processedStyles,
+    blockedPixels,
+    hasRemainingImages,
+    hasRemoteImages,
+  };
+}
+
+function collectSourceTagUrls(attrs: ReadonlyArray<ScannedAttr>): string[] {
+  const urls: string[] = [];
+  for (const attr of attrs) {
+    if (attr.name === "src" && attr.hasValue && attr.value.trim().length > 0) {
+      urls.push(decodeBasicHtmlEntities(attr.value).trim());
+    } else if (attr.name === "srcset" && attr.hasValue && attr.value.trim().length > 0) {
+      urls.push(...extractSrcsetUrls(attr.value));
+    }
+  }
+  return urls;
+}
+
+function collectImgTagUrls(attrs: ReadonlyArray<ScannedAttr>, decodedSrc: string): string[] {
+  const urls: string[] = [];
+  if (decodedSrc) urls.push(decodedSrc);
+  for (const attr of attrs) {
+    if (attr.name === "srcset" && attr.hasValue) {
+      urls.push(...extractSrcsetUrls(attr.value));
+    }
+  }
+  return urls;
+}
+
+function scanImageUrlsNonBlocking(
+  urls: ReadonlyArray<string>,
+  options: {
+    visualSignals: ElementVisualSignals | null;
+    source: PrivacySourceKind;
+    origins?: Set<string>;
+    collector?: PrivacyReportCollector;
+    senderDomain?: string;
+  },
+): { hasRemoteImages: boolean } {
+  let hasRemoteImages = false;
+  for (const u of urls) {
+    const decision = evaluateImageUrlPrivacy(
+      u,
+      options.visualSignals,
+      options.source,
+      options.senderDomain,
+    );
+    if (decision.isRemote) {
+      hasRemoteImages = true;
+      recordNonBlockedImage(decision, options.source, options.origins, options.collector);
+    }
+  }
+  return { hasRemoteImages };
+}
+
+function scanInlineStyleUrlsNonBlocking(
+  attrs: ReadonlyArray<ScannedAttr>,
+  options: {
+    visualSignals: ElementVisualSignals | null;
+    origins?: Set<string>;
+    collector?: PrivacyReportCollector;
+    senderDomain?: string;
+  },
+): { hasRemoteImages: boolean } {
+  let hasRemoteImages = false;
+  for (const attr of attrs) {
+    if (attr.name === "style" && attr.hasValue) {
+      const cssRes = transformCssUrls(decodeBasicHtmlEntities(attr.value), {
+        origins: options.origins,
+        collector: options.collector,
+        senderDomain: options.senderDomain,
+        source: "css_inline",
+        elementVisualSignals: options.visualSignals,
+      });
+      if (cssRes.hasRemoteUrl) hasRemoteImages = true;
+    }
+  }
+  return { hasRemoteImages };
+}
+
+function filterTrackerSrcsetEntries(
+  evaluated: ReadonlyArray<{ entry: SrcsetEntry; decision: ImagePrivacyDecision }>,
+  source: PrivacySourceKind,
+  origins: Set<string>,
+  collector: PrivacyReportCollector,
+): {
+  keptEntries: SrcsetEntry[];
+  blockedCount: number;
+  hasRemoteImages: boolean;
+} {
+  const keptEntries: SrcsetEntry[] = [];
+  let blockedCount = 0;
+  let hasRemoteImages = false;
+  for (const { entry, decision } of evaluated) {
+    if (decision.block) {
+      blockedCount += 1;
+      recordBlockedPixelDecision(decision, source, "known_tracker_url", collector);
+    } else {
+      keptEntries.push(entry);
+      if (decision.isRemote) {
+        hasRemoteImages = true;
+        recordNonBlockedImage(decision, source, origins, collector);
+      }
+    }
+  }
+  return { keptEntries, blockedCount, hasRemoteImages };
+}
+
+function inspectLinkPingAttribute(
+  rawAttrValue: string,
+  blockTrackers: boolean,
+  collector?: PrivacyReportCollector,
+): { blocked: boolean } {
+  const rawPing = decodeBasicHtmlEntities(rawAttrValue).trim();
+  const firstUrl = rawPing.split(/\s+/).find((token) => isRemoteHttpUrl(token)) ?? rawPing;
+  const pingHost = extractUrlHostname(firstUrl);
+  if (blockTrackers) {
+    collector?.addBlockedPixel({
+      url: firstUrl,
+      host: pingHost,
+      confidence: "high",
+      reasonCode: "link_ping_attribute",
+      signals: ["ping_attribute"],
+      source: "ping",
+    });
+    return { blocked: true };
+  }
+  if (firstUrl && collector) {
+    collector.addSuspiciousImage({
+      url: firstUrl,
+      host: pingHost,
+      confidence: "high",
+      reasonCode: "link_ping_attribute",
+      signals: ["ping_attribute"],
+      source: "ping",
+    });
+  }
+  return { blocked: false };
+}
+
+function recordDetectedTrackingLink(
+  rawUrl: string,
+  source: "link" | "plain_text",
+  collector: PrivacyReportCollector,
+  senderDomain?: string,
+): void {
+  const trackingLink = inspectTrackingLink(rawUrl, senderDomain);
+  if (trackingLink) {
+    collector.addTrackingLink({
+      ...trackingLink,
+      source,
+    });
+    return;
+  }
+  const cleaned = stripTrackingParamsFromUrl(rawUrl);
+  if (cleaned.strippedCount > 0) {
+    const trimmedUrl = rawUrl.trim();
+    collector.addTrackingLink({
+      url: trimmedUrl,
+      host: extractUrlHostname(trimmedUrl),
+      confidence: "low",
+      reasonCode: "tracking_query_params",
+      signals: ["tracking_query_params"],
+      isRedirect: false,
+      cleanedUrl: cleaned.url,
+      removedParams: cleaned.removedParams,
+      source,
+    });
+  }
+}
+
+function processLinkHrefAttribute(
+  rawAttrValue: string,
+  blockTrackingLinks: boolean,
+  collector: PrivacyReportCollector,
+  senderDomain?: string,
+): { cleanedHref: string | null } {
+  const decodedHref = decodeBasicHtmlEntities(rawAttrValue);
+  if (!blockTrackingLinks) {
+    recordDetectedTrackingLink(decodedHref, "link", collector, senderDomain);
+    return { cleanedHref: null };
+  }
+  const cleaned = stripTrackingParamsFromUrl(decodedHref);
+  const trackingLink = inspectTrackingLink(decodedHref, senderDomain);
+  if (trackingLink) {
+    collector.addTrackingLink({
+      ...trackingLink,
+      ...(cleaned.strippedCount > 0
+        ? { cleanedUrl: cleaned.url, removedParams: cleaned.removedParams }
+        : {}),
+      source: "link",
+    });
+  }
+  if (cleaned.strippedCount > 0) {
+    if (!trackingLink) {
+      const trimmedHref = decodedHref.trim();
+      collector.addCleanedLink({
+        originalUrl: trimmedHref,
+        cleanedUrl: cleaned.url,
+        host: extractUrlHostname(trimmedHref),
+        removedParams: cleaned.removedParams,
+        source: "link",
+      });
+    }
+    return { cleanedHref: cleaned.url };
+  }
+  return { cleanedHref: null };
+}
+
 function scanBareTextForTrackingLinks(
   textChunk: string,
   collector: PrivacyReportCollector,
@@ -1014,34 +1339,7 @@ function scanBareTextForTrackingLinks(
   const urls = extractPlainTextUrls(decoded, budget.remaining);
   budget.remaining -= urls.length;
   for (const rawUrl of urls) {
-    const trackingLink = inspectTrackingLink(rawUrl, senderDomain);
-    if (trackingLink) {
-      collector.addTrackingLink({
-        ...trackingLink,
-        source: "plain_text",
-      });
-      continue;
-    }
-    const cleaned = stripTrackingParamsFromUrl(rawUrl);
-    if (cleaned.strippedCount > 0) {
-      let host = "";
-      try {
-        host = new URL(rawUrl).hostname.toLowerCase();
-      } catch {
-        // ignore
-      }
-      collector.addTrackingLink({
-        url: rawUrl,
-        host,
-        confidence: "low",
-        reasonCode: "tracking_query_params",
-        signals: ["tracking_query_params"],
-        isRedirect: false,
-        cleanedUrl: cleaned.url,
-        removedParams: cleaned.removedParams,
-        source: "plain_text",
-      });
-    }
+    recordDetectedTrackingLink(rawUrl, "plain_text", collector, senderDomain);
   }
 }
 
@@ -1180,22 +1478,19 @@ function processHtmlImages(
 
     // Handle <source> tags (e.g. inside <picture>)
     if (tagName === "source") {
-      const sourceUrls: string[] = [];
-      for (const attr of attrs) {
-        if (attr.name === "src" && attr.hasValue && attr.value.trim().length > 0) {
-          sourceUrls.push(decodeBasicHtmlEntities(attr.value).trim());
-        } else if (attr.name === "srcset" && attr.hasValue && attr.value.trim().length > 0) {
-          sourceUrls.push(...extractSrcsetUrls(attr.value));
-        }
-      }
+      const sourceUrls = collectSourceTagUrls(attrs);
       if (sourceUrls.length > 0) {
         hasImages = true;
-        for (const u of sourceUrls) {
-          const decision = evaluateImageUrlPrivacy(u, null, "source", senderDomain);
-          if (decision.isRemote) {
-            hasRemoteImages = true;
-            recordNonBlockedImage(decision, "source", origins, collector);
-          }
+        if (
+          scanImageUrlsNonBlocking(sourceUrls, {
+            visualSignals: null,
+            source: "source",
+            origins,
+            collector,
+            senderDomain,
+          }).hasRemoteImages
+        ) {
+          hasRemoteImages = true;
         }
         if (!needFullScan) return { html, hasImages: true, hasRemoteImages };
         if (strip) {
@@ -1213,23 +1508,18 @@ function processHtmlImages(
       hasImages = true;
       const srcAttr = attrs.find((attr) => attr.name === "src" && attr.hasValue);
       const decodedSrc = srcAttr ? decodeBasicHtmlEntities(srcAttr.value).trim() : "";
-      const srcsetAttr = attrs.find((attr) => attr.name === "srcset" && attr.hasValue);
-      const srcsetUrls = srcsetAttr ? extractSrcsetUrls(srcsetAttr.value) : [];
       const visualSignals = collector ? inspectElementVisualSignals(attrs) : null;
 
-      if (decodedSrc) {
-        const decision = evaluateImageUrlPrivacy(decodedSrc, visualSignals, "img", senderDomain);
-        if (decision.isRemote) {
-          hasRemoteImages = true;
-          recordNonBlockedImage(decision, "img", origins, collector);
-        }
-      }
-      for (const su of srcsetUrls) {
-        const decision = evaluateImageUrlPrivacy(su, visualSignals, "img", senderDomain);
-        if (decision.isRemote) {
-          hasRemoteImages = true;
-          recordNonBlockedImage(decision, "img", origins, collector);
-        }
+      if (
+        scanImageUrlsNonBlocking(collectImgTagUrls(attrs, decodedSrc), {
+          visualSignals,
+          source: "img",
+          origins,
+          collector,
+          senderDomain,
+        }).hasRemoteImages
+      ) {
+        hasRemoteImages = true;
       }
 
       if (!needFullScan) return { html, hasImages: true, hasRemoteImages };
@@ -1265,28 +1555,25 @@ function processHtmlImages(
           }
           rebuiltImgAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
         }
-        if (imgModified) {
-          const attrPart = rebuiltImgAttrs.length > 0 ? ` ${rebuiltImgAttrs.join(" ")}` : "";
-          out.push(`<${rawTagName}${attrPart}${selfClosing ? " />" : ">"}`);
-        } else {
-          out.push(html.slice(lt, tagEnd));
-        }
+        out.push(
+          imgModified
+            ? rebuildStartTag(rawTagName, rebuiltImgAttrs, selfClosing)
+            : html.slice(lt, tagEnd),
+        );
         i = tagEnd;
         continue;
       }
 
       if (origins || collector) {
-        for (const attr of attrs) {
-          if (attr.name === "style" && attr.hasValue) {
-            const cssRes = transformCssUrls(decodeBasicHtmlEntities(attr.value), {
-              origins,
-              collector,
-              senderDomain,
-              source: "css_inline",
-              elementVisualSignals: visualSignals,
-            });
-            if (cssRes.hasRemoteUrl) hasRemoteImages = true;
-          }
+        if (
+          scanInlineStyleUrlsNonBlocking(attrs, {
+            visualSignals,
+            origins,
+            collector,
+            senderDomain,
+          }).hasRemoteImages
+        ) {
+          hasRemoteImages = true;
         }
       }
       if (strip && preserveAlt) {
@@ -1314,24 +1601,7 @@ function processHtmlImages(
 
     for (const attr of attrs) {
       if (collector && (tagName === "a" || tagName === "area") && attr.name === "ping") {
-        const rawPing = decodeBasicHtmlEntities(attr.value).trim();
-        const firstUrl = rawPing.split(/\s+/).find((token) => isRemoteHttpUrl(token)) ?? rawPing;
-        let pingHost = "";
-        try {
-          pingHost = new URL(firstUrl).hostname.toLowerCase();
-        } catch {
-          // ignore
-        }
-        if (firstUrl) {
-          collector.addSuspiciousImage({
-            url: firstUrl,
-            host: pingHost,
-            confidence: "high",
-            reasonCode: "link_ping_attribute",
-            signals: ["ping_attribute"],
-            source: "ping",
-          });
-        }
+        inspectLinkPingAttribute(attr.value, false, collector);
       }
 
       if (
@@ -1340,36 +1610,12 @@ function processHtmlImages(
         attr.name === "href" &&
         attr.hasValue
       ) {
-        const decodedHref = decodeBasicHtmlEntities(attr.value);
-        const trackingLink = inspectTrackingLink(decodedHref, senderDomain);
-        if (trackingLink) {
-          collector.addTrackingLink({
-            ...trackingLink,
-            source: "link",
-          });
-        } else {
-          const cleaned = stripTrackingParamsFromUrl(decodedHref);
-          if (cleaned.strippedCount > 0) {
-            const trimmedHref = decodedHref.trim();
-            let linkHost = "";
-            try {
-              linkHost = new URL(trimmedHref).hostname.toLowerCase();
-            } catch {
-              // ignore
-            }
-            collector.addTrackingLink({
-              url: trimmedHref,
-              host: linkHost,
-              confidence: "low",
-              reasonCode: "tracking_query_params",
-              signals: ["tracking_query_params"],
-              isRedirect: false,
-              cleanedUrl: cleaned.url,
-              removedParams: cleaned.removedParams,
-              source: "link",
-            });
-          }
-        }
+        recordDetectedTrackingLink(
+          decodeBasicHtmlEntities(attr.value),
+          "link",
+          collector,
+          senderDomain,
+        );
       }
 
       if (attr.name === "background" && attr.value.trim().length > 0) {
@@ -1422,12 +1668,9 @@ function processHtmlImages(
     }
 
     if (strip) {
-      if (tagModified) {
-        const attrPart = rebuiltAttrs.length > 0 ? ` ${rebuiltAttrs.join(" ")}` : "";
-        out.push(`<${rawTagName}${attrPart}${selfClosing ? " />" : ">"}`);
-      } else {
-        out.push(html.slice(lt, tagEnd));
-      }
+      out.push(
+        tagModified ? rebuildStartTag(rawTagName, rebuiltAttrs, selfClosing) : html.slice(lt, tagEnd),
+      );
     }
 
     i = tagEnd;
@@ -1441,6 +1684,7 @@ function processHtmlTrackers(
   origins: Set<string>,
   collector: PrivacyReportCollector,
   senderDomain?: string,
+  options?: { blockTrackers?: boolean; blockTrackingLinks?: boolean },
 ): {
   html: string;
   blockedPixels: number;
@@ -1448,6 +1692,8 @@ function processHtmlTrackers(
   hasRemainingImages: boolean;
   hasRemoteImages: boolean;
 } {
+  const blockTrackers = options?.blockTrackers ?? true;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
   const out: string[] = [];
   let blockedPixels = 0;
   let cleanedLinks = 0;
@@ -1530,20 +1776,16 @@ function processHtmlTrackers(
       const cssEnd = closeMatch ? tagEnd + closeMatch.index : len;
       const afterClose = closeMatch ? cssEnd + closeMatch[0].length : len;
       const cssBody = html.slice(tagEnd, cssEnd);
-      const cssRes = transformCssUrls(cssBody, {
-        onlyTrackers: true,
+      const cssRes = processCssWithTrackerMode(cssBody, {
+        blockTrackers,
         origins,
         collector,
         senderDomain,
         source: "css_style",
       });
-      blockedPixels += cssRes.strippedCount;
-      if (cssRes.hasKeptUrl) {
-        hasRemainingImages = true;
-      }
-      if (cssRes.hasRemoteUrl) {
-        hasRemoteImages = true;
-      }
+      blockedPixels += cssRes.blockedCount;
+      if (cssRes.hasRemainingImages) hasRemainingImages = true;
+      if (cssRes.hasRemoteImages) hasRemoteImages = true;
       out.push(openTag);
       out.push(cssRes.css);
       if (closeMatch) out.push(closeMatch[0]);
@@ -1553,152 +1795,164 @@ function processHtmlTrackers(
 
     // Handle <source> tags (e.g. inside <picture>)
     if (tagName === "source") {
-      const srcAttrDecisions = new Map<ScannedAttr, ImagePrivacyDecision>();
-      const srcsetAttrEvaluations = new Map<
-        ScannedAttr,
-        Array<{ entry: SrcsetEntry; decision: ImagePrivacyDecision }>
-      >();
-      const allDecisions: ImagePrivacyDecision[] = [];
-
-      for (const attr of attrs) {
-        if (attr.name === "src" && attr.hasValue && attr.value.trim().length > 0) {
-          const decision = evaluateImageUrlPrivacy(
-            decodeBasicHtmlEntities(attr.value).trim(),
-            null,
-            "source",
-            senderDomain,
-          );
-          srcAttrDecisions.set(attr, decision);
-          allDecisions.push(decision);
-        } else if (attr.name === "srcset" && attr.hasValue && attr.value.trim().length > 0) {
-          const evaluated = parseSrcsetEntries(attr.value).map((entry) => ({
-            entry,
-            decision: evaluateImageUrlPrivacy(entry.url, null, "source", senderDomain),
-          }));
-          if (evaluated.length > 0) {
-            srcsetAttrEvaluations.set(attr, evaluated);
-            for (const item of evaluated) {
-              allDecisions.push(item.decision);
-            }
+      if (!blockTrackers) {
+        const sourceUrls = collectSourceTagUrls(attrs);
+        if (sourceUrls.length > 0) {
+          hasRemainingImages = true;
+          if (
+            scanImageUrlsNonBlocking(sourceUrls, {
+              visualSignals: null,
+              source: "source",
+              origins,
+              collector,
+              senderDomain,
+            }).hasRemoteImages
+          ) {
+            hasRemoteImages = true;
           }
-        }
-      }
-
-      if (allDecisions.length > 0) {
-        const allBlocked = allDecisions.every((d) => d.block);
-        if (allBlocked) {
-          blockedPixels += 1;
-          const primary = allDecisions[0];
-          collector.addBlockedPixel({
-            url: primary.url,
-            host: primary.host,
-            confidence: primary.confidence,
-            reasonCode: primary.reasonCode ?? "known_tracker_url",
-            signals: primary.signals,
-            source: "source",
-          });
+          out.push(html.slice(lt, tagEnd));
           i = tagEnd;
           continue;
         }
-
-        hasRemainingImages = true;
-        let sourceModified = false;
-        const rebuiltSourceAttrs: string[] = [];
+      } else {
+        const srcAttrDecisions = new Map<ScannedAttr, ImagePrivacyDecision>();
+        const srcsetAttrEvaluations = new Map<
+          ScannedAttr,
+          Array<{ entry: SrcsetEntry; decision: ImagePrivacyDecision }>
+        >();
+        const allDecisions: ImagePrivacyDecision[] = [];
 
         for (const attr of attrs) {
-          const srcDecision = srcAttrDecisions.get(attr);
-          if (srcDecision) {
-            if (srcDecision.block) {
-              sourceModified = true;
-              blockedPixels += 1;
-              collector.addBlockedPixel({
-                url: srcDecision.url,
-                host: srcDecision.host,
-                confidence: srcDecision.confidence,
-                reasonCode: srcDecision.reasonCode ?? "known_tracker_url",
-                signals: srcDecision.signals,
-                source: "source",
-              });
-              continue;
+          if (attr.name === "src" && attr.hasValue && attr.value.trim().length > 0) {
+            const decision = evaluateImageUrlPrivacy(
+              decodeBasicHtmlEntities(attr.value).trim(),
+              null,
+              "source",
+              senderDomain,
+            );
+            srcAttrDecisions.set(attr, decision);
+            allDecisions.push(decision);
+          } else if (attr.name === "srcset" && attr.hasValue && attr.value.trim().length > 0) {
+            const evaluated = parseSrcsetEntries(attr.value).map((entry) => ({
+              entry,
+              decision: evaluateImageUrlPrivacy(entry.url, null, "source", senderDomain),
+            }));
+            if (evaluated.length > 0) {
+              srcsetAttrEvaluations.set(attr, evaluated);
+              for (const item of evaluated) {
+                allDecisions.push(item.decision);
+              }
             }
-            if (srcDecision.isRemote) {
-              hasRemoteImages = true;
-              recordNonBlockedImage(srcDecision, "source", origins, collector);
-            }
-            rebuiltSourceAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
+          }
+        }
+
+        if (allDecisions.length > 0) {
+          const allBlocked = allDecisions.every((d) => d.block);
+          if (allBlocked) {
+            blockedPixels += 1;
+            recordBlockedPixelDecision(allDecisions[0], "source", "known_tracker_url", collector);
+            i = tagEnd;
             continue;
           }
 
-          const srcsetEvaluated = srcsetAttrEvaluations.get(attr);
-          if (srcsetEvaluated) {
-            const keptEntries: SrcsetEntry[] = [];
-            let attrBlockedCount = 0;
-            for (const { entry, decision } of srcsetEvaluated) {
-              if (decision.block) {
-                attrBlockedCount += 1;
+          hasRemainingImages = true;
+          let sourceModified = false;
+          const rebuiltSourceAttrs: string[] = [];
+
+          for (const attr of attrs) {
+            const srcDecision = srcAttrDecisions.get(attr);
+            if (srcDecision) {
+              if (srcDecision.block) {
+                sourceModified = true;
                 blockedPixels += 1;
-                collector.addBlockedPixel({
-                  url: decision.url,
-                  host: decision.host,
-                  confidence: decision.confidence,
-                  reasonCode: decision.reasonCode ?? "known_tracker_url",
-                  signals: decision.signals,
-                  source: "source",
-                });
-              } else {
-                keptEntries.push(entry);
-                if (decision.isRemote) {
-                  hasRemoteImages = true;
-                  recordNonBlockedImage(decision, "source", origins, collector);
-                }
+                recordBlockedPixelDecision(srcDecision, "source", "known_tracker_url", collector);
+                continue;
               }
-            }
-            if (attrBlockedCount > 0) {
-              sourceModified = true;
-              if (keptEntries.length > 0) {
-                rebuiltSourceAttrs.push(
-                  `srcset="${escapeHtmlAttrValue(formatSrcsetEntries(keptEntries))}"`,
-                );
+              if (srcDecision.isRemote) {
+                hasRemoteImages = true;
+                recordNonBlockedImage(srcDecision, "source", origins, collector);
               }
+              rebuiltSourceAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
               continue;
             }
+
+            const srcsetEvaluated = srcsetAttrEvaluations.get(attr);
+            if (srcsetEvaluated) {
+              const filtered = filterTrackerSrcsetEntries(
+                srcsetEvaluated,
+                "source",
+                origins,
+                collector,
+              );
+              blockedPixels += filtered.blockedCount;
+              if (filtered.hasRemoteImages) hasRemoteImages = true;
+              if (filtered.blockedCount > 0) {
+                sourceModified = true;
+                if (filtered.keptEntries.length > 0) {
+                  rebuiltSourceAttrs.push(
+                    `srcset="${escapeHtmlAttrValue(formatSrcsetEntries(filtered.keptEntries))}"`,
+                  );
+                }
+                continue;
+              }
+              rebuiltSourceAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
+              continue;
+            }
+
             rebuiltSourceAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
-            continue;
           }
 
-          rebuiltSourceAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
+          out.push(
+            sourceModified
+              ? rebuildStartTag(rawTagName, rebuiltSourceAttrs, selfClosing)
+              : html.slice(lt, tagEnd),
+          );
+          i = tagEnd;
+          continue;
         }
-
-        if (sourceModified) {
-          const attrPart = rebuiltSourceAttrs.length > 0 ? ` ${rebuiltSourceAttrs.join(" ")}` : "";
-          out.push(`<${rawTagName}${attrPart}${selfClosing ? " />" : ">"}`);
-        } else {
-          out.push(html.slice(lt, tagEnd));
-        }
-        i = tagEnd;
-        continue;
       }
     }
 
-    // Handle <img> tags: remove tracking pixels completely, keep legitimate images
+    // Handle <img> tags: remove tracking pixels completely when blockTrackers is enabled
     if (tagName === "img") {
       const srcAttr = attrs.find((attr) => attr.name === "src" && attr.hasValue);
       const decodedSrc = srcAttr ? decodeBasicHtmlEntities(srcAttr.value).trim() : "";
       const visualSignals = inspectElementVisualSignals(attrs);
+
+      if (!blockTrackers) {
+        hasRemainingImages = true;
+        if (
+          scanImageUrlsNonBlocking(collectImgTagUrls(attrs, decodedSrc), {
+            visualSignals,
+            source: "img",
+            origins,
+            collector,
+            senderDomain,
+          }).hasRemoteImages
+        ) {
+          hasRemoteImages = true;
+        }
+        if (
+          scanInlineStyleUrlsNonBlocking(attrs, {
+            visualSignals,
+            origins,
+            collector,
+            senderDomain,
+          }).hasRemoteImages
+        ) {
+          hasRemoteImages = true;
+        }
+        out.push(html.slice(lt, tagEnd));
+        i = tagEnd;
+        continue;
+      }
 
       let srcDecision: ImagePrivacyDecision | null = null;
       if (decodedSrc) {
         srcDecision = evaluateImageUrlPrivacy(decodedSrc, visualSignals, "img", senderDomain);
         if (srcDecision.block) {
           blockedPixels += 1;
-          collector.addBlockedPixel({
-            url: srcDecision.url,
-            host: srcDecision.host,
-            confidence: srcDecision.confidence,
-            reasonCode: srcDecision.reasonCode ?? "known_tracker_url",
-            signals: srcDecision.signals,
-            source: "img",
-          });
+          recordBlockedPixelDecision(srcDecision, "img", "known_tracker_url", collector);
           i = tagEnd;
           continue;
         }
@@ -1730,15 +1984,7 @@ function processHtmlTrackers(
         allSrcsetDecisions.every((d) => d.block)
       ) {
         blockedPixels += 1;
-        const primary = allSrcsetDecisions[0];
-        collector.addBlockedPixel({
-          url: primary.url,
-          host: primary.host,
-          confidence: primary.confidence,
-          reasonCode: primary.reasonCode ?? "known_tracker_url",
-          signals: primary.signals,
-          source: "img",
-        });
+        recordBlockedPixelDecision(allSrcsetDecisions[0], "img", "known_tracker_url", collector);
         i = tagEnd;
         continue;
       }
@@ -1755,33 +2001,14 @@ function processHtmlTrackers(
       for (const attr of attrs) {
         const srcsetEvaluated = srcsetAttrEvaluations.get(attr);
         if (srcsetEvaluated) {
-          const keptEntries: SrcsetEntry[] = [];
-          let attrBlockedCount = 0;
-          for (const { entry, decision } of srcsetEvaluated) {
-            if (decision.block) {
-              attrBlockedCount += 1;
-              blockedPixels += 1;
-              collector.addBlockedPixel({
-                url: decision.url,
-                host: decision.host,
-                confidence: decision.confidence,
-                reasonCode: decision.reasonCode ?? "known_tracker_url",
-                signals: decision.signals,
-                source: "img",
-              });
-            } else {
-              keptEntries.push(entry);
-              if (decision.isRemote) {
-                hasRemoteImages = true;
-                recordNonBlockedImage(decision, "img", origins, collector);
-              }
-            }
-          }
-          if (attrBlockedCount > 0) {
+          const filtered = filterTrackerSrcsetEntries(srcsetEvaluated, "img", origins, collector);
+          blockedPixels += filtered.blockedCount;
+          if (filtered.hasRemoteImages) hasRemoteImages = true;
+          if (filtered.blockedCount > 0) {
             imgModified = true;
-            if (keptEntries.length > 0) {
+            if (filtered.keptEntries.length > 0) {
               rebuiltImgAttrs.push(
-                `srcset="${escapeHtmlAttrValue(formatSrcsetEntries(keptEntries))}"`,
+                `srcset="${escapeHtmlAttrValue(formatSrcsetEntries(filtered.keptEntries))}"`,
               );
             }
             continue;
@@ -1791,18 +2018,17 @@ function processHtmlTrackers(
         }
 
         if (attr.name === "style" && attr.hasValue) {
-          const decodedStyle = decodeBasicHtmlEntities(attr.value);
-          const cssRes = transformCssUrls(decodedStyle, {
-            onlyTrackers: true,
+          const cssRes = processCssWithTrackerMode(decodeBasicHtmlEntities(attr.value), {
+            blockTrackers: true,
             origins,
             collector,
             senderDomain,
             source: "css_inline",
             elementVisualSignals: visualSignals,
           });
-          blockedPixels += cssRes.strippedCount;
-          if (cssRes.hasRemoteUrl) hasRemoteImages = true;
-          if (cssRes.strippedCount > 0) {
+          blockedPixels += cssRes.blockedCount;
+          if (cssRes.hasRemoteImages) hasRemoteImages = true;
+          if (cssRes.modified) {
             imgModified = true;
             rebuiltImgAttrs.push(`style="${escapeHtmlAttrValue(cssRes.css)}"`);
             continue;
@@ -1810,12 +2036,11 @@ function processHtmlTrackers(
         }
         rebuiltImgAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
       }
-      if (imgModified) {
-        const attrPart = rebuiltImgAttrs.length > 0 ? ` ${rebuiltImgAttrs.join(" ")}` : "";
-        out.push(`<${rawTagName}${attrPart}${selfClosing ? " />" : ">"}`);
-      } else {
-        out.push(html.slice(lt, tagEnd));
-      }
+      out.push(
+        imgModified
+          ? rebuildStartTag(rawTagName, rebuiltImgAttrs, selfClosing)
+          : html.slice(lt, tagEnd),
+      );
       i = tagEnd;
       continue;
     }
@@ -1833,59 +2058,24 @@ function processHtmlTrackers(
 
     for (const attr of attrs) {
       if ((tagName === "a" || tagName === "area") && attr.name === "ping") {
-        tagModified = true;
-        blockedPixels += 1;
-        const rawPing = decodeBasicHtmlEntities(attr.value).trim();
-        const firstUrl = rawPing.split(/\s+/).find((token) => isRemoteHttpUrl(token)) ?? rawPing;
-        let pingHost = "";
-        try {
-          pingHost = new URL(firstUrl).hostname.toLowerCase();
-        } catch {
-          // ignore
+        if (inspectLinkPingAttribute(attr.value, blockTrackers, collector).blocked) {
+          tagModified = true;
+          blockedPixels += 1;
+          continue;
         }
-        collector.addBlockedPixel({
-          url: firstUrl,
-          host: pingHost,
-          confidence: "high",
-          reasonCode: "link_ping_attribute",
-          signals: ["ping_attribute"],
-          source: "ping",
-        });
-        continue;
       }
 
       if ((tagName === "a" || tagName === "area") && attr.name === "href" && attr.hasValue) {
-        const decodedHref = decodeBasicHtmlEntities(attr.value);
-        const cleaned = stripTrackingParamsFromUrl(decodedHref);
-        const trackingLink = inspectTrackingLink(decodedHref, senderDomain);
-        if (trackingLink) {
-          collector.addTrackingLink({
-            ...trackingLink,
-            ...(cleaned.strippedCount > 0
-              ? { cleanedUrl: cleaned.url, removedParams: cleaned.removedParams }
-              : {}),
-            source: "link",
-          });
-        }
-        if (cleaned.strippedCount > 0) {
+        const { cleanedHref } = processLinkHrefAttribute(
+          attr.value,
+          blockTrackingLinks,
+          collector,
+          senderDomain,
+        );
+        if (cleanedHref !== null) {
           tagModified = true;
           cleanedLinks += 1;
-          if (!trackingLink) {
-            let linkHost = "";
-            try {
-              linkHost = new URL(decodedHref.trim()).hostname.toLowerCase();
-            } catch {
-              // ignore
-            }
-            collector.addCleanedLink({
-              originalUrl: decodedHref.trim(),
-              cleanedUrl: cleaned.url,
-              host: linkHost,
-              removedParams: cleaned.removedParams,
-              source: "link",
-            });
-          }
-          rebuiltAttrs.push(`href="${escapeHtmlAttrValue(cleaned.url)}"`);
+          rebuiltAttrs.push(`href="${escapeHtmlAttrValue(cleanedHref)}"`);
           continue;
         }
       }
@@ -1898,17 +2088,10 @@ function processHtmlTrackers(
           "background_attr",
           senderDomain,
         );
-        if (decision.block) {
+        if (blockTrackers && decision.block) {
           tagModified = true;
           blockedPixels += 1;
-          collector.addBlockedPixel({
-            url: decision.url,
-            host: decision.host,
-            confidence: decision.confidence,
-            reasonCode: decision.reasonCode ?? "css_background_pixel",
-            signals: decision.signals,
-            source: "background_attr",
-          });
+          recordBlockedPixelDecision(decision, "background_attr", "css_background_pixel", collector);
           continue;
         }
         hasRemainingImages = true;
@@ -1919,23 +2102,18 @@ function processHtmlTrackers(
       }
 
       if (attr.name === "style" && attr.hasValue) {
-        const decodedStyle = decodeBasicHtmlEntities(attr.value);
-        const cssRes = transformCssUrls(decodedStyle, {
-          onlyTrackers: true,
+        const cssRes = processCssWithTrackerMode(decodeBasicHtmlEntities(attr.value), {
+          blockTrackers,
           origins,
           collector,
           senderDomain,
           source: "css_inline",
           elementVisualSignals: visualSignals,
         });
-        blockedPixels += cssRes.strippedCount;
-        if (cssRes.hasKeptUrl) {
-          hasRemainingImages = true;
-        }
-        if (cssRes.hasRemoteUrl) {
-          hasRemoteImages = true;
-        }
-        if (cssRes.strippedCount > 0) {
+        blockedPixels += cssRes.blockedCount;
+        if (cssRes.hasRemainingImages) hasRemainingImages = true;
+        if (cssRes.hasRemoteImages) hasRemoteImages = true;
+        if (cssRes.modified) {
           tagModified = true;
           rebuiltAttrs.push(`style="${escapeHtmlAttrValue(cssRes.css)}"`);
           continue;
@@ -1945,12 +2123,9 @@ function processHtmlTrackers(
       rebuiltAttrs.push(html.slice(attr.rawStart, attr.rawEnd));
     }
 
-    if (tagModified) {
-      const attrPart = rebuiltAttrs.length > 0 ? ` ${rebuiltAttrs.join(" ")}` : "";
-      out.push(`<${rawTagName}${attrPart}${selfClosing ? " />" : ">"}`);
-    } else {
-      out.push(html.slice(lt, tagEnd));
-    }
+    out.push(
+      tagModified ? rebuildStartTag(rawTagName, rebuiltAttrs, selfClosing) : html.slice(lt, tagEnd),
+    );
 
     i = tagEnd;
   }
@@ -1966,36 +2141,29 @@ function processHtmlTrackers(
 
 export function stripEmailTrackers(
   bodyHtml: string,
-  options?: { senderDomain?: string },
+  options?: { senderDomain?: string; blockTrackers?: boolean; blockTrackingLinks?: boolean },
 ): TrackerSanitizeResult {
   const senderDomain = normalizeSenderDomain(options?.senderDomain) ?? undefined;
+  const blockTrackers = options?.blockTrackers ?? true;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
   const { headStyles, bodyContent } = extractDocumentParts(bodyHtml);
   const origins = new Set<string>();
   const collector = new PrivacyReportCollector();
-  let blockedPixels = 0;
-  let hasRemainingImages = false;
-  let hasRemoteImages = false;
 
-  const cleanedHeadStyles = headStyles.map((styleTag) => {
-    const inner = styleTag.replace(/^<style\b[^>]*>/i, "").replace(/<\/style\s*>$/i, "");
-    const cssRes = transformCssUrls(inner, {
-      onlyTrackers: true,
-      origins,
-      collector,
-      senderDomain,
-      source: "css_style",
-    });
-    blockedPixels += cssRes.strippedCount;
-    if (cssRes.hasKeptUrl) {
-      hasRemainingImages = true;
-    }
-    if (cssRes.hasRemoteUrl) {
-      hasRemoteImages = true;
-    }
-    return `<style>${cssRes.css}</style>`;
+  const headRes = processHeadStyleTags(headStyles, {
+    blockTrackers,
+    origins,
+    collector,
+    senderDomain,
   });
+  let blockedPixels = headRes.blockedPixels;
+  let hasRemainingImages = headRes.hasRemainingImages;
+  let hasRemoteImages = headRes.hasRemoteImages;
 
-  const bodyRes = processHtmlTrackers(bodyContent, origins, collector, senderDomain);
+  const bodyRes = processHtmlTrackers(bodyContent, origins, collector, senderDomain, {
+    blockTrackers,
+    blockTrackingLinks,
+  });
   blockedPixels += bodyRes.blockedPixels;
   if (bodyRes.hasRemainingImages) {
     hasRemainingImages = true;
@@ -2005,8 +2173,8 @@ export function stripEmailTrackers(
   }
 
   const combinedHtml =
-    cleanedHeadStyles.length > 0
-      ? `${cleanedHeadStyles.join("\n")}${bodyRes.html}`
+    headRes.headStyles.length > 0
+      ? `${headRes.headStyles.join("\n")}${bodyRes.html}`
       : bodyRes.html;
 
   return {
@@ -2024,8 +2192,7 @@ export function stripEmailTrackers(
 export function htmlContainsImages(bodyHtml: string): boolean {
   const { headStyles, bodyContent } = extractDocumentParts(bodyHtml);
   for (const styleTag of headStyles) {
-    const inner = styleTag.replace(/^<style\b[^>]*>/i, "").replace(/<\/style\s*>$/i, "");
-    if (transformCssUrls(inner).hadUrl) {
+    if (transformCssUrls(extractStyleTagInnerCss(styleTag)).hadUrl) {
       return true;
     }
   }
@@ -2036,46 +2203,42 @@ export function prepareEmailHtmlBody(
   bodyHtml: string,
   options?: Pick<
     BuildEmailHtmlOptions,
-    "showImages" | "allowInlineImages" | "blockTrackers" | "preserveImageAlt" | "senderDomain"
+    | "showImages"
+    | "allowInlineImages"
+    | "blockTrackers"
+    | "blockTrackingLinks"
+    | "preserveImageAlt"
+    | "senderDomain"
   >,
 ): PreparedEmailHtmlBody {
   const showImages = options?.showImages ?? true;
   const allowInlineImages = options?.allowInlineImages ?? false;
   const blockTrackers = options?.blockTrackers ?? false;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
   const preserveImageAlt = options?.preserveImageAlt ?? true;
   const senderDomain = normalizeSenderDomain(options?.senderDomain) ?? undefined;
   const { headStyles, bodyContent, hasWrapperStyling } = extractDocumentParts(bodyHtml);
 
-  let workingHeadStyles = headStyles;
-  let workingBodyContent = bodyContent;
-  let blockedPixels = 0;
-  let cleanedLinks = 0;
-  let hasImages = false;
-  let hasRemoteImages = false;
   const origins = new Set<string>();
   const collector = new PrivacyReportCollector();
+  const headRes = processHeadStyleTags(headStyles, {
+    blockTrackers,
+    origins,
+    collector,
+    senderDomain,
+  });
+  const workingHeadStyles = headRes.headStyles;
+  let workingBodyContent = bodyContent;
+  let blockedPixels = headRes.blockedPixels;
+  let cleanedLinks = 0;
+  let hasImages = headRes.hasRemainingImages;
+  let hasRemoteImages = headRes.hasRemoteImages;
 
-  if (blockTrackers) {
-    workingHeadStyles = headStyles.map((styleTag) => {
-      const inner = styleTag.replace(/^<style\b[^>]*>/i, "").replace(/<\/style\s*>$/i, "");
-      const cssRes = transformCssUrls(inner, {
-        onlyTrackers: true,
-        origins,
-        collector,
-        senderDomain,
-        source: "css_style",
-      });
-      blockedPixels += cssRes.strippedCount;
-      if (cssRes.hasKeptUrl) {
-        hasImages = true;
-      }
-      if (cssRes.hasRemoteUrl) {
-        hasRemoteImages = true;
-      }
-      return `<style>${cssRes.css}</style>`;
+  if (blockTrackers || blockTrackingLinks) {
+    const trackerRes = processHtmlTrackers(bodyContent, origins, collector, senderDomain, {
+      blockTrackers,
+      blockTrackingLinks,
     });
-
-    const trackerRes = processHtmlTrackers(bodyContent, origins, collector, senderDomain);
     workingBodyContent = trackerRes.html;
     blockedPixels += trackerRes.blockedPixels;
     cleanedLinks += trackerRes.cleanedLinks;
@@ -2086,21 +2249,6 @@ export function prepareEmailHtmlBody(
       hasRemoteImages = true;
     }
   } else {
-    for (const styleTag of headStyles) {
-      const inner = styleTag.replace(/^<style\b[^>]*>/i, "").replace(/<\/style\s*>$/i, "");
-      const cssRes = transformCssUrls(inner, {
-        origins,
-        collector,
-        senderDomain,
-        source: "css_style",
-      });
-      if (cssRes.hadUrl) {
-        hasImages = true;
-      }
-      if (cssRes.hasRemoteUrl) {
-        hasRemoteImages = true;
-      }
-    }
     const imgScan = processHtmlImages(bodyContent, {
       strip: false,
       origins,
@@ -2118,10 +2266,10 @@ export function prepareEmailHtmlBody(
   const keepSafeInlineData = !showImages && allowInlineImages;
   const finalHeadStyles = showImages
     ? workingHeadStyles
-    : workingHeadStyles.map((styleTag) => {
-        const inner = styleTag.replace(/^<style\b[^>]*>/i, "").replace(/<\/style\s*>$/i, "");
-        return `<style>${transformCssUrls(inner, { keepSafeInlineData }).css}</style>`;
-      });
+    : workingHeadStyles.map(
+        (styleTag) =>
+          `<style>${transformCssUrls(extractStyleTagInnerCss(styleTag), { keepSafeInlineData }).css}</style>`,
+      );
   const finalBodyContent = showImages
     ? workingBodyContent
     : processHtmlImages(workingBodyContent, {
@@ -2152,6 +2300,7 @@ export function prepareEmailHtmlDocument(
   const showImages = options?.showImages ?? true;
   const allowInlineImages = options?.allowInlineImages ?? false;
   const blockTrackers = options?.blockTrackers ?? false;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
   const includeLinkInterceptor = options?.includeLinkInterceptor ?? true;
   const preserveImageAlt = options?.preserveImageAlt ?? true;
   const senderDomain = options?.senderDomain;
@@ -2159,6 +2308,7 @@ export function prepareEmailHtmlDocument(
     showImages,
     allowInlineImages,
     blockTrackers,
+    blockTrackingLinks,
     preserveImageAlt,
     senderDomain,
   });
@@ -2184,7 +2334,8 @@ export function prepareEmailHtmlDocument(
 
   const extraHeadStyles =
     prepared.headStyles.length > 0 ? `\n${prepared.headStyles.join("\n")}` : "";
-  const referrerMeta = blockTrackers ? `\n<meta name="referrer" content="no-referrer" />` : "";
+  const referrerMeta =
+    blockTrackers || blockTrackingLinks ? `\n<meta name="referrer" content="no-referrer" />` : "";
   const hideImagesStyle = showImages
     ? ""
     : allowInlineImages

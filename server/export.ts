@@ -24,6 +24,7 @@ export interface RenderEmailPdfOptions {
   locale?: string;
   showImages?: boolean;
   blockTrackers?: boolean;
+  blockTrackingLinks?: boolean;
   renderer?: "auto" | "chromium" | "pdf-lib";
 }
 
@@ -31,6 +32,7 @@ export interface BuildEmailExportHtmlOptions {
   locale?: string;
   showImages?: boolean;
   blockTrackers?: boolean;
+  blockTrackingLinks?: boolean;
   imageCsp?: "none" | "data-only" | "allow-remote";
 }
 
@@ -530,6 +532,7 @@ export function buildEmailExportHtml(
   const locale = options?.locale ?? "en";
   const showImages = options?.showImages ?? false;
   const blockTrackers = options?.blockTrackers ?? true;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
   const labels = pdfLabelsForLocale(locale);
   const imageCsp = options?.imageCsp ?? (showImages ? "allow-remote" : "none");
 
@@ -582,6 +585,7 @@ export function buildEmailExportHtml(
     const prepared = prepareEmailHtmlBody(detail.html!, {
       showImages,
       blockTrackers,
+      blockTrackingLinks,
       preserveImageAlt: false,
       senderDomain: detail.from.address,
     });
@@ -612,7 +616,8 @@ export function buildEmailExportHtml(
     "font-src data:",
   ].join("; ");
 
-  const referrerMeta = blockTrackers ? `\n<meta name="referrer" content="no-referrer" />` : "";
+  const referrerMeta =
+    blockTrackers || blockTrackingLinks ? `\n<meta name="referrer" content="no-referrer" />` : "";
   const extraHeadStyles = emailHeadStyles.length > 0 ? `\n${emailHeadStyles.join("\n")}` : "";
   const hideImagesGuardCss = showImages
     ? ""
@@ -984,7 +989,7 @@ async function runChromiumPrintToPdf(
 
 async function renderEmailPdfWithChromium(
   detail: MessageDetail,
-  options: { locale?: string; showImages: boolean; blockTrackers: boolean },
+  options: { locale?: string; showImages: boolean; blockTrackers: boolean; blockTrackingLinks: boolean },
 ): Promise<Buffer | null> {
   const browser = resolveChromiumBrowser();
   if (!browser) return null;
@@ -993,6 +998,7 @@ async function renderEmailPdfWithChromium(
     locale: options.locale,
     showImages: options.showImages,
     blockTrackers: options.blockTrackers,
+    blockTrackingLinks: options.blockTrackingLinks,
     imageCsp: options.showImages ? "allow-remote" : "none",
   });
   const timeoutMs = options.showImages ? 20_000 : 12_000;
@@ -1018,9 +1024,14 @@ async function renderEmailPdfWithChromium(
     // inline reachable images with tight per-image timeouts and print offline.
     if (timedOut && options.showImages && detail.html) {
       try {
-        const cleanedForInline = options.blockTrackers
-          ? stripEmailTrackers(detail.html, { senderDomain: detail.from.address }).html
-          : detail.html;
+        const cleanedForInline =
+          options.blockTrackers || options.blockTrackingLinks
+            ? stripEmailTrackers(detail.html, {
+                senderDomain: detail.from.address,
+                blockTrackers: options.blockTrackers,
+                blockTrackingLinks: options.blockTrackingLinks,
+              }).html
+            : detail.html;
         const inlinedHtml = await inlineReachableRemoteImagesInHtml(cleanedForInline, 4_000);
         const offlineExportHtml = buildEmailExportHtml(
           { ...detail, html: inlinedHtml },
@@ -1028,6 +1039,7 @@ async function renderEmailPdfWithChromium(
             locale: options.locale,
             showImages: true,
             blockTrackers: options.blockTrackers,
+            blockTrackingLinks: options.blockTrackingLinks,
             imageCsp: "data-only",
           },
         );
@@ -1148,13 +1160,24 @@ function isSimpleDataTable(tableHtml: string): boolean {
 
 export function extractPdfBlocksFromHtml(
   rawHtml: string,
-  options?: { showImages?: boolean; blockTrackers?: boolean; senderDomain?: string },
+  options?: {
+    showImages?: boolean;
+    blockTrackers?: boolean;
+    blockTrackingLinks?: boolean;
+    senderDomain?: string;
+  },
 ): PdfBlock[] {
   const showImages = options?.showImages ?? false;
   const blockTrackers = options?.blockTrackers ?? true;
-  const cleanedHtml = blockTrackers
-    ? stripEmailTrackers(rawHtml, { senderDomain: options?.senderDomain }).html
-    : rawHtml;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
+  const cleanedHtml =
+    blockTrackers || blockTrackingLinks
+      ? stripEmailTrackers(rawHtml, {
+          senderDomain: options?.senderDomain,
+          blockTrackers,
+          blockTrackingLinks,
+        }).html
+      : rawHtml;
   const body = extractHtmlBody(cleanedHtml);
 
   const blocks: PdfBlock[] = [];
@@ -1410,10 +1433,10 @@ const COLOR_FOOTER = rgb(0.612, 0.639, 0.686); // #9CA3AF
 
 async function renderEmailPdfWithPdfLib(
   detail: MessageDetail,
-  options: { locale?: string; showImages: boolean; blockTrackers: boolean },
+  options: { locale?: string; showImages: boolean; blockTrackers: boolean; blockTrackingLinks: boolean },
 ): Promise<Buffer> {
   const locale = options.locale ?? "en";
-  const { showImages, blockTrackers } = options;
+  const { showImages, blockTrackers, blockTrackingLinks } = options;
   const labels = pdfLabelsForLocale(locale);
 
   const pdfDoc = await PDFDocument.create();
@@ -1615,8 +1638,12 @@ async function renderEmailPdfWithPdfLib(
   if (detail.html && detail.html.trim().length > 0) {
     const htmlForBlocks = showImages
       ? await inlineReachableRemoteImagesInHtml(
-          blockTrackers
-            ? stripEmailTrackers(detail.html, { senderDomain: detail.from.address }).html
+          blockTrackers || blockTrackingLinks
+            ? stripEmailTrackers(detail.html, {
+                senderDomain: detail.from.address,
+                blockTrackers,
+                blockTrackingLinks,
+              }).html
             : detail.html,
           4_000,
         )
@@ -1624,6 +1651,7 @@ async function renderEmailPdfWithPdfLib(
     blocks = extractPdfBlocksFromHtml(htmlForBlocks, {
       showImages,
       blockTrackers: showImages ? false : blockTrackers,
+      blockTrackingLinks: showImages ? false : blockTrackingLinks,
       senderDomain: detail.from.address,
     });
   } else if (detail.text) {
@@ -1875,6 +1903,7 @@ export async function renderEmailPdfBuffer(
   const locale = options?.locale ?? "en";
   const showImages = options?.showImages ?? false;
   const blockTrackers = options?.blockTrackers ?? true;
+  const blockTrackingLinks = options?.blockTrackingLinks ?? blockTrackers;
   const renderer = options?.renderer ?? "auto";
 
   if (renderer !== "pdf-lib") {
@@ -1882,6 +1911,7 @@ export async function renderEmailPdfBuffer(
       locale,
       showImages,
       blockTrackers,
+      blockTrackingLinks,
     });
     if (chromiumPdf) {
       return chromiumPdf;
@@ -1895,5 +1925,6 @@ export async function renderEmailPdfBuffer(
     locale,
     showImages,
     blockTrackers,
+    blockTrackingLinks,
   });
 }

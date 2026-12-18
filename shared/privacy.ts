@@ -102,6 +102,7 @@ export interface OutgoingLinkInspection {
 
 export interface InspectOutgoingLinkOptions {
   stripTracking?: boolean;
+  warnTrackingRedirect?: boolean;
 }
 
 export interface AnalyzePlainTextPrivacyOptions {
@@ -1303,6 +1304,7 @@ export function inspectOutgoingLink(
   }
 
   const stripTracking = options?.stripTracking ?? true;
+  const warnTrackingRedirect = options?.warnTrackingRedirect ?? stripTracking;
   const cleaned = stripTracking
     ? stripTrackingParamsFromUrl(parsed.href)
     : { url: parsed.href, strippedCount: 0, removedParams: [] as string[] };
@@ -1337,9 +1339,11 @@ export function inspectOutgoingLink(
   }
 
   // 5. Tracking redirect / click-wrapper link
-  const redirectAnalysis = inspectTrackingLink(parsed.href);
-  if (redirectAnalysis?.isRedirect) {
-    reasons.push("tracking_redirect");
+  if (warnTrackingRedirect) {
+    const redirectAnalysis = inspectTrackingLink(parsed.href);
+    if (redirectAnalysis?.isRedirect) {
+      reasons.push("tracking_redirect");
+    }
   }
 
   let risk: LinkRiskLevel = "none";
@@ -1358,5 +1362,217 @@ export function inspectOutgoingLink(
     displayedHost,
     risk,
     reasons,
+  };
+}
+
+export type PrivacyPillKind =
+  | "trackers_blocked"
+  | "links_cleaned"
+  | "privacy_notice"
+  | "external_hosts";
+
+export interface PrivacyPillState {
+  kind: PrivacyPillKind;
+  count: number;
+  icon: "ShieldCheck" | "ShieldAlert" | "Shield";
+  tone: "accent" | "warning" | "muted";
+  showWarningDot: boolean;
+}
+
+export interface ResolvePrivacyPillInput {
+  format: "html" | "txt" | "eml";
+  report: EmailPrivacyReport | null;
+  blockTrackers: boolean;
+  blockTrackingLinks: boolean;
+  blockedPixels?: number;
+  cleanedLinks?: number;
+  blockExternalImages?: boolean;
+  remoteImagesHidden?: boolean;
+  hasRemoteImages?: boolean;
+}
+
+export function resolvePrivacyPillState(input: ResolvePrivacyPillInput): PrivacyPillState | null {
+  const { format, report, blockTrackers, blockTrackingLinks } = input;
+  if ((format !== "html" && format !== "txt") || !report) {
+    return null;
+  }
+
+  const totalFindings =
+    report.blockedPixels.length +
+    report.suspiciousImages.length +
+    report.externalImages.length +
+    report.cleanedLinks.length +
+    report.trackingLinks.length;
+  if (totalFindings === 0) return null;
+
+  const suspiciousImageCount = report.suspiciousImages.length;
+  const alertCount = suspiciousImageCount + report.trackingLinks.length;
+  const externalHostCount = report.externalImageHosts.length;
+  const blockExternalImages = input.blockExternalImages ?? true;
+  const remoteImagesHidden = input.remoteImagesHidden ?? true;
+  const hasRemoteImages = input.hasRemoteImages ?? false;
+  const externalUnprotected =
+    format === "html" &&
+    externalHostCount > 0 &&
+    (!blockExternalImages || (hasRemoteImages && !remoteImagesHidden));
+
+  const blockedPixels =
+    format === "html" ? (input.blockedPixels ?? report.blockedPixels.length) : 0;
+  const cleanedLinks =
+    format === "html"
+      ? (input.cleanedLinks ?? report.cleanedLinks.length)
+      : report.cleanedLinks.length;
+  const reportedCleanedLinks = report.cleanedLinks.length;
+
+  if (format === "html" && blockTrackers && blockedPixels > 0) {
+    const blockedTotal = blockedPixels + (blockTrackingLinks ? cleanedLinks : 0);
+    return {
+      kind: "trackers_blocked",
+      count: blockedTotal,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: alertCount > 0 || externalUnprotected,
+    };
+  }
+
+  if (
+    blockTrackingLinks &&
+    reportedCleanedLinks > 0 &&
+    cleanedLinks > 0 &&
+    suspiciousImageCount === 0
+  ) {
+    return {
+      kind: "links_cleaned",
+      count: reportedCleanedLinks,
+      icon: "ShieldCheck",
+      tone: "accent",
+      showWarningDot: alertCount > 0 || externalUnprotected,
+    };
+  }
+
+  if (alertCount > 0) {
+    return {
+      kind: "privacy_notice",
+      count: alertCount,
+      icon: "ShieldAlert",
+      tone: "warning",
+      showWarningDot: false,
+    };
+  }
+
+  if (externalHostCount > 0) {
+    return {
+      kind: "external_hosts",
+      count: externalHostCount,
+      icon: externalUnprotected ? "ShieldAlert" : "Shield",
+      tone: externalUnprotected ? "warning" : "muted",
+      showWarningDot: false,
+    };
+  }
+
+  const fallbackCount = Math.max(report.summary.totalAlerts, totalFindings);
+  return {
+    kind: "privacy_notice",
+    count: fallbackCount,
+    icon: "ShieldCheck",
+    tone: "accent",
+    showWarningDot: false,
+  };
+}
+
+export type PrivacyModuleProtectionState = "enabled" | "off" | "allowed";
+export type PrivacyModuleIconTone = "success" | "warning";
+export type PrivacyModuleCountTone = "muted" | "success" | "warning";
+
+export interface PrivacyModuleVisualState {
+  protectionState: PrivacyModuleProtectionState;
+  iconTone: PrivacyModuleIconTone;
+  countTone: PrivacyModuleCountTone;
+}
+
+export interface PrivacyInspectorVisualState {
+  allProtected: boolean;
+  trackers: PrivacyModuleVisualState;
+  external: PrivacyModuleVisualState;
+  links: PrivacyModuleVisualState;
+}
+
+export interface ResolvePrivacyInspectorVisualStateInput {
+  report: EmailPrivacyReport;
+  blockTrackers: boolean;
+  blockExternalImages: boolean;
+  blockTrackingLinks: boolean;
+  remoteImagesHidden: boolean;
+  hasRemoteImages: boolean;
+}
+
+export function resolvePrivacyInspectorVisualState(
+  input: ResolvePrivacyInspectorVisualStateInput,
+): PrivacyInspectorVisualState {
+  const {
+    report,
+    blockTrackers,
+    blockExternalImages,
+    blockTrackingLinks,
+    remoteImagesHidden,
+    hasRemoteImages,
+  } = input;
+
+  const trackersCount = report.blockedPixels.length + report.suspiciousImages.length;
+  const externalCount = report.externalImages.length;
+  const linksCount = report.trackingLinks.length + report.cleanedLinks.length;
+
+  const trackersProtection: PrivacyModuleProtectionState = blockTrackers ? "enabled" : "off";
+  const trackersCountTone: PrivacyModuleCountTone =
+    trackersCount === 0
+      ? "muted"
+      : !blockTrackers || report.suspiciousImages.length > 0
+        ? "warning"
+        : "success";
+
+  const externalProtection: PrivacyModuleProtectionState = !blockExternalImages
+    ? "off"
+    : hasRemoteImages && !remoteImagesHidden
+      ? "allowed"
+      : "enabled";
+  const externalCountTone: PrivacyModuleCountTone =
+    externalCount === 0
+      ? "muted"
+      : externalProtection === "enabled"
+        ? "success"
+        : "warning";
+
+  const linksProtection: PrivacyModuleProtectionState = blockTrackingLinks ? "enabled" : "off";
+  const linksCountTone: PrivacyModuleCountTone =
+    linksCount === 0
+      ? "muted"
+      : !blockTrackingLinks || report.trackingLinks.length > 0
+        ? "warning"
+        : "success";
+
+  const trackers: PrivacyModuleVisualState = {
+    protectionState: trackersProtection,
+    iconTone: trackersProtection === "enabled" ? "success" : "warning",
+    countTone: trackersCountTone,
+  };
+  const external: PrivacyModuleVisualState = {
+    protectionState: externalProtection,
+    iconTone: externalProtection === "enabled" ? "success" : "warning",
+    countTone: externalCountTone,
+  };
+  const links: PrivacyModuleVisualState = {
+    protectionState: linksProtection,
+    iconTone: linksProtection === "enabled" ? "success" : "warning",
+    countTone: linksCountTone,
+  };
+
+  return {
+    allProtected:
+      trackers.protectionState === "enabled" &&
+      external.protectionState === "enabled" &&
+      links.protectionState === "enabled",
+    trackers,
+    external,
+    links,
   };
 }

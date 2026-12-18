@@ -26,6 +26,7 @@ import {
   inspectOutgoingLink,
   normalizeSenderDomain,
   prepareEmailHtmlDocument,
+  resolvePrivacyPillState,
   type EmailPrivacyReport,
   type OutgoingLinkInspection,
 } from "../shared/html-doc";
@@ -150,6 +151,7 @@ interface MailDetailProps {
   autoLoadImages: boolean;
   defaultFormat: MailFormat;
   blockTrackers: boolean;
+  blockTrackingLinks: boolean;
   onBack?: () => void;
   onReply: (message: MessageDetail, all: boolean) => void;
   onForward: (message: MessageDetail) => void;
@@ -172,6 +174,7 @@ export function MailDetail({
   autoLoadImages,
   defaultFormat,
   blockTrackers,
+  blockTrackingLinks,
   onBack,
   onReply,
   onForward,
@@ -365,7 +368,8 @@ export function MailDetail({
   const handleRequestOpenLink = useCallback(
     (rawUrl: string, displayText?: string) => {
       const inspection = inspectOutgoingLink(rawUrl, displayText, {
-        stripTracking: blockTrackers,
+        stripTracking: blockTrackingLinks,
+        warnTrackingRedirect: blockTrackingLinks,
       });
       if (inspection.risk === "none") {
         void openExternal(inspection.cleanedUrl).catch(() => {});
@@ -374,7 +378,7 @@ export function MailDetail({
       if (!messageKey) return;
       setPendingLinkConfirm({ messageKey, inspection });
     },
-    [blockTrackers, messageKey],
+    [blockTrackingLinks, messageKey],
   );
 
   const handleCancelLinkConfirm = useCallback(() => {
@@ -438,6 +442,7 @@ export function MailDetail({
       format: ExportFormat;
       showImages: boolean;
       blockTrackers: boolean;
+      blockTrackingLinks: boolean;
       locale: string;
     }) => {
       const saveToDownloads = Platform.OS !== "web";
@@ -448,6 +453,7 @@ export function MailDetail({
         saveToDownloads,
         showImages: input.showImages,
         blockTrackers: input.blockTrackers,
+        blockTrackingLinks: input.blockTrackingLinks,
         locale: input.locale,
       });
       if (res.contentBase64 && Platform.OS === "web") {
@@ -478,10 +484,11 @@ export function MailDetail({
         format,
         showImages: allowImages,
         blockTrackers,
+        blockTrackingLinks,
         locale,
       });
     },
-    [message, exportMutation, allowImages, blockTrackers, locale],
+    [message, exportMutation, allowImages, blockTrackers, blockTrackingLinks, locale],
   );
 
   const preparedHtml = useMemo(() => {
@@ -490,19 +497,27 @@ export function MailDetail({
       showImages: allowImages,
       allowInlineImages: true,
       blockTrackers,
+      blockTrackingLinks,
       senderDomain: message.from.address,
     });
-  }, [message?.html, message?.from.address, theme.colors, allowImages, blockTrackers]);
+  }, [
+    message?.html,
+    message?.from.address,
+    theme.colors,
+    allowImages,
+    blockTrackers,
+    blockTrackingLinks,
+  ]);
 
   const plainTextPrivacyReport = useMemo(
     () =>
       message?.text
         ? analyzePlainTextPrivacy(message.text, {
             senderDomain: message.from.address,
-            stripTracking: blockTrackers,
+            stripTracking: blockTrackingLinks,
           })
         : createEmptyPrivacyReport(),
-    [message?.text, message?.from.address, blockTrackers],
+    [message?.text, message?.from.address, blockTrackingLinks],
   );
 
   const plainTextSegments = useMemo(
@@ -516,7 +531,8 @@ export function MailDetail({
   );
 
   const htmlDocument = preparedHtml?.html ?? null;
-  const blockedTrackerCount = preparedHtml?.blockedTotal ?? 0;
+  const blockedPixelCount = preparedHtml?.blockedPixels ?? 0;
+  const cleanedLinkCount = preparedHtml?.cleanedLinks ?? 0;
   const hasRemoteImages = preparedHtml?.hasRemoteImages ?? false;
   const effectiveExternalImageOrigins = preparedHtml?.externalImageOrigins ?? [];
   const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
@@ -531,72 +547,70 @@ export function MailDetail({
         : null;
 
   const privacyPillInfo = useMemo(() => {
-    if ((effectiveFormat !== "html" && effectiveFormat !== "txt") || !activePrivacyReport) {
-      return null;
-    }
-    const totalFindings =
-      activePrivacyReport.blockedPixels.length +
-      activePrivacyReport.suspiciousImages.length +
-      activePrivacyReport.externalImages.length +
-      activePrivacyReport.cleanedLinks.length +
-      activePrivacyReport.trackingLinks.length;
-    if (totalFindings === 0) return null;
+    const state = resolvePrivacyPillState({
+      format: effectiveFormat,
+      report: activePrivacyReport,
+      blockTrackers,
+      blockTrackingLinks,
+      blockedPixels: blockedPixelCount,
+      cleanedLinks: cleanedLinkCount,
+      blockExternalImages: !autoLoadImages,
+      remoteImagesHidden: effectiveFormat === "html" && !allowImages,
+      hasRemoteImages: effectiveFormat === "html" && hasRemoteImages,
+    });
+    if (!state) return null;
 
-    const alertCount =
-      activePrivacyReport.suspiciousImages.length + activePrivacyReport.trackingLinks.length;
-    const externalHostCount = activePrivacyReport.externalImageHosts.length;
+    const iconColor =
+      state.tone === "accent"
+        ? theme.colors.accent
+        : state.tone === "warning"
+          ? theme.colors.statusWarning
+          : theme.colors.foregroundMuted;
 
-    if (effectiveFormat === "html" && blockTrackers && blockedTrackerCount > 0) {
-      return {
-        icon: "ShieldCheck",
-        iconColor: theme.colors.accent,
-        label:
-          blockedTrackerCount === 1
+    let label: string;
+    switch (state.kind) {
+      case "trackers_blocked":
+        label =
+          state.count === 1
             ? t("mail.trackerBlockedSingle")
-            : t("mail.trackersBlocked", { count: blockedTrackerCount }),
-        showWarningDot: alertCount > 0,
-      };
-    }
-
-    if (alertCount > 0) {
-      return {
-        icon: "ShieldAlert",
-        iconColor: theme.colors.statusWarning,
-        label:
-          alertCount === 1
-            ? t("mail.privacyNoticeSingle")
-            : t("mail.privacyNotices", { count: alertCount }),
-        showWarningDot: false,
-      };
-    }
-
-    if (externalHostCount > 0) {
-      return {
-        icon: "Shield",
-        iconColor: theme.colors.foregroundMuted,
-        label:
-          externalHostCount === 1
+            : t("mail.trackersBlocked", { count: state.count });
+        break;
+      case "links_cleaned":
+        label =
+          state.count === 1
+            ? t("mail.linkCleanedSingle")
+            : t("mail.linksCleaned", { count: state.count });
+        break;
+      case "external_hosts":
+        label =
+          state.count === 1
             ? t("mail.externalHostSingle")
-            : t("mail.externalHosts", { count: externalHostCount }),
-        showWarningDot: false,
-      };
+            : t("mail.externalHosts", { count: state.count });
+        break;
+      default:
+        label =
+          state.count === 1
+            ? t("mail.privacyNoticeSingle")
+            : t("mail.privacyNotices", { count: state.count });
+        break;
     }
 
-    const fallbackAlertCount = Math.max(activePrivacyReport.summary.totalAlerts, totalFindings);
     return {
-      icon: "ShieldCheck",
-      iconColor: theme.colors.accent,
-      label:
-        fallbackAlertCount === 1
-          ? t("mail.privacyNoticeSingle")
-          : t("mail.privacyNotices", { count: fallbackAlertCount }),
-      showWarningDot: false,
+      icon: state.icon,
+      iconColor,
+      label,
+      showWarningDot: state.showWarningDot,
     };
   }, [
     effectiveFormat,
     activePrivacyReport,
     blockTrackers,
-    blockedTrackerCount,
+    blockTrackingLinks,
+    blockedPixelCount,
+    cleanedLinkCount,
+    autoLoadImages,
+    allowImages,
+    hasRemoteImages,
     theme.colors.accent,
     theme.colors.statusWarning,
     theme.colors.foregroundMuted,
@@ -1391,11 +1405,11 @@ export function MailDetail({
             {
               backgroundColor: theme.colors.surface2,
               borderBottomColor: theme.colors.border,
-              borderLeftColor: theme.colors.statusWarning,
+              borderLeftColor: theme.colors.statusSuccess,
             },
           ]}
         >
-          <Icon name="ShieldAlert" size={15} color={theme.colors.statusWarning} />
+          <Icon name="ShieldCheck" size={15} color={theme.colors.statusSuccess} />
           <Text
             style={{
               flexShrink: 1,
@@ -1511,7 +1525,7 @@ export function MailDetail({
       >
         {effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
-            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}`}
+            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}`}
             html={htmlDocument}
             csp={
               allowImages && effectiveExternalImageOrigins.length > 0
@@ -1713,6 +1727,8 @@ export function MailDetail({
         initialSection={privacyModalInitialSection}
         senderDomain={senderDomain}
         blockTrackers={blockTrackers}
+        blockExternalImages={!autoLoadImages}
+        blockTrackingLinks={blockTrackingLinks}
         remoteImagesHidden={effectiveFormat === "html" && !allowImages}
         hasRemoteImages={effectiveFormat === "html" && hasRemoteImages}
         onAllowImages={

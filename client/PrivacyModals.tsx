@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   normalizeSenderDomain,
+  resolvePrivacyInspectorVisualState,
   type CleanedLinkFinding,
   type EmailPrivacyReport,
   type ExternalImageFinding,
@@ -11,6 +12,9 @@ import {
   type OutgoingLinkInspection,
   type PrivacyConfidence,
   type PrivacyFinding,
+  type PrivacyModuleCountTone,
+  type PrivacyModuleIconTone,
+  type PrivacyModuleProtectionState,
   type PrivacyReasonCode,
   type TrackingLinkFinding,
 } from "../shared/privacy";
@@ -124,6 +128,41 @@ function getLinkWarningReasonLabel(
   }
 }
 
+function getModuleIconColor(
+  tone: PrivacyModuleIconTone,
+  theme: PluginHostProps["theme"],
+): string {
+  return tone === "success" ? theme.colors.statusSuccess : theme.colors.statusWarning;
+}
+
+function getModuleCountColor(
+  tone: PrivacyModuleCountTone,
+  theme: PluginHostProps["theme"],
+): string {
+  switch (tone) {
+    case "success":
+      return theme.colors.statusSuccess;
+    case "warning":
+      return theme.colors.statusWarning;
+    case "muted":
+      return theme.colors.foregroundMuted;
+  }
+}
+
+function getModuleStatusLabel(
+  t: ReturnType<typeof useEmailTranslation>["t"],
+  state: PrivacyModuleProtectionState,
+): string | null {
+  switch (state) {
+    case "off":
+      return t("privacy.statusOff");
+    case "allowed":
+      return t("privacy.statusAllowed");
+    case "enabled":
+      return null;
+  }
+}
+
 interface ChipProps {
   label: string;
   color: string;
@@ -184,6 +223,8 @@ export interface PrivacyInspectorModalProps {
   initialSection?: PrivacySectionKey;
   senderDomain?: string | null;
   blockTrackers: boolean;
+  blockExternalImages: boolean;
+  blockTrackingLinks: boolean;
   remoteImagesHidden: boolean;
   hasRemoteImages: boolean;
   onAllowImages?: () => void;
@@ -199,6 +240,8 @@ export function PrivacyInspectorModal({
   initialSection,
   senderDomain,
   blockTrackers,
+  blockExternalImages,
+  blockTrackingLinks,
   remoteImagesHidden,
   hasRemoteImages,
   onAllowImages,
@@ -302,22 +345,42 @@ export function PrivacyInspectorModal({
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const fontSizeLg = theme.fontSize?.lg ?? 16;
 
-  const trackersAccentColor =
-    report.blockedPixels.length > 0
-      ? theme.colors.statusDanger
-      : report.suspiciousImages.length > 0
-        ? theme.colors.statusWarning
-        : theme.colors.foregroundMuted;
+  const visualState = useMemo(
+    () =>
+      resolvePrivacyInspectorVisualState({
+        report,
+        blockTrackers,
+        blockExternalImages,
+        blockTrackingLinks,
+        remoteImagesHidden,
+        hasRemoteImages,
+      }),
+    [
+      report,
+      blockTrackers,
+      blockExternalImages,
+      blockTrackingLinks,
+      remoteImagesHidden,
+      hasRemoteImages,
+    ],
+  );
 
-  const externalAccentColor =
-    externalCount > 0 ? theme.colors.accent : theme.colors.foregroundMuted;
+  const trackersIconColor = getModuleIconColor(visualState.trackers.iconTone, theme);
+  const trackersCountColor = getModuleCountColor(visualState.trackers.countTone, theme);
+  const trackersStatusLabel = getModuleStatusLabel(t, visualState.trackers.protectionState);
 
-  const linksAccentColor =
-    report.trackingLinks.length > 0
-      ? theme.colors.statusWarning
-      : report.cleanedLinks.length > 0
-        ? theme.colors.accent
-        : theme.colors.foregroundMuted;
+  const externalIconColor = getModuleIconColor(visualState.external.iconTone, theme);
+  const externalCountColor = getModuleCountColor(visualState.external.countTone, theme);
+  const externalStatusLabel = getModuleStatusLabel(t, visualState.external.protectionState);
+
+  const linksIconColor = getModuleIconColor(visualState.links.iconTone, theme);
+  const linksCountColor = getModuleCountColor(visualState.links.countTone, theme);
+  const linksStatusLabel = getModuleStatusLabel(t, visualState.links.protectionState);
+
+  const modalIconName = visualState.allProtected ? "ShieldCheck" : "ShieldAlert";
+  const modalIconColor = visualState.allProtected
+    ? theme.colors.statusSuccess
+    : theme.colors.statusWarning;
 
   const visibleTrackerItems = showAllSections.trackers
     ? trackerItems
@@ -336,7 +399,7 @@ export function PrivacyInspectorModal({
       open={open}
       onOpenChange={onOpenChange}
       title={t("privacy.inspectorTitle")}
-      icon={<Icon name="ShieldCheck" size={16} color={theme.colors.accent} />}
+      icon={<Icon name={modalIconName} size={16} color={modalIconColor} />}
     >
       <Modal.Content contentContainerStyle={{ padding: compact ? 14 : 18, gap: 12 }}>
         {open ? (
@@ -352,15 +415,26 @@ export function PrivacyInspectorModal({
                   },
                 ]}
               >
-                <Text
-                  style={{
-                    fontSize: fontSizeLg + 2,
-                    fontWeight: "700",
-                    color: trackersAccentColor,
-                  }}
-                >
-                  {trackersCount}
-                </Text>
+                <View style={styles.statValueRow}>
+                  <Icon
+                    name={
+                      visualState.trackers.protectionState === "enabled"
+                        ? "ShieldCheck"
+                        : "ShieldAlert"
+                    }
+                    size={14}
+                    color={trackersIconColor}
+                  />
+                  <Text
+                    style={{
+                      fontSize: fontSizeLg + 2,
+                      fontWeight: "700",
+                      color: trackersCountColor,
+                    }}
+                  >
+                    {trackersCount}
+                  </Text>
+                </View>
                 <Text
                   numberOfLines={2}
                   style={{
@@ -371,6 +445,18 @@ export function PrivacyInspectorModal({
                 >
                   {t("privacy.statTrackers")}
                 </Text>
+                {trackersStatusLabel ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "600",
+                      color: theme.colors.statusWarning,
+                    }}
+                  >
+                    {trackersStatusLabel}
+                  </Text>
+                ) : null}
               </View>
 
               <View
@@ -382,15 +468,18 @@ export function PrivacyInspectorModal({
                   },
                 ]}
               >
-                <Text
-                  style={{
-                    fontSize: fontSizeLg + 2,
-                    fontWeight: "700",
-                    color: externalAccentColor,
-                  }}
-                >
-                  {externalCount}
-                </Text>
+                <View style={styles.statValueRow}>
+                  <Icon name="Image" size={14} color={externalIconColor} />
+                  <Text
+                    style={{
+                      fontSize: fontSizeLg + 2,
+                      fontWeight: "700",
+                      color: externalCountColor,
+                    }}
+                  >
+                    {externalCount}
+                  </Text>
+                </View>
                 <Text
                   numberOfLines={2}
                   style={{
@@ -414,6 +503,18 @@ export function PrivacyInspectorModal({
                       : t("privacy.statExternalHosts", { count: externalHostCount })}
                   </Text>
                 ) : null}
+                {externalStatusLabel ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "600",
+                      color: theme.colors.statusWarning,
+                    }}
+                  >
+                    {externalStatusLabel}
+                  </Text>
+                ) : null}
               </View>
 
               <View
@@ -425,15 +526,18 @@ export function PrivacyInspectorModal({
                   },
                 ]}
               >
-                <Text
-                  style={{
-                    fontSize: fontSizeLg + 2,
-                    fontWeight: "700",
-                    color: linksAccentColor,
-                  }}
-                >
-                  {linksCount}
-                </Text>
+                <View style={styles.statValueRow}>
+                  <Icon name="Link2" size={14} color={linksIconColor} />
+                  <Text
+                    style={{
+                      fontSize: fontSizeLg + 2,
+                      fontWeight: "700",
+                      color: linksCountColor,
+                    }}
+                  >
+                    {linksCount}
+                  </Text>
+                </View>
                 <Text
                   numberOfLines={2}
                   style={{
@@ -444,6 +548,18 @@ export function PrivacyInspectorModal({
                 >
                   {t("privacy.statTrackingLinks")}
                 </Text>
+                {linksStatusLabel ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "600",
+                      color: theme.colors.statusWarning,
+                    }}
+                  >
+                    {linksStatusLabel}
+                  </Text>
+                ) : null}
               </View>
             </View>
 
@@ -457,30 +573,6 @@ export function PrivacyInspectorModal({
               >
                 {t("privacy.senderDomainLabel", { domain: normalizedSender })}
               </Text>
-            ) : null}
-
-            {!blockTrackers && trackersCount + linksCount > 0 ? (
-              <View
-                style={[
-                  styles.noticeBox,
-                  {
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                    borderLeftColor: theme.colors.statusWarning,
-                  },
-                ]}
-              >
-                <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-                <Text
-                  style={{
-                    flex: 1,
-                    fontSize: fontSizeSm - 1,
-                    color: theme.colors.foregroundMuted,
-                  }}
-                >
-                  {t("privacy.trackerProtectionOff")}
-                </Text>
-              </View>
             ) : null}
 
             {totalFindings === 0 ? (
@@ -538,9 +630,13 @@ export function PrivacyInspectorModal({
                       color={theme.colors.foregroundMuted}
                     />
                     <Icon
-                      name={trackersCount > 0 ? "ShieldAlert" : "ShieldCheck"}
+                      name={
+                        visualState.trackers.protectionState === "enabled"
+                          ? "ShieldCheck"
+                          : "ShieldAlert"
+                      }
                       size={14}
-                      color={trackersAccentColor}
+                      color={trackersIconColor}
                     />
                     <Text
                       numberOfLines={1}
@@ -553,6 +649,13 @@ export function PrivacyInspectorModal({
                     >
                       {t("privacy.sectionTrackers")}
                     </Text>
+                    {trackersStatusLabel ? (
+                      <Chip
+                        label={trackersStatusLabel}
+                        color={theme.colors.statusWarning}
+                        backgroundColor={theme.colors.surface0}
+                      />
+                    ) : null}
                     <View
                       style={[
                         styles.countPill,
@@ -566,7 +669,7 @@ export function PrivacyInspectorModal({
                         style={{
                           fontSize: 11,
                           fontWeight: "600",
-                          color: trackersAccentColor,
+                          color: trackersCountColor,
                         }}
                       >
                         {trackersCount}
@@ -589,7 +692,7 @@ export function PrivacyInspectorModal({
                         <>
                           {visibleTrackerItems.map((item, idx) => {
                             const statusColor = item.blocked
-                              ? theme.colors.statusDanger
+                              ? theme.colors.statusSuccess
                               : theme.colors.statusWarning;
                             const confColor = getConfidenceColor(item.confidence, theme);
                             return (
@@ -705,7 +808,7 @@ export function PrivacyInspectorModal({
                       size={14}
                       color={theme.colors.foregroundMuted}
                     />
-                    <Icon name="Image" size={14} color={externalAccentColor} />
+                    <Icon name="Image" size={14} color={externalIconColor} />
                     <Text
                       numberOfLines={1}
                       style={{
@@ -717,6 +820,13 @@ export function PrivacyInspectorModal({
                     >
                       {t("privacy.sectionExternalImages")}
                     </Text>
+                    {externalStatusLabel ? (
+                      <Chip
+                        label={externalStatusLabel}
+                        color={theme.colors.statusWarning}
+                        backgroundColor={theme.colors.surface0}
+                      />
+                    ) : null}
                     <View
                       style={[
                         styles.countPill,
@@ -730,7 +840,7 @@ export function PrivacyInspectorModal({
                         style={{
                           fontSize: 11,
                           fontWeight: "600",
-                          color: externalAccentColor,
+                          color: externalCountColor,
                         }}
                       >
                         {externalCount}
@@ -747,11 +857,11 @@ export function PrivacyInspectorModal({
                             {
                               backgroundColor: theme.colors.surface0,
                               borderColor: theme.colors.border,
-                              borderLeftColor: theme.colors.statusWarning,
+                              borderLeftColor: theme.colors.statusSuccess,
                             },
                           ]}
                         >
-                          <Icon name="ShieldAlert" size={14} color={theme.colors.statusWarning} />
+                          <Icon name="ShieldCheck" size={14} color={theme.colors.statusSuccess} />
                           <Text
                             style={{
                               flex: 1,
@@ -788,6 +898,32 @@ export function PrivacyInspectorModal({
                               </Text>
                             </Pressable>
                           ) : null}
+                        </View>
+                      ) : visualState.external.protectionState === "allowed" ? (
+                        <View
+                          style={[
+                            styles.noticeBox,
+                            {
+                              backgroundColor: theme.colors.surface0,
+                              borderColor: theme.colors.border,
+                              borderLeftColor: theme.colors.statusWarning,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="AlertTriangle"
+                            size={14}
+                            color={theme.colors.statusWarning}
+                          />
+                          <Text
+                            style={{
+                              flex: 1,
+                              fontSize: fontSizeSm - 1,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {t("privacy.externalImagesAllowedNotice")}
+                          </Text>
                         </View>
                       ) : null}
 
@@ -898,7 +1034,7 @@ export function PrivacyInspectorModal({
                       size={14}
                       color={theme.colors.foregroundMuted}
                     />
-                    <Icon name="Link2" size={14} color={linksAccentColor} />
+                    <Icon name="Link2" size={14} color={linksIconColor} />
                     <Text
                       numberOfLines={1}
                       style={{
@@ -910,6 +1046,13 @@ export function PrivacyInspectorModal({
                     >
                       {t("privacy.sectionTrackingLinks")}
                     </Text>
+                    {linksStatusLabel ? (
+                      <Chip
+                        label={linksStatusLabel}
+                        color={theme.colors.statusWarning}
+                        backgroundColor={theme.colors.surface0}
+                      />
+                    ) : null}
                     <View
                       style={[
                         styles.countPill,
@@ -923,7 +1066,7 @@ export function PrivacyInspectorModal({
                         style={{
                           fontSize: 11,
                           fontWeight: "600",
-                          color: linksAccentColor,
+                          color: linksCountColor,
                         }}
                       >
                         {linksCount}
@@ -973,7 +1116,7 @@ export function PrivacyInspectorModal({
                                       </Text>
                                       <Chip
                                         label={t("privacy.badgeParamsStripped")}
-                                        color={theme.colors.accent}
+                                        color={theme.colors.statusSuccess}
                                         backgroundColor={theme.colors.surface1}
                                       />
                                     </View>
@@ -1011,7 +1154,7 @@ export function PrivacyInspectorModal({
 
                             const { item } = entry;
                             const confColor = getConfidenceColor(item.confidence, theme);
-                            const paramsRemoved = blockTrackers && item.source === "link";
+                            const paramsRemoved = blockTrackingLinks && item.source === "link";
                             const cleanedCopyTarget =
                               paramsRemoved && item.cleanedUrl ? item.cleanedUrl : null;
                             return (
@@ -1484,6 +1627,11 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     borderWidth: 1,
     gap: 2,
+  },
+  statValueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   noticeBox: {
     flexDirection: "row",
