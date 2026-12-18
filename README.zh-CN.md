@@ -1,0 +1,52 @@
+# paseo-email
+
+[English](README.md) | **中文**
+
+适用于 [Paseo](https://paseo.sh) 的跨平台邮件客户端插件，支持 IMAP、POP3 与 SMTP 协议、自定义发件前缀、追踪器拦截以及离线防钓鱼外链检测。
+
+<p align="center">
+  <img src="assets/inbox-workspace-zh-CN.png" alt="邮件收件箱工作区，包含文件夹树、邮件列表、阅读窗格与隐私拦截状态" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/privacy-inspector-zh-CN.png" alt="邮件隐私报告弹窗，展示已阻止的追踪器、外部图片域名与已清理的追踪链接" width="49%" />
+  <img src="assets/compose-custom-sender-zh-CN.png" alt="编写邮件弹窗，支持仅 SMTP 域名账号与自定义发件前缀" width="49%" />
+</p>
+
+## 安装
+
+需要 Paseo `>= 0.21.3` 并开启守护进程插件：
+
+```bash
+paseo plugin add git:versun/paseo-email
+```
+
+## 核心特性
+
+| 模块 | 能力说明 |
+| --- | --- |
+| **协议与多账号** | 支持 IMAP（含 RFC 2971 ID）、POP3（TLS/STLS）、SMTP 及仅 SMTP 发信模式（不收信），内置主流邮箱预设与收发独立登录用户名。 |
+| **自定义发件前缀** | 支持在 catch-all 或自定义发信域名账号下以任意 `<前缀>@域名` 发信与回复，记住常用前缀并自动以纯地址发送。 |
+| **工作区与布局** | Thunderbird 风格经典视图（上下分栏）与纵向视图（三栏）、表格与卡片列表、可选统一文件夹、快速筛选与批量管理。 |
+| **阅读与导出** | Paseo 沙箱 `HtmlFrame` 安全渲染，支持 `HTML` / 纯文本（`TXT`） / 原始 `EML` 源码切换、`Reply-To` 识别，以及单封或批量导出 `PDF` / `EML`。 |
+| **隐私与防钓鱼** | 独立开关控制阻止追踪器（像素、CSS 信标、`ping` 属性）、阻止外部图片与拦截追踪链接，提供邮件隐私报告与离线可疑外链确认弹窗。 |
+| **同步与快捷入口** | 后台轮询与 Paseo 原生新邮件通知、侧边栏未读角标、命令中心快捷项及 `/email [to@example.com]` 斜杠命令。 |
+| **本地加密存储** | 账号凭据使用 AES-256-GCM 加密，与邮件缓存及附件一同保存在 `~/.paseo/plugin-data/paseo-email/`（`0o600` / `0o700` 权限）。 |
+
+完整配置、数据流与限制说明请参阅 [OVERVIEW.zh-CN.md](OVERVIEW.zh-CN.md)。
+
+## 本地开发
+
+```bash
+npm install
+npm run check   # 类型检查 + 插件规范校验 + 跨平台 UI 审计 + 单元测试
+```
+
+目录结构：
+- `index.server.ts` / `server/` — 守护进程邮件服务、IMAP/POP3/SMTP 客户端、MIME 解析、AES-256-GCM 存储与 PDF/EML 导出
+- `index.client.tsx` / `client/` — 跨平台 React Native 界面、Web 专用适配（`client/web.ts`）与双语国际化（`en` / `zh-CN`）
+- `shared/` — Zod RPC/设置契约、服务商预设、隐私与追踪器引擎及 HTML 安全清洗
+- `assets/` — 插件图标（`icon.png`）及中英文界面示例图
+
+## 许可证
+
+[MIT](LICENSE)

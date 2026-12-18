@@ -1,22 +1,43 @@
 {
-  "name": "email",
-  "private": true,
-  "version": "0.0.0",
+  "name": "paseo-email",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Email client for Paseo with IMAP, POP3, and SMTP support, custom sender prefixes, tracker blocking, and offline anti-phishing checks.",
+  "author": "versun",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/versun/paseo-email.git"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "email",
+    "imap",
+    "pop3",
+    "smtp",
+    "privacy"
+  ],
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
-    "index.client.ts",
     "index.client.tsx",
     "index.server.ts",
-    "index.server.tsx",
     "client/",
     "server/",
-    "shared/"
+    "shared/",
+    "assets/"
   ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import ./test/register.mjs --test test/*.test.ts"
+    "lint": "node ./scripts/check-invariants.mjs",
+    "audit:mobile": "! rg -n \"\\b(document|window|localStorage|sessionStorage|navigator)\\.|className=|onClick=|<\\/?(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|section|article|header|footer|main|nav|aside|table|thead|tbody|tr|td|th|pre|code|strong|em|br|hr)[ />]|</[a-z]+>\" client/ index.client.tsx -g '!client/web.ts'",
+    "test": "node --import ./test/register.mjs --test test/*.test.ts",
+    "check": "npm run typecheck && npm run lint && npm run audit:mobile && npm test"
   },
   "dependencies": {
     "@pdf-lib/fontkit": "^1.1.1",
