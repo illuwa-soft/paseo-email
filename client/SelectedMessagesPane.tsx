@@ -656,9 +656,9 @@ export function SelectedMessagesPane({
                       <Pressable
                         key={`${opt.folder}:${opt.remoteMailbox ?? ""}`}
                         accessibilityRole="button"
-                        disabled={opt.isCurrent}
+                        disabled={busy || opt.isCurrent}
                         onPress={() => {
-                          if (opt.isCurrent) return;
+                          if (busy || opt.isCurrent) return;
                           setMoveMenuOpen(false);
                           onBatchMoveToFolder({
                             folder: opt.folder,
@@ -713,9 +713,9 @@ export function SelectedMessagesPane({
                           <Pressable
                             key={`custom:${opt.remoteMailbox ?? opt.label}`}
                             accessibilityRole="button"
-                            disabled={opt.isCurrent}
+                            disabled={busy || opt.isCurrent}
                             onPress={() => {
-                              if (opt.isCurrent) return;
+                              if (busy || opt.isCurrent) return;
                               setMoveMenuOpen(false);
                               onBatchMoveToFolder({
                                 folder: opt.folder,

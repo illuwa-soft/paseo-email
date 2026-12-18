@@ -7694,16 +7694,16 @@ test("EmailService serializes sequential/concurrent IMAP moves on the same messa
   }
 });
 
-test("EmailService rolls back custom folder move cleanly when moveImapMessage rejects or returns null", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-rollback-"));
+test("EmailService rejects non-trash IMAP moves and preserves local state when moveImapMessage rejects or returns null", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-reject-"));
   const flagCalls: string[] = [];
 
   const service = new EmailService({
     dataDir,
     imapOps: {
       moveImapMessage: async (_config, _fromMailbox, uid) => {
-        if (uid === "10") {
-          throw new Error("NO [TRYCREATE] Mailbox does not exist");
+        if (uid === "10" || uid === "20" || uid === "30" || uid === "40") {
+          throw new Error(`IMAP move rejected for UID ${uid}`);
         }
         return null;
       },
@@ -7714,64 +7714,304 @@ test("EmailService rolls back custom folder move cleanly when moveImapMessage re
   });
 
   try {
-    const accountId = "acc-move-rollback";
+    const accountId = "acc-move-reject";
     await service.storage.saveAccount({
       ...makeStoredAccountInput(accountId),
       receiveProtocol: "imap",
       subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
     });
 
-    const msgReject = makeImapTestMessage(accountId, {
+    const cases: Array<{
+      id: string;
+      initialFolder: "inbox" | "archive" | "spam" | "custom";
+      initialMailbox: string;
+      uid: string;
+      targetFolder: "archive" | "spam" | "inbox" | "custom";
+      targetMailbox?: string;
+      expectedErr: RegExp;
+      withReadPatch?: boolean;
+    }> = [
+      // Rejected moveImapMessage across custom, archive, spam, inbox
+      {
+        id: "imap:INBOX:10",
+        initialFolder: "inbox",
+        initialMailbox: "INBOX",
+        uid: "10",
+        targetFolder: "custom",
+        targetMailbox: "Work",
+        expectedErr: /IMAP move rejected for UID 10/,
+      },
+      {
+        id: "imap:INBOX:20",
+        initialFolder: "inbox",
+        initialMailbox: "INBOX",
+        uid: "20",
+        targetFolder: "archive",
+        expectedErr: /IMAP move rejected for UID 20/,
+        withReadPatch: true,
+      },
+      {
+        id: "imap:INBOX:30",
+        initialFolder: "inbox",
+        initialMailbox: "INBOX",
+        uid: "30",
+        targetFolder: "spam",
+        expectedErr: /IMAP move rejected for UID 30/,
+      },
+      {
+        id: "imap:Archive:40",
+        initialFolder: "archive",
+        initialMailbox: "Archive",
+        uid: "40",
+        targetFolder: "inbox",
+        expectedErr: /IMAP move rejected for UID 40/,
+      },
+      // Null-returning moveImapMessage across custom, archive, spam, inbox
+      {
+        id: "imap:INBOX:11",
+        initialFolder: "inbox",
+        initialMailbox: "INBOX",
+        uid: "11",
+        targetFolder: "custom",
+        targetMailbox: "Work",
+        expectedErr: /Failed to move message to "Work" on IMAP server/,
+      },
+      {
+        id: "imap:INBOX:21",
+        initialFolder: "inbox",
+        initialMailbox: "INBOX",
+        uid: "21",
+        targetFolder: "archive",
+        expectedErr: /Remote archive mailbox is not available/,
+      },
+      {
+        id: "imap:INBOX:31",
+        initialFolder: "inbox",
+        initialMailbox: "INBOX",
+        uid: "31",
+        targetFolder: "spam",
+        expectedErr: /Remote spam mailbox is not available/,
+      },
+      {
+        id: "imap:Spam:41",
+        initialFolder: "spam",
+        initialMailbox: "Spam",
+        uid: "41",
+        targetFolder: "inbox",
+        expectedErr: /Failed to move message to inbox on IMAP server/,
+      },
+    ];
+
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      for (const c of cases) {
+        idx.messages.push(
+          makeImapTestMessage(accountId, {
+            id: c.id,
+            folder: c.initialFolder,
+            remoteMailbox: c.initialMailbox,
+            remoteUid: c.uid,
+            read: true,
+          }),
+        );
+      }
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    for (const c of cases) {
+      await assert.rejects(
+        () =>
+          service.updateMessage({
+            accountId,
+            id: c.id,
+            folder: c.targetFolder,
+            targetMailbox: c.targetMailbox,
+            ...(c.withReadPatch ? { read: false } : {}),
+          }),
+        c.expectedErr,
+      );
+    }
+
+    unsub();
+    assert.equal(events.length, 0, "Failed moves must not emit updated events");
+
+    const idxAfterFail = await service.storage.loadAccountIndex(accountId);
+    assert.deepEqual(
+      idxAfterFail.deletedRemoteUids,
+      [],
+      "Failed moves must not add original UIDs to deletedRemoteUids",
+    );
+
+    for (const c of cases) {
+      const msg = idxAfterFail.messages.find((m) => m.id === c.id);
+      assert.equal(msg?.folder, c.initialFolder, `${c.id} should keep original folder`);
+      assert.equal(msg?.remoteMailbox, c.initialMailbox, `${c.id} should keep original mailbox`);
+      assert.equal(msg?.remoteUid, c.uid, `${c.id} should keep original remoteUid`);
+      assert.equal(msg?.read, true, `${c.id} should preserve local read state on move failure`);
+    }
+
+    // Clear any flag calls that ran before a combined flag+move rejection, then verify
+    // subsequent flag updates still target every message's original mailbox and UID.
+    flagCalls.length = 0;
+    for (const c of cases) {
+      await service.updateMessage({ accountId, id: c.id, read: false });
+    }
+    assert.deepEqual(
+      flagCalls,
+      cases.map((c) => `${c.initialMailbox}:${c.uid}:read=false`),
+    );
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService awaits remote confirmation for non-trash IMAP moves and handles UIDPLUS, non-UIDPLUS, same-mailbox restore, and POP3/local moves", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-move-confirm-"));
+  const moves: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async (_config, fromMailbox, uid, target) => {
+        const label = typeof target === "object" ? `custom:${target.mailbox}` : target;
+        moves.push(`${fromMailbox}:${uid}->${label}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (target === "archive") return { mailbox: "Archive", newUid: "301" };
+        if (target === "spam") return { mailbox: "Spam" }; // Non-UIDPLUS
+        if (typeof target === "object") return { mailbox: target.mailbox }; // Non-UIDPLUS custom
+        if (target === "inbox" && fromMailbox === "INBOX") {
+          return { mailbox: "INBOX", newUid: uid }; // Already in INBOX on server
+        }
+        return { mailbox: "INBOX", newUid: "601" };
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-move-confirm";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Projects", name: "Projects", delimiter: "/" }],
+    });
+
+    const msgArchive = makeImapTestMessage(accountId, {
       id: "imap:INBOX:10",
       folder: "inbox",
       remoteMailbox: "INBOX",
       remoteUid: "10",
-      read: true,
     });
-    const msgNull = makeImapTestMessage(accountId, {
+    const msgSpam = makeImapTestMessage(accountId, {
       id: "imap:INBOX:11",
       folder: "inbox",
       remoteMailbox: "INBOX",
       remoteUid: "11",
-      read: true,
+    });
+    const msgCustom = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:12",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "12",
+    });
+    const msgAlreadyInbox = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:13",
+      folder: "trash",
+      remoteMailbox: "INBOX",
+      remoteUid: "13",
+    });
+    const msgLocalOnly = makeImapTestMessage(accountId, {
+      id: "local:msg:1",
+      folder: "inbox",
+      remoteMailbox: undefined,
+      remoteUid: undefined,
     });
     await service.storage.mutateAccountIndex(accountId, (idx) => {
-      idx.messages.push(msgReject, msgNull);
+      idx.messages.push(msgArchive, msgSpam, msgCustom, msgAlreadyInbox, msgLocalOnly);
     });
 
-    // 1. Rejection rollback
-    await service.updateMessage({
+    // 1. UIDPLUS move to archive returns confirmed remoteMailbox/remoteUid immediately
+    const archived = await service.updateMessage({
       accountId,
-      id: msgReject.id,
-      folder: "custom",
-      targetMailbox: "Work",
+      id: msgArchive.id,
+      folder: "archive",
     });
-    // Wait for pending move via another updateMessage on the same message
-    await service.updateMessage({ accountId, id: msgReject.id, read: false });
+    assert.equal(archived.folder, "archive");
+    assert.equal(archived.remoteMailbox, "Archive");
+    assert.equal(archived.remoteUid, "301");
 
-    // 2. Null-result rollback
-    await service.updateMessage({
+    // 2. Non-UIDPLUS move to spam clears remoteMailbox/remoteUid immediately
+    const spammed = await service.updateMessage({
       accountId,
-      id: msgNull.id,
-      folder: "custom",
-      targetMailbox: "Work",
+      id: msgSpam.id,
+      folder: "spam",
     });
-    await service.updateMessage({ accountId, id: msgNull.id, read: false });
+    assert.equal(spammed.folder, "spam");
+    assert.equal(spammed.remoteMailbox, undefined);
+    assert.equal(spammed.remoteUid, undefined);
+
+    // 3. Non-UIDPLUS move to custom keeps target remoteMailbox and clears remoteUid immediately
+    const customMoved = await service.updateMessage({
+      accountId,
+      id: msgCustom.id,
+      folder: "custom",
+      targetMailbox: "Projects",
+    });
+    assert.equal(customMoved.folder, "custom");
+    assert.equal(customMoved.remoteMailbox, "Projects");
+    assert.equal(customMoved.remoteUid, undefined);
+
+    // 4. Restoring a failed-move-to-trash message already in INBOX preserves INBOX:13 without adding it to deletedRemoteUids
+    const restored = await service.updateMessage({
+      accountId,
+      id: msgAlreadyInbox.id,
+      folder: "inbox",
+    });
+    assert.equal(restored.folder, "inbox");
+    assert.equal(restored.remoteMailbox, "INBOX");
+    assert.equal(restored.remoteUid, "13");
+
+    // 5. Local-only message without remoteMailbox/remoteUid still moves locally without IMAP call
+    const localArchived = await service.updateMessage({
+      accountId,
+      id: msgLocalOnly.id,
+      folder: "archive",
+    });
+    assert.equal(localArchived.folder, "archive");
+
+    assert.deepEqual(moves, [
+      "INBOX:10->archive",
+      "INBOX:11->spam",
+      "INBOX:12->custom:Projects",
+      "INBOX:13->inbox",
+    ]);
 
     const idx = await service.storage.loadAccountIndex(accountId);
-    const rolledBackReject = idx.messages.find((m) => m.id === msgReject.id);
-    const rolledBackNull = idx.messages.find((m) => m.id === msgNull.id);
+    assert.deepEqual(idx.deletedRemoteUids, ["INBOX:10", "INBOX:11", "INBOX:12"]);
 
-    assert.equal(rolledBackReject?.folder, "inbox");
-    assert.equal(rolledBackReject?.remoteMailbox, "INBOX");
-    assert.equal(rolledBackReject?.remoteUid, "10");
-
-    assert.equal(rolledBackNull?.folder, "inbox");
-    assert.equal(rolledBackNull?.remoteMailbox, "INBOX");
-    assert.equal(rolledBackNull?.remoteUid, "11");
-
-    // Subsequent flag updates targeted the restored INBOX + original UIDs
-    assert.deepEqual(flagCalls, ["INBOX:10:read=false", "INBOX:11:read=false"]);
+    // 6. POP3 account moves locally to archive/spam/inbox without IMAP calls
+    const pop3Id = "acc-pop3-move";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(pop3Id),
+      receiveProtocol: "pop3",
+    });
+    const pop3Msg = makeImapTestMessage(pop3Id, {
+      id: "pop3:1",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "1",
+    });
+    await service.storage.mutateAccountIndex(pop3Id, (idxPop) => {
+      idxPop.messages.push(pop3Msg);
+    });
+    const pop3Archived = await service.updateMessage({
+      accountId: pop3Id,
+      id: pop3Msg.id,
+      folder: "archive",
+    });
+    assert.equal(pop3Archived.folder, "archive");
+    assert.equal(moves.length, 4, "POP3 move must not invoke moveImapMessage");
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });

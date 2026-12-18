@@ -1061,9 +1061,9 @@ export function MailDetail({
                         <Pressable
                           key={`${opt.folder}:${opt.remoteMailbox ?? ""}`}
                           accessibilityRole="button"
-                          disabled={opt.isCurrent}
+                          disabled={deleting || opt.isCurrent}
                           onPress={() => {
-                            if (opt.isCurrent) return;
+                            if (deleting || opt.isCurrent) return;
                             setMoveMenuMessageKey(null);
                             onMoveToFolder(message, {
                               folder: opt.folder,
@@ -1118,9 +1118,9 @@ export function MailDetail({
                             <Pressable
                               key={`custom:${opt.remoteMailbox ?? opt.label}`}
                               accessibilityRole="button"
-                              disabled={opt.isCurrent}
+                              disabled={deleting || opt.isCurrent}
                               onPress={() => {
-                                if (opt.isCurrent) return;
+                                if (deleting || opt.isCurrent) return;
                                 setMoveMenuMessageKey(null);
                                 onMoveToFolder(message, {
                                   folder: opt.folder,

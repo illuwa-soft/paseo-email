@@ -1432,32 +1432,148 @@ export class EmailService {
           }
         }
 
-        let summary: MessageSummary | undefined;
-        let previousFolder: StoredFolder | undefined;
-        let previousMailbox: string | undefined;
-        let remoteUid: string | undefined;
-        let folderChanged = false;
+        const existingIdx = await this.storage.loadAccountIndex(input.accountId);
+        const existingMsg = existingIdx.messages.find((m) => m.id === input.id);
+        if (!existingMsg) {
+          throw new Error("Message not found");
+        }
 
+        const previousMailbox = existingMsg.remoteMailbox;
+        const remoteUid = existingMsg.remoteUid;
+        const folderChanged =
+          input.folder !== undefined &&
+          !(
+            existingMsg.folder === input.folder &&
+            (input.folder !== "custom" || existingMsg.remoteMailbox === normalizedTargetMailbox)
+          );
+
+        const needsImapAccount = Boolean(
+          previousMailbox &&
+            remoteUid &&
+            (folderChanged || input.read !== undefined || input.starred !== undefined),
+        );
+        const imapAccount = needsImapAccount
+          ? decryptedAccount !== undefined
+            ? decryptedAccount
+            : await this.storage.getDecryptedAccount(input.accountId)
+          : null;
+        const activeImapAccount =
+          imapAccount && imapAccount.receiveProtocol === "imap" ? imapAccount : null;
+
+        let moveTarget: ImapMoveTarget | null = null;
+        if (activeImapAccount && previousMailbox && remoteUid && folderChanged) {
+          if (
+            input.folder === "trash" ||
+            input.folder === "inbox" ||
+            input.folder === "archive" ||
+            input.folder === "spam"
+          ) {
+            moveTarget = input.folder;
+          } else if (input.folder === "custom" && normalizedTargetMailbox) {
+            moveTarget = { mailbox: normalizedTargetMailbox };
+          }
+        }
+
+        // Non-trash IMAP moves (archive, spam, inbox, custom) require remote confirmation
+        // before mutating local state so local and server never silently diverge.
+        if (
+          moveTarget &&
+          activeImapAccount &&
+          previousMailbox &&
+          remoteUid &&
+          input.folder !== undefined &&
+          input.folder !== "trash"
+        ) {
+          const imapConfig: ImapConfig = {
+            host: activeImapAccount.receiveHost,
+            port: activeImapAccount.receivePort,
+            security: activeImapAccount.receiveSecurity,
+            username: activeImapAccount.username,
+            password: activeImapAccount.password,
+          };
+          const oldMailbox = previousMailbox;
+          const oldUid = remoteUid;
+          const targetFolder = input.folder;
+          const target = moveTarget;
+
+          let finishTrackedMove!: () => void;
+          const trackedMove = new Promise<void>((resolve) => {
+            finishTrackedMove = resolve;
+          });
+          this.trackPendingImapMove(input.accountId, input.id, trackedMove);
+
+          try {
+            if (input.read !== undefined || input.starred !== undefined) {
+              await this.imapOps
+                .updateImapFlags(imapConfig, oldMailbox, oldUid, {
+                  read: input.read,
+                  starred: input.starred,
+                })
+                .catch(() => {});
+            }
+
+            const res = await this.imapOps.moveImapMessage(imapConfig, oldMailbox, oldUid, target);
+            if (!res) {
+              if (targetFolder === "custom" && normalizedTargetMailbox) {
+                throw new Error(
+                  `Failed to move message to "${normalizedTargetMailbox}" on IMAP server`,
+                );
+              }
+              if (targetFolder === "archive" || targetFolder === "spam") {
+                throw new Error(
+                  `Remote ${targetFolder} mailbox is not available on this IMAP server`,
+                );
+              }
+              throw new Error(`Failed to move message to ${targetFolder} on IMAP server`);
+            }
+
+            let summary: MessageSummary | undefined;
+            await this.storage.mutateAccountIndex(input.accountId, (idx) => {
+              const msg = idx.messages.find((m) => m.id === input.id);
+              if (!msg) throw new Error("Message not found");
+              if (input.read !== undefined) msg.read = input.read;
+              if (input.starred !== undefined) msg.starred = input.starred;
+              msg.folder = targetFolder;
+              if (res.newUid) {
+                msg.remoteMailbox = res.mailbox;
+                msg.remoteUid = res.newUid;
+              } else if (targetFolder === "custom") {
+                msg.remoteMailbox = res.mailbox;
+                msg.remoteUid = undefined;
+              } else {
+                msg.remoteMailbox = undefined;
+                msg.remoteUid = undefined;
+              }
+              if (res.mailbox !== oldMailbox || res.newUid !== oldUid) {
+                idx.deletedRemoteUids = appendDeletedRemoteUid(
+                  idx.deletedRemoteUids,
+                  encodeScopedUid(oldMailbox, oldUid),
+                );
+              }
+              summary = { ...msg };
+            });
+
+            if (!summary) {
+              throw new Error("Message not found");
+            }
+            return summary;
+          } finally {
+            finishTrackedMove();
+          }
+        }
+
+        let summary: MessageSummary | undefined;
         await this.storage.mutateAccountIndex(input.accountId, (idx) => {
           const msg = idx.messages.find((m) => m.id === input.id);
           if (!msg) throw new Error("Message not found");
-          previousFolder = msg.folder;
-          previousMailbox = msg.remoteMailbox;
-          remoteUid = msg.remoteUid;
 
           if (input.read !== undefined) msg.read = input.read;
           if (input.starred !== undefined) msg.starred = input.starred;
-          if (input.folder !== undefined) {
-            const isSameFolder =
-              msg.folder === input.folder &&
-              (input.folder !== "custom" || msg.remoteMailbox === normalizedTargetMailbox);
-            if (!isSameFolder) {
-              folderChanged = true;
-              msg.folder = input.folder;
-              if (input.folder === "custom" && normalizedTargetMailbox) {
-                msg.remoteMailbox = normalizedTargetMailbox;
-                msg.remoteUid = undefined;
-              }
+          if (input.folder !== undefined && folderChanged) {
+            msg.folder = input.folder;
+            if (input.folder === "custom" && normalizedTargetMailbox) {
+              msg.remoteMailbox = normalizedTargetMailbox;
+              msg.remoteUid = undefined;
             }
           }
           summary = { ...msg };
@@ -1467,116 +1583,53 @@ export class EmailService {
           throw new Error("Message not found");
         }
 
-        // Best-effort remote IMAP sync so actions stay snappy in UI.
-        if (previousMailbox && remoteUid) {
-          const account =
-            decryptedAccount !== undefined
-              ? decryptedAccount
-              : await this.storage.getDecryptedAccount(input.accountId);
-          if (account && account.receiveProtocol === "imap") {
-            const imapConfig = {
-              host: account.receiveHost,
-              port: account.receivePort,
-              security: account.receiveSecurity,
-              username: account.username,
-              password: account.password,
-            };
-            const flagPromise =
-              input.read !== undefined || input.starred !== undefined
-                ? this.imapOps
-                    .updateImapFlags(imapConfig, previousMailbox, remoteUid, {
-                      read: input.read,
-                      starred: input.starred,
-                    })
-                    .catch(() => {})
-                : Promise.resolve();
+        // Best-effort remote IMAP sync for flag updates and optimistic move-to-trash.
+        if (activeImapAccount && previousMailbox && remoteUid) {
+          const imapConfig: ImapConfig = {
+            host: activeImapAccount.receiveHost,
+            port: activeImapAccount.receivePort,
+            security: activeImapAccount.receiveSecurity,
+            username: activeImapAccount.username,
+            password: activeImapAccount.password,
+          };
+          const flagPromise =
+            input.read !== undefined || input.starred !== undefined
+              ? this.imapOps
+                  .updateImapFlags(imapConfig, previousMailbox, remoteUid, {
+                    read: input.read,
+                    starred: input.starred,
+                  })
+                  .catch(() => {})
+              : Promise.resolve();
 
-            let moveTarget: ImapMoveTarget | null = null;
-            if (folderChanged) {
-              if (
-                input.folder === "trash" ||
-                input.folder === "inbox" ||
-                input.folder === "archive" ||
-                input.folder === "spam"
-              ) {
-                moveTarget = input.folder;
-              } else if (input.folder === "custom" && normalizedTargetMailbox) {
-                moveTarget = { mailbox: normalizedTargetMailbox };
-              }
-            }
-
-            if (moveTarget && previousFolder !== undefined && input.folder !== undefined) {
-              const oldFolder = previousFolder;
-              const oldMailbox = previousMailbox;
-              const oldUid = remoteUid;
-              const target = moveTarget;
-              const targetFolder = input.folder;
-              const rollbackCustomMove = async () => {
-                if (targetFolder !== "custom" || !normalizedTargetMailbox) return;
-                let rolledBack = false;
+          if (moveTarget === "trash") {
+            const oldMailbox = previousMailbox;
+            const oldUid = remoteUid;
+            const moveTask = flagPromise
+              .then(() => this.imapOps.moveImapMessage(imapConfig, oldMailbox, oldUid, "trash"))
+              .then(async (res) => {
+                if (!res) return;
                 await this.storage.mutateAccountIndex(input.accountId, (idx) => {
                   const msg = idx.messages.find((m) => m.id === input.id);
-                  if (
-                    msg &&
-                    msg.folder === "custom" &&
-                    msg.remoteMailbox === normalizedTargetMailbox &&
-                    !msg.remoteUid
-                  ) {
-                    msg.folder = oldFolder;
-                    msg.remoteMailbox = oldMailbox;
-                    msg.remoteUid = oldUid;
-                    rolledBack = true;
+                  if (msg && msg.folder === "trash") {
+                    if (res.newUid) {
+                      msg.remoteMailbox = res.mailbox;
+                      msg.remoteUid = res.newUid;
+                    } else {
+                      msg.remoteMailbox = undefined;
+                      msg.remoteUid = undefined;
+                    }
+                  }
+                  if (res.mailbox !== oldMailbox || res.newUid !== oldUid) {
+                    idx.deletedRemoteUids = appendDeletedRemoteUid(
+                      idx.deletedRemoteUids,
+                      encodeScopedUid(oldMailbox, oldUid),
+                    );
                   }
                 });
-                if (rolledBack) {
-                  const { counts } = await this.storage.computeCountsAndAccounts();
-                  this.emit({
-                    type: "updated",
-                    accountId: input.accountId,
-                    unreadCount: counts.inboxUnread,
-                  });
-                }
-              };
-
-              const moveTask = flagPromise
-                .then(() => this.imapOps.moveImapMessage(imapConfig, oldMailbox, oldUid, target))
-                .then(
-                  async (res) => {
-                    if (!res) {
-                      await rollbackCustomMove();
-                      return;
-                    }
-                    await this.storage.mutateAccountIndex(input.accountId, (idx) => {
-                      const msg = idx.messages.find((m) => m.id === input.id);
-                      if (
-                        msg &&
-                        msg.folder === targetFolder &&
-                        (targetFolder !== "custom" || msg.remoteMailbox === normalizedTargetMailbox)
-                      ) {
-                        if (res.newUid) {
-                          msg.remoteMailbox = res.mailbox;
-                          msg.remoteUid = res.newUid;
-                        } else if (msg.folder === "custom") {
-                          msg.remoteMailbox = res.mailbox;
-                          msg.remoteUid = undefined;
-                        } else {
-                          msg.remoteMailbox = undefined;
-                          msg.remoteUid = undefined;
-                        }
-                      }
-                      idx.deletedRemoteUids = appendDeletedRemoteUid(
-                        idx.deletedRemoteUids,
-                        encodeScopedUid(oldMailbox, oldUid),
-                      );
-                    });
-                  },
-                  async () => {
-                    await rollbackCustomMove();
-                  },
-                )
-                .catch(() => {});
-              this.trackPendingImapMove(input.accountId, input.id, moveTask);
-            }
+              })
+              .catch(() => {});
+            this.trackPendingImapMove(input.accountId, input.id, moveTask);
           }
         }
 

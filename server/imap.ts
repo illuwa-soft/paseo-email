@@ -672,12 +672,28 @@ export async function moveImapMessage(
       else if (target === "spam") targetPath = resolved.spam;
       else if (target === "trash") targetPath = resolved.trash;
     }
-    if (!targetPath || targetPath === fromMailbox) return null;
+    if (!targetPath) {
+      if (target === "archive" || target === "spam") {
+        throw new Error(`Remote ${target} mailbox is not available on this IMAP server`);
+      }
+      return null;
+    }
+    if (
+      targetPath === fromMailbox ||
+      (targetPath.toUpperCase() === "INBOX" && fromMailbox.toUpperCase() === "INBOX")
+    ) {
+      return { mailbox: fromMailbox, newUid: String(numericUid) };
+    }
 
     const lock = await client.getMailboxLock(fromMailbox);
     try {
       const result = await client.messageMove(String(numericUid), targetPath, { uid: true });
-      if (!result) return null;
+      if (!result) {
+        if (target !== "trash") {
+          throw new Error(`Failed to move message to "${targetPath}" on IMAP server`);
+        }
+        return null;
+      }
 
       let newUid: string | undefined;
       if (result.uidMap instanceof Map) {
