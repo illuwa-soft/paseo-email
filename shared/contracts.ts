@@ -376,6 +376,43 @@ export const deleteMessageRpc = defineRpc({
   }),
 });
 
+export const BatchMessageItemSchema = z.object({
+  accountId: SafeAccountIdSchema,
+  id: z.string(),
+});
+export type BatchMessageItem = z.infer<typeof BatchMessageItemSchema>;
+
+export const BatchMessageActionSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("flag"),
+    items: z.array(BatchMessageItemSchema).min(1),
+    read: z.boolean().optional(),
+    starred: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal("move"),
+    items: z.array(BatchMessageItemSchema).min(1),
+    folder: StoredFolderSchema,
+    targetMailbox: z.string().trim().min(1).optional(),
+  }),
+  z.object({
+    kind: z.literal("delete"),
+    items: z.array(BatchMessageItemSchema).min(1),
+  }),
+]);
+export type BatchMessageAction = z.infer<typeof BatchMessageActionSchema>;
+
+export const batchMessagesRpc = defineRpc({
+  name: "email.messages.batch",
+  input: BatchMessageActionSchema,
+  output: z.object({
+    succeededCount: z.number().int().nonnegative(),
+    failedCount: z.number().int().nonnegative(),
+    succeededItems: z.array(BatchMessageItemSchema),
+    firstError: z.string().optional(),
+  }),
+});
+
 export const emptyTrashRpc = defineRpc({
   name: "email.trash.empty",
   input: z.object({
@@ -492,12 +529,30 @@ export const emailAttachmentSource = defineAttachmentSource({
   search: searchEmailAttachmentsRpc,
 });
 
+export const RemoteOpKindSchema = z.enum([
+  "flag",
+  "move",
+  "delete",
+  "emptyTrash",
+  "emptySpam",
+]);
+export type RemoteOpKind = z.infer<typeof RemoteOpKindSchema>;
+
+export const EmailEventSchema = z.object({
+  type: z.enum(["updated", "syncStart", "syncEnd", "newMail", "remoteOpFailed"]),
+  accountId: z.string().optional(),
+  unreadCount: z.number().int().nonnegative().optional(),
+  op: RemoteOpKindSchema.optional(),
+  subject: z.string().optional(),
+  affectedCount: z.number().int().nonnegative().optional(),
+  targetFolder: StoredFolderSchema.optional(),
+  targetMailbox: z.string().optional(),
+  error: z.string().optional(),
+});
+export type EmailSubscriptionEvent = z.infer<typeof EmailEventSchema>;
+
 export const emailEventsSub = defineSubscription({
   name: "email.events",
   input: z.object({}),
-  event: z.object({
-    type: z.enum(["updated", "syncStart", "syncEnd", "newMail"]),
-    accountId: z.string().optional(),
-    unreadCount: z.number().int().nonnegative().optional(),
-  }),
+  event: EmailEventSchema,
 });

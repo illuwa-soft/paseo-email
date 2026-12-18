@@ -43,15 +43,29 @@ export interface ImapSyncedWindow {
   presentUids: string[];
 }
 
+export interface ImapSystemMailboxMap {
+  sent: string | null;
+  drafts: string | null;
+  archive: string | null;
+  spam: string | null;
+  trash: string | null;
+}
+
 export interface ImapSyncResult {
   downloaded: ImapSyncedMessage[];
   flagUpdates: ImapFlagUpdate[];
   syncedWindows: ImapSyncedWindow[];
+  systemMailboxes?: ImapSystemMailboxMap;
 }
 
 export interface ImapMoveResult {
   mailbox: string;
   newUid?: string;
+}
+
+export interface ImapBatchMoveResult {
+  mailbox: string;
+  uidMap: Map<string, string>;
 }
 
 export interface ImapEmptyTrashResult {
@@ -387,10 +401,18 @@ export async function syncImapAccount(
   const downloaded: ImapSyncedMessage[] = [];
   const flagUpdates: ImapFlagUpdate[] = [];
   const syncedWindows: ImapSyncedWindow[] = [];
+  let systemMailboxes: ImapSystemMailboxMap | undefined;
 
   try {
     const mailboxes = await client.list();
     const resolved = resolveSystemMailboxes(mailboxes);
+    systemMailboxes = {
+      sent: resolved.sent,
+      drafts: resolved.drafts,
+      archive: resolved.archive,
+      spam: resolved.spam,
+      trash: resolved.trash,
+    };
     const seenPaths = new Set<string>(["INBOX"]);
 
     const targets: Array<{ path: string; folder: StoredFolder; max: number }> = [
@@ -610,7 +632,7 @@ export async function syncImapAccount(
     await client.logout().catch(() => client.close());
   }
 
-  return { downloaded, flagUpdates, syncedWindows };
+  return { downloaded, flagUpdates, syncedWindows, systemMailboxes };
 }
 
 export async function fetchImapRawMessage(
@@ -640,15 +662,23 @@ export async function fetchImapRawMessage(
   }
 }
 
-export async function updateImapFlags(
+export async function updateImapFlagsBatch(
   config: ImapConfig,
   mailbox: string,
-  uid: string,
+  uids: readonly string[],
   patch: { read?: boolean; starred?: boolean },
 ): Promise<void> {
-  const numericUid = parsePositiveUid(uid);
-  if (numericUid === null) return;
+  if (patch.read === undefined && patch.starred === undefined) return;
+  const numericUids: number[] = [];
+  for (const uid of uids) {
+    const parsed = parsePositiveUid(uid);
+    if (parsed !== null) {
+      numericUids.push(parsed);
+    }
+  }
+  if (numericUids.length === 0) return;
 
+  const uidRange = formatUidRange(numericUids);
   const client = createImapClient(config);
   client.on("error", () => {});
   await client.connect();
@@ -656,14 +686,14 @@ export async function updateImapFlags(
     const lock = await client.getMailboxLock(mailbox);
     try {
       if (patch.read === true) {
-        await client.messageFlagsAdd(String(numericUid), ["\\Seen"], { uid: true });
+        await client.messageFlagsAdd(uidRange, ["\\Seen"], { uid: true });
       } else if (patch.read === false) {
-        await client.messageFlagsRemove(String(numericUid), ["\\Seen"], { uid: true });
+        await client.messageFlagsRemove(uidRange, ["\\Seen"], { uid: true });
       }
       if (patch.starred === true) {
-        await client.messageFlagsAdd(String(numericUid), ["\\Flagged"], { uid: true });
+        await client.messageFlagsAdd(uidRange, ["\\Flagged"], { uid: true });
       } else if (patch.starred === false) {
-        await client.messageFlagsRemove(String(numericUid), ["\\Flagged"], { uid: true });
+        await client.messageFlagsRemove(uidRange, ["\\Flagged"], { uid: true });
       }
     } finally {
       lock.release();
@@ -673,31 +703,59 @@ export async function updateImapFlags(
   }
 }
 
-export async function moveImapMessage(
+export async function updateImapFlags(
+  config: ImapConfig,
+  mailbox: string,
+  uid: string,
+  patch: { read?: boolean; starred?: boolean },
+): Promise<void> {
+  await updateImapFlagsBatch(config, mailbox, [uid], patch);
+}
+
+function resolveMoveTargetFromList(
+  list: ListResponse[],
+  target: "archive" | "spam" | "trash",
+): string | null {
+  const resolved = resolveSystemMailboxes(list);
+  if (target === "archive") return resolved.archive;
+  if (target === "spam") return resolved.spam;
+  return resolved.trash;
+}
+
+export async function moveImapMessagesBatch(
   config: ImapConfig,
   fromMailbox: string,
-  uid: string,
+  uids: readonly string[],
   target: ImapMoveTarget,
-): Promise<ImapMoveResult | null> {
-  const numericUid = parsePositiveUid(uid);
-  if (numericUid === null) return null;
+  options?: { cachedTargetPath?: string },
+): Promise<ImapBatchMoveResult | null> {
+  const numericUids: number[] = [];
+  for (const uid of uids) {
+    const parsed = parsePositiveUid(uid);
+    if (parsed !== null) {
+      numericUids.push(parsed);
+    }
+  }
+  if (numericUids.length === 0) return null;
 
   const client = createImapClient(config);
   client.on("error", () => {});
   await client.connect();
   try {
     let targetPath: string | null = null;
+    let usedCachedTarget = false;
     if (typeof target === "object") {
       targetPath = target.mailbox.trim() || null;
     } else if (target === "inbox") {
       targetPath = "INBOX";
+    } else if (options?.cachedTargetPath?.trim()) {
+      targetPath = options.cachedTargetPath.trim();
+      usedCachedTarget = true;
     } else {
       const mailboxes = await client.list();
-      const resolved = resolveSystemMailboxes(mailboxes);
-      if (target === "archive") targetPath = resolved.archive;
-      else if (target === "spam") targetPath = resolved.spam;
-      else if (target === "trash") targetPath = resolved.trash;
+      targetPath = resolveMoveTargetFromList(mailboxes, target);
     }
+
     if (!targetPath) {
       if (target === "archive" || target === "spam") {
         throw new Error(`Remote ${target} mailbox is not available on this IMAP server`);
@@ -708,39 +766,108 @@ export async function moveImapMessage(
       targetPath === fromMailbox ||
       (targetPath.toUpperCase() === "INBOX" && fromMailbox.toUpperCase() === "INBOX")
     ) {
-      return { mailbox: fromMailbox, newUid: String(numericUid) };
+      const uidMap = new Map<string, string>();
+      for (const numUid of numericUids) {
+        uidMap.set(String(numUid), String(numUid));
+      }
+      return { mailbox: fromMailbox, uidMap };
     }
 
-    const lock = await client.getMailboxLock(fromMailbox);
+    const uidRange = formatUidRange(numericUids);
+    const executeMove = async (destPath: string) => {
+      const lock = await client.getMailboxLock(fromMailbox);
+      try {
+        return await client.messageMove(uidRange, destPath, { uid: true });
+      } finally {
+        lock.release();
+      }
+    };
+
+    let result: Awaited<ReturnType<typeof executeMove>> | false = false;
     try {
-      const result = await client.messageMove(String(numericUid), targetPath, { uid: true });
-      if (!result) {
-        if (target !== "trash") {
-          throw new Error(`Failed to move message to "${targetPath}" on IMAP server`);
-        }
-        return null;
-      }
-
-      let newUid: string | undefined;
-      if (result.uidMap instanceof Map) {
-        const mapped = result.uidMap.get(numericUid);
-        if (typeof mapped === "number" && Number.isSafeInteger(mapped) && mapped > 0) {
-          newUid = String(mapped);
-        } else if (result.uidMap.size === 1) {
-          const onlyValue = result.uidMap.values().next().value;
-          if (typeof onlyValue === "number" && Number.isSafeInteger(onlyValue) && onlyValue > 0) {
-            newUid = String(onlyValue);
+      result = await executeMove(targetPath);
+    } catch (err) {
+      if (usedCachedTarget && typeof target === "string" && target !== "inbox") {
+        const mailboxes = await client.list();
+        const freshPath = resolveMoveTargetFromList(mailboxes, target);
+        if (!freshPath) {
+          if (target === "archive" || target === "spam") {
+            throw new Error(`Remote ${target} mailbox is not available on this IMAP server`);
           }
+          return null;
+        }
+        if (freshPath !== targetPath) {
+          targetPath = freshPath;
+          if (
+            targetPath === fromMailbox ||
+            (targetPath.toUpperCase() === "INBOX" && fromMailbox.toUpperCase() === "INBOX")
+          ) {
+            const uidMap = new Map<string, string>();
+            for (const numUid of numericUids) {
+              uidMap.set(String(numUid), String(numUid));
+            }
+            return { mailbox: fromMailbox, uidMap };
+          }
+          result = await executeMove(targetPath);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    if (!result && usedCachedTarget && typeof target === "string" && target !== "inbox") {
+      const mailboxes = await client.list();
+      const freshPath = resolveMoveTargetFromList(mailboxes, target);
+      if (freshPath && freshPath !== targetPath) {
+        targetPath = freshPath;
+        result = await executeMove(targetPath);
+      }
+    }
+
+    if (!result) {
+      if (target !== "trash") {
+        throw new Error(`Failed to move message to "${targetPath}" on IMAP server`);
+      }
+      return null;
+    }
+
+    const uidMap = new Map<string, string>();
+    if (result.uidMap instanceof Map) {
+      for (const numUid of numericUids) {
+        const mapped = result.uidMap.get(numUid);
+        if (typeof mapped === "number" && Number.isSafeInteger(mapped) && mapped > 0) {
+          uidMap.set(String(numUid), String(mapped));
         }
       }
-
-      return newUid !== undefined ? { mailbox: targetPath, newUid } : { mailbox: targetPath };
-    } finally {
-      lock.release();
+      if (uidMap.size === 0 && numericUids.length === 1 && result.uidMap.size === 1) {
+        const onlyValue = result.uidMap.values().next().value;
+        if (typeof onlyValue === "number" && Number.isSafeInteger(onlyValue) && onlyValue > 0) {
+          uidMap.set(String(numericUids[0]), String(onlyValue));
+        }
+      }
     }
+
+    return { mailbox: targetPath, uidMap };
   } finally {
     await client.logout().catch(() => client.close());
   }
+}
+
+export async function moveImapMessage(
+  config: ImapConfig,
+  fromMailbox: string,
+  uid: string,
+  target: ImapMoveTarget,
+  options?: { cachedTargetPath?: string },
+): Promise<ImapMoveResult | null> {
+  const numericUid = parsePositiveUid(uid);
+  if (numericUid === null) return null;
+  const res = await moveImapMessagesBatch(config, fromMailbox, [String(numericUid)], target, options);
+  if (!res) return null;
+  const newUid = res.uidMap.get(String(numericUid));
+  return newUid !== undefined ? { mailbox: res.mailbox, newUid } : { mailbox: res.mailbox };
 }
 
 export async function deleteImapMessagesBatch(
@@ -788,49 +915,83 @@ export async function deleteImapMessagePermanently(
 async function emptyImapSpecialMailbox(
   config: ImapConfig,
   folder: "trash" | "spam",
+  options?: { cachedTargetPath?: string },
 ): Promise<ImapEmptyTrashResult> {
   const client = createImapClient(config);
   client.on("error", () => {});
   await client.connect();
   try {
-    const mailboxes = await client.list();
-    const resolved = resolveSystemMailboxes(mailboxes);
-    const targetPath = folder === "trash" ? resolved.trash : resolved.spam;
+    const cached = options?.cachedTargetPath?.trim();
+    let targetPath: string | null = null;
+    let usedCachedTarget = false;
+    if (cached && cached.toUpperCase() !== "INBOX") {
+      targetPath = cached;
+      usedCachedTarget = true;
+    } else {
+      const mailboxes = await client.list();
+      const resolved = resolveSystemMailboxes(mailboxes);
+      targetPath = folder === "trash" ? resolved.trash : resolved.spam;
+    }
+
     if (!targetPath || targetPath.toUpperCase() === "INBOX") {
       return { mailbox: null, deletedCount: 0 };
     }
 
-    const lock = await client.getMailboxLock(targetPath);
+    const emptyPath = async (path: string): Promise<ImapEmptyTrashResult> => {
+      const lock = await client.getMailboxLock(path);
+      try {
+        const mailboxInfo = client.mailbox;
+        const exists =
+          mailboxInfo && typeof mailboxInfo !== "boolean" && typeof mailboxInfo.exists === "number"
+            ? mailboxInfo.exists
+            : 0;
+        if (exists <= 0) {
+          return { mailbox: path, deletedCount: 0 };
+        }
+
+        const deleted = await client.messageDelete("1:*");
+        if (!deleted) {
+          throw new Error(`Failed to empty IMAP ${folder} mailbox "${path}"`);
+        }
+
+        return { mailbox: path, deletedCount: exists };
+      } finally {
+        lock.release();
+      }
+    };
+
     try {
-      const mailboxInfo = client.mailbox;
-      const exists =
-        mailboxInfo && typeof mailboxInfo !== "boolean" && typeof mailboxInfo.exists === "number"
-          ? mailboxInfo.exists
-          : 0;
-      if (exists <= 0) {
-        return { mailbox: targetPath, deletedCount: 0 };
+      return await emptyPath(targetPath);
+    } catch (err) {
+      if (!usedCachedTarget) throw err;
+      const mailboxes = await client.list();
+      const resolved = resolveSystemMailboxes(mailboxes);
+      const freshPath = folder === "trash" ? resolved.trash : resolved.spam;
+      if (!freshPath || freshPath.toUpperCase() === "INBOX") {
+        return { mailbox: null, deletedCount: 0 };
       }
-
-      const deleted = await client.messageDelete("1:*");
-      if (!deleted) {
-        throw new Error(`Failed to empty IMAP ${folder} mailbox "${targetPath}"`);
+      if (freshPath === targetPath) {
+        throw err;
       }
-
-      return { mailbox: targetPath, deletedCount: exists };
-    } finally {
-      lock.release();
+      return await emptyPath(freshPath);
     }
   } finally {
     await client.logout().catch(() => client.close());
   }
 }
 
-export async function emptyImapTrashMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
-  return emptyImapSpecialMailbox(config, "trash");
+export async function emptyImapTrashMailbox(
+  config: ImapConfig,
+  options?: { cachedTargetPath?: string },
+): Promise<ImapEmptyTrashResult> {
+  return emptyImapSpecialMailbox(config, "trash", options);
 }
 
-export async function emptyImapSpamMailbox(config: ImapConfig): Promise<ImapEmptyTrashResult> {
-  return emptyImapSpecialMailbox(config, "spam");
+export async function emptyImapSpamMailbox(
+  config: ImapConfig,
+  options?: { cachedTargetPath?: string },
+): Promise<ImapEmptyTrashResult> {
+  return emptyImapSpecialMailbox(config, "spam", options);
 }
 
 export async function appendImapDraft(
