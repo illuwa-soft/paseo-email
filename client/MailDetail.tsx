@@ -1807,7 +1807,11 @@ const styles = StyleSheet.create({
     zIndex: 40,
   },
   exportBackdrop: {
-    ...StyleSheet.absoluteFillObject,
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
     zIndex: 20,
   },
   exportDropdown: {

@@ -2983,7 +2983,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
                     </Text>
                   </Pressable>
                 </View>
-              ) : null
+              ) : undefined
             }
           />
         </View>
