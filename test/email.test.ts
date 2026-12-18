@@ -50,6 +50,10 @@ import {
   type PrintIframeElementLike,
   type PrintIframeWindowLike,
 } from "../client/printSession";
+import {
+  formatRemoteOpFailedToast,
+  type RemoteSyncTranslator,
+} from "../client/remoteSync";
 import { SecretBox } from "../server/crypto";
 import { synthesizeEmlBuffer } from "../server/export";
 import {
@@ -58,7 +62,9 @@ import {
   emptyImapTrashMailbox,
   extractEnvelopeReplyTo,
   listImapMailboxes,
+  moveImapMessagesBatch,
   resolveSystemMailboxes,
+  updateImapFlagsBatch,
   type ImapConfig,
 } from "../server/imap";
 import { parseRawEmail, sanitizeEmailHtml } from "../server/mime";
@@ -8703,7 +8709,9 @@ test("Client UI wiring: SMTP-only restore/move options, actionable Move dropdown
   assert.ok(batchRestoreStart > 0 && batchRestoreEnd > batchRestoreStart);
   const batchRestoreBlock = emailScreenSrc.slice(batchRestoreStart, batchRestoreEnd);
   assert.ok(
-    batchRestoreBlock.includes('folder: msgAcc?.receiveProtocol === "none" ? "sent" : "inbox"'),
+    batchRestoreBlock.includes('msgAcc?.receiveProtocol === "none"') &&
+      batchRestoreBlock.includes('folder: "sent"') &&
+      batchRestoreBlock.includes('folder: "inbox"'),
     "batchMutation restore must restore SMTP-only Trash messages to sent",
   );
 
@@ -12061,4 +12069,1463 @@ test("isPathInsideDir and resolveSafePathWithinBase handle root directories and 
     isPathInsideDir("C:\\Users\\Me\\PASEO-DATA\\Sub\\a.txt", "C:\\Users\\Me\\paseo-data", winInsensitive),
     true,
   );
+});
+
+
+test("EmailService optimistic flags and moves return immediately, rollback on remote failure, and emit remoteOpFailed", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-opt-move-flag-"));
+  let releaseFlag!: () => void;
+  let rejectFlag!: (err: Error) => void;
+  let flagCallCount = 0;
+  let shouldFailMove = true;
+  const moveCalls: Array<{
+    fromMailbox: string;
+    uids: string[];
+    target: string;
+    cachedTargetPath?: string;
+  }> = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      updateImapFlagsBatch: async (_config, _mailbox, _uids, _patch) => {
+        flagCallCount += 1;
+        if (flagCallCount === 1) {
+          await new Promise<void>((resolve, reject) => {
+            releaseFlag = resolve;
+            rejectFlag = reject;
+          });
+        }
+      },
+      moveImapMessagesBatch: async (_config, fromMailbox, uids, target, options) => {
+        const label = typeof target === "object" ? `custom:${target.mailbox}` : target;
+        moveCalls.push({
+          fromMailbox,
+          uids: [...uids],
+          target: label,
+          cachedTargetPath: options?.cachedTargetPath,
+        });
+        if (shouldFailMove) {
+          throw new Error("Simulated IMAP move timeout");
+        }
+        const destMailbox =
+          typeof target === "object"
+            ? target.mailbox
+            : target === "archive"
+              ? "Archive"
+              : target === "trash"
+                ? "Trash"
+                : "INBOX";
+        const uidMap = new Map<string, string>();
+        uids.forEach((uid, i) => uidMap.set(uid, String(500 + i)));
+        return { mailbox: destMailbox, uidMap };
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-opt-1";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+
+    const msg1 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "Quarterly Budget",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+      read: false,
+      starred: false,
+    });
+    const msg2 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:11",
+      subject: "Team Offsite",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "11",
+      read: true,
+      starred: false,
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg1, msg2);
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    // 1. Optimistic flag update returns immediately before IMAP resolves
+    const flagRes = await service.updateMessage({
+      accountId,
+      id: msg1.id,
+      starred: true,
+      optimistic: true,
+    });
+    assert.equal(flagRes.starred, true);
+    let idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.find((m) => m.id === msg1.id)?.starred, true);
+
+    // Reject the in-flight flag update -> must rollback local starred=false & emit remoteOpFailed
+    rejectFlag(new Error("IMAP connection dropped"));
+    await service.waitForPendingRemoteOps(accountId);
+
+    idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.find((m) => m.id === msg1.id)?.starred, false);
+    const flagFailureEvent = events.find((e) => e.type === "remoteOpFailed" && e.op === "flag");
+    assert.ok(flagFailureEvent);
+    assert.equal(flagFailureEvent.subject, "Quarterly Budget");
+    assert.match(flagFailureEvent.error ?? "", /IMAP connection dropped/);
+
+    // 2. Optimistic move to custom folder updates display folder & remoteMailbox immediately,
+    // then rolls back both on remote failure without polluting deletedRemoteUids.
+    events.length = 0;
+    const movedCustom = await service.updateMessage({
+      accountId,
+      id: msg1.id,
+      folder: "custom",
+      targetMailbox: "Work",
+      optimistic: true,
+    });
+    assert.equal(movedCustom.folder, "custom");
+    assert.equal(movedCustom.remoteMailbox, "Work");
+
+    await service.waitForPendingRemoteOps(accountId);
+    idx = await service.storage.loadAccountIndex(accountId);
+    const revertedCustom = idx.messages.find((m) => m.id === msg1.id);
+    assert.equal(revertedCustom?.folder, "inbox");
+    assert.equal(revertedCustom?.remoteMailbox, "INBOX");
+    assert.equal(revertedCustom?.remoteUid, "10");
+    assert.deepEqual(idx.deletedRemoteUids, []);
+
+    const moveFailureEvent = events.find((e) => e.type === "remoteOpFailed" && e.op === "move");
+    assert.ok(moveFailureEvent);
+    assert.equal(moveFailureEvent.subject, "Quarterly Budget");
+    assert.equal(moveFailureEvent.targetFolder, "custom");
+    assert.equal(moveFailureEvent.targetMailbox, "Work");
+    assert.match(moveFailureEvent.error ?? "", /Simulated IMAP move timeout/);
+
+    // 3. Successful optimistic move to Archive caches "Archive" path for subsequent moves
+    shouldFailMove = false;
+    moveCalls.length = 0;
+    await service.updateMessage({
+      accountId,
+      id: msg1.id,
+      folder: "archive",
+      optimistic: true,
+    });
+    await service.waitForPendingRemoteOps(accountId);
+
+    await service.updateMessage({
+      accountId,
+      id: msg2.id,
+      folder: "archive",
+      optimistic: true,
+    });
+    await service.waitForPendingRemoteOps(accountId);
+
+    assert.equal(moveCalls.length, 2);
+    assert.equal(moveCalls[0].cachedTargetPath, undefined);
+    assert.equal(moveCalls[1].cachedTargetPath, "Archive");
+
+    idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.find((m) => m.id === msg1.id)?.remoteMailbox, "Archive");
+    assert.equal(idx.messages.find((m) => m.id === msg1.id)?.remoteUid, "500");
+    assert.equal(idx.messages.find((m) => m.id === msg2.id)?.remoteMailbox, "Archive");
+    assert.equal(idx.messages.find((m) => m.id === msg2.id)?.remoteUid, "500");
+    assert.ok(idx.deletedRemoteUids.includes("INBOX:10"));
+    assert.ok(idx.deletedRemoteUids.includes("INBOX:11"));
+
+    // Keep reference clean
+    void releaseFlag;
+    unsub();
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService optimistic chained moves serialize FIFO and rollback to true last confirmed state on failure", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-opt-chain-"));
+  const trace: string[] = [];
+  let failAllMoves = false;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessagesBatch: async (_config, fromMailbox, uids, target) => {
+        const label = typeof target === "object" ? `custom:${target.mailbox}` : target;
+        trace.push(`${fromMailbox}:${uids.join(",")}->${label}`);
+        await new Promise((r) => setTimeout(r, 15));
+        if (failAllMoves) {
+          throw new Error(`Move failed: ${label}`);
+        }
+        const dest =
+          typeof target === "object"
+            ? target.mailbox
+            : target === "trash"
+              ? "Trash"
+              : target === "archive"
+                ? "Archive"
+                : "Spam";
+        const newUid = dest === "Work" ? "501" : "701";
+        return { mailbox: dest, uidMap: new Map([[uids[0], newUid]]) };
+      },
+      updateImapFlagsBatch: async (_config, mailbox, uids, patch) => {
+        trace.push(`flag:${mailbox}:${uids.join(",")}:read=${String(patch.read)}`);
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-opt-chain";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+
+    const msg1 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "Chain Success",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+      read: true,
+    });
+    const msg2 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:20",
+      subject: "Chain Fail",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "20",
+      read: true,
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg1, msg2);
+    });
+
+    // Scenario A: Rapid INBOX -> custom:Work -> trash -> read=false executes strictly FIFO with updated UIDs
+    await service.updateMessage({
+      accountId,
+      id: msg1.id,
+      folder: "custom",
+      targetMailbox: "Work",
+      optimistic: true,
+    });
+    await service.updateMessage({
+      accountId,
+      id: msg1.id,
+      folder: "trash",
+      optimistic: true,
+    });
+    await service.updateMessage({
+      accountId,
+      id: msg1.id,
+      read: false,
+      optimistic: true,
+    });
+
+    await service.waitForPendingRemoteOps(accountId);
+    assert.deepEqual(trace, [
+      "INBOX:10->custom:Work",
+      "Work:501->trash",
+      "flag:Trash:701:read=false",
+    ]);
+
+    let idx = await service.storage.loadAccountIndex(accountId);
+    const finalMsg1 = idx.messages.find((m) => m.id === msg1.id);
+    assert.equal(finalMsg1?.folder, "trash");
+    assert.equal(finalMsg1?.remoteMailbox, "Trash");
+    assert.equal(finalMsg1?.remoteUid, "701");
+    assert.equal(finalMsg1?.read, false);
+
+    // Scenario B: Rapid INBOX -> archive (fails) -> spam (fails) must rollback to INBOX (last confirmed), NOT archive!
+    failAllMoves = true;
+    trace.length = 0;
+    await service.updateMessage({
+      accountId,
+      id: msg2.id,
+      folder: "archive",
+      optimistic: true,
+    });
+    await service.updateMessage({
+      accountId,
+      id: msg2.id,
+      folder: "spam",
+      optimistic: true,
+    });
+    await service.waitForPendingRemoteOps(accountId);
+
+    assert.deepEqual(trace, ["INBOX:20->archive", "INBOX:20->spam"]);
+    idx = await service.storage.loadAccountIndex(accountId);
+    const finalMsg2 = idx.messages.find((m) => m.id === msg2.id);
+    assert.equal(finalMsg2?.folder, "inbox");
+    assert.equal(finalMsg2?.remoteMailbox, "INBOX");
+    assert.equal(finalMsg2?.remoteUid, "20");
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService optimistic permanent delete stages artifacts for lossless rollback and cleans up on success", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-opt-del-"));
+  let rejectDelete!: (err: Error) => void;
+  let resolveDelete!: () => void;
+  let mode: "fail" | "succeed" = "fail";
+  const deleteCalls: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      deleteImapMessagesBatch: async (_config, mailbox, uids) => {
+        deleteCalls.push(`${mailbox}:${uids.join(",")}`);
+        await new Promise<void>((resolve, reject) => {
+          resolveDelete = resolve;
+          rejectDelete = reject;
+        });
+      },
+      moveImapMessagesBatch: async (_config, _from, uids) => {
+        return { mailbox: "Trash", uidMap: new Map([[uids[0], "108"]]) };
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-opt-del";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const msg = makeImapTestMessage(accountId, {
+      id: "imap:Trash:15",
+      subject: "Important Receipt",
+      folder: "trash",
+      remoteMailbox: "Trash",
+      remoteUid: "15",
+    });
+    await service.storage.saveMessageBody(
+      accountId,
+      msg.id,
+      makeEmptyStoredBody("Receipt body"),
+      [{ id: "att-1", content: Buffer.from("pdf-bytes") }],
+      Buffer.from("From: a@b.com\r\nSubject: Important Receipt\r\n\r\nReceipt body"),
+    );
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg);
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    // 1. Optimistic permanent delete hides message immediately, keeps disk artifacts while in-flight
+    await service.deleteMessagePermanently(accountId, msg.id, { optimistic: true });
+    let idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.length, 0);
+    assert.notEqual(await service.storage.loadMessageBody(accountId, msg.id), null);
+    assert.notEqual(await service.storage.loadMessageRaw(accountId, msg.id), null);
+    assert.notEqual(await service.storage.loadAttachmentBuffer(accountId, msg.id, "att-1"), null);
+
+    // 2. Remote delete fails -> message & all artifacts are fully restored + remoteOpFailed emitted
+    assert.equal(mode, "fail");
+    rejectDelete(new Error("IMAP EXPUNGE refused"));
+    await service.waitForPendingRemoteOps(accountId);
+
+    idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.length, 1);
+    assert.equal(idx.messages[0].id, msg.id);
+    assert.deepEqual(idx.deletedRemoteUids, []);
+    assert.equal((await service.storage.loadMessageBody(accountId, msg.id))?.text, "Receipt body");
+    assert.equal(
+      (await service.storage.loadAttachmentBuffer(accountId, msg.id, "att-1"))?.toString(),
+      "pdf-bytes",
+    );
+    const delFail = events.find((e) => e.type === "remoteOpFailed" && e.op === "delete");
+    assert.ok(delFail);
+    assert.equal(delFail.subject, "Important Receipt");
+    assert.match(delFail.error ?? "", /IMAP EXPUNGE refused/);
+
+    // 3. Retry optimistic permanent delete and succeed -> artifacts removed and scoped UID recorded
+    mode = "succeed";
+    await service.deleteMessagePermanently(accountId, msg.id, { optimistic: true });
+    resolveDelete();
+    await service.waitForPendingRemoteOps(accountId);
+
+    idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.length, 0);
+    assert.deepEqual(idx.deletedRemoteUids, ["Trash:15"]);
+    assert.equal(await service.storage.loadMessageBody(accountId, msg.id), null);
+    assert.equal(await service.storage.loadMessageRaw(accountId, msg.id), null);
+    assert.equal(await service.storage.loadAttachmentBuffer(accountId, msg.id, "att-1"), null);
+
+    // 4. Chained optimistic move-to-trash -> delete-forever -> delete fails -> restores in Trash:108
+    const msg2 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:42",
+      subject: "Moved Then Deleted",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "42",
+    });
+    await service.storage.saveMessageBody(accountId, msg2.id, makeEmptyStoredBody("body 42"));
+    await service.storage.mutateAccountIndex(accountId, (currentIdx) => {
+      currentIdx.messages.push(msg2);
+    });
+
+    await service.updateMessage({
+      accountId,
+      id: msg2.id,
+      folder: "trash",
+      optimistic: true,
+    });
+    await service.deleteMessagePermanently(accountId, msg2.id, { optimistic: true });
+
+    // Wait for move to finish and delete to start
+    await new Promise((r) => setTimeout(r, 15));
+    rejectDelete(new Error("Delete Trash:108 failed"));
+    await service.waitForPendingRemoteOps(accountId);
+
+    assert.equal(deleteCalls[deleteCalls.length - 1], "Trash:108");
+    idx = await service.storage.loadAccountIndex(accountId);
+    const restoredMsg2 = idx.messages.find((m) => m.id === msg2.id);
+    assert.equal(restoredMsg2?.folder, "trash");
+    assert.equal(restoredMsg2?.remoteMailbox, "Trash");
+    assert.equal(restoredMsg2?.remoteUid, "108");
+    assert.notEqual(await service.storage.loadMessageBody(accountId, msg2.id), null);
+
+    unsub();
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService optimistic emptyTrash and emptySpam handle full rollback, partial rollback, and success", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-opt-empty-"));
+  let failEmptyTrash = true;
+  let failBatchDelete = false;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      emptyImapTrashMailbox: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        if (failEmptyTrash) {
+          throw new Error("Trash empty network error");
+        }
+        return { mailbox: "Trash", deletedCount: 1 };
+      },
+      deleteImapMessagesBatch: async () => {
+        if (failBatchDelete) {
+          throw new Error("INBOX batch delete failed");
+        }
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-opt-empty";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const trashMsg = makeImapTestMessage(accountId, {
+      id: "imap:Trash:5",
+      subject: "Old Trash",
+      folder: "trash",
+      remoteMailbox: "Trash",
+      remoteUid: "5",
+    });
+    const inboxTrashMsg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:27",
+      subject: "Stale Inbox Trash",
+      folder: "trash",
+      remoteMailbox: "INBOX",
+      remoteUid: "27",
+    });
+    await service.storage.saveMessageBody(accountId, trashMsg.id, makeEmptyStoredBody("trash body"));
+    await service.storage.saveMessageBody(
+      accountId,
+      inboxTrashMsg.id,
+      makeEmptyStoredBody("inbox trash body"),
+    );
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(trashMsg, inboxTrashMsg);
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    // 1. Full empty failure -> immediately hides both locally, then restores both with intact bodies
+    const deletedCount = await service.emptyTrash(accountId, { optimistic: true });
+    assert.equal(deletedCount, 2);
+    let idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.length, 0);
+
+    await service.waitForPendingRemoteOps(accountId);
+    idx = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idx.messages.length, 2);
+    assert.notEqual(await service.storage.loadMessageBody(accountId, trashMsg.id), null);
+    assert.notEqual(await service.storage.loadMessageBody(accountId, inboxTrashMsg.id), null);
+    const emptyFail = events.find((e) => e.type === "remoteOpFailed" && e.op === "emptyTrash");
+    assert.ok(emptyFail);
+    assert.equal(emptyFail.affectedCount, 2);
+    assert.match(emptyFail.error ?? "", /Trash empty network error/);
+
+    // 2. Partial failure (Trash succeeds, leftover INBOX batch delete fails) ->
+    // Trash message stays deleted & artifacts cleaned; ONLY INBOX message restores
+    events.length = 0;
+    failEmptyTrash = false;
+    failBatchDelete = true;
+    await service.emptyTrash(accountId, { optimistic: true });
+    await service.waitForPendingRemoteOps(accountId);
+
+    idx = await service.storage.loadAccountIndex(accountId);
+    assert.deepEqual(
+      idx.messages.map((m) => m.id),
+      [inboxTrashMsg.id],
+    );
+    assert.equal(await service.storage.loadMessageBody(accountId, trashMsg.id), null);
+    assert.notEqual(await service.storage.loadMessageBody(accountId, inboxTrashMsg.id), null);
+    const partialFail = events.find((e) => e.type === "remoteOpFailed" && e.op === "emptyTrash");
+    assert.ok(partialFail);
+    assert.equal(partialFail.affectedCount, 1);
+    assert.match(partialFail.error ?? "", /INBOX batch delete failed/);
+
+    unsub();
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService.batchMessages and queue coalescing group IMAP ops into single batched connections", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-batch-coalesce-"));
+  const moveBatches: Array<{ mailbox: string; uids: string[]; target: string }> = [];
+  const flagBatches: Array<{ mailbox: string; uids: string[]; starred?: boolean }> = [];
+  let releaseFirstFlag!: () => void;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessagesBatch: async (_config, mailbox, uids, target) => {
+        const label = typeof target === "object" ? target.mailbox : target;
+        moveBatches.push({ mailbox, uids: [...uids], target: label });
+        const uidMap = new Map<string, string>();
+        uids.forEach((uid, i) => uidMap.set(uid, String(800 + i)));
+        return { mailbox: "Archive", uidMap };
+      },
+      updateImapFlagsBatch: async (_config, mailbox, uids, patch) => {
+        flagBatches.push({ mailbox, uids: [...uids], starred: patch.starred });
+        if (flagBatches.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstFlag = resolve;
+          });
+        }
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-batch";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const msgs = [1, 2, 3, 4].map((n) =>
+      makeImapTestMessage(accountId, {
+        id: `imap:INBOX:${n}`,
+        subject: `Message ${n}`,
+        folder: "inbox",
+        remoteMailbox: "INBOX",
+        remoteUid: String(n),
+        starred: false,
+      }),
+    );
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(...msgs);
+    });
+
+    // 1. Rapid single-message optimistic stars while op #1 is in-flight coalesce ops #2,#3,#4 into 1 batch
+    await service.updateMessage({ accountId, id: msgs[0].id, starred: true, optimistic: true });
+    await service.updateMessage({ accountId, id: msgs[1].id, starred: true, optimistic: true });
+    await service.updateMessage({ accountId, id: msgs[2].id, starred: true, optimistic: true });
+    await service.updateMessage({ accountId, id: msgs[3].id, starred: true, optimistic: true });
+
+    releaseFirstFlag();
+    await service.waitForPendingRemoteOps(accountId);
+
+    assert.equal(flagBatches.length, 2);
+    assert.deepEqual(flagBatches[0], { mailbox: "INBOX", uids: ["1"], starred: true });
+    assert.deepEqual(flagBatches[1], { mailbox: "INBOX", uids: ["2", "3", "4"], starred: true });
+
+    // 2. batchMessages moves all 4 messages in ONE IMAP call
+    const res = await service.batchMessages({
+      kind: "move",
+      folder: "archive",
+      items: msgs.map((m) => ({ accountId, id: m.id })),
+    });
+    assert.equal(res.succeededCount, 4);
+    assert.equal(res.failedCount, 0);
+
+    await service.waitForPendingRemoteOps(accountId);
+    assert.equal(moveBatches.length, 1);
+    assert.deepEqual(moveBatches[0], {
+      mailbox: "INBOX",
+      uids: ["1", "2", "3", "4"],
+      target: "archive",
+    });
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    for (const m of idx.messages) {
+      assert.equal(m.folder, "archive");
+      assert.equal(m.remoteMailbox, "Archive");
+    }
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService syncSingleAccount does not overwrite or resurrect messages modified optimistically mid-sync", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-sync-race-"));
+  let releaseSync!: () => void;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      syncImapAccount: async (_accountId, _config, _knownUids) => {
+        await new Promise<void>((resolve) => {
+          releaseSync = resolve;
+        });
+        return {
+          downloaded: [
+            {
+              summary: makeImapTestMessage("acc-sync-race", {
+                id: "imap:Trash:901",
+                subject: "Moved Mid Sync",
+                folder: "trash",
+                remoteMailbox: "Trash",
+                remoteUid: "901",
+              }),
+            },
+          ],
+          flagUpdates: [
+            {
+              remoteMailbox: "INBOX",
+              remoteUid: "1",
+              read: false,
+              starred: false,
+            },
+          ],
+          syncedWindows: [
+            {
+              remoteMailbox: "INBOX",
+              folder: "inbox",
+              minUid: null,
+              presentUids: ["1", "2", "3"],
+            },
+          ],
+          systemMailboxes: {
+            sent: "Sent",
+            drafts: "Drafts",
+            archive: "Archive",
+            spam: "Spam",
+            trash: "Trash",
+          },
+        };
+      },
+      updateImapFlagsBatch: async () => {},
+      moveImapMessagesBatch: async (_config, _from, uids) => ({
+        mailbox: "Trash",
+        uidMap: new Map([[uids[0], "901"]]),
+      }),
+      deleteImapMessagesBatch: async () => {},
+    },
+  });
+
+  try {
+    const accountId = "acc-sync-race";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const msgFlag = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:1",
+      subject: "Star Mid Sync",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "1",
+      read: false,
+      starred: false,
+    });
+    const msgMove = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:2",
+      subject: "Moved Mid Sync",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "2",
+    });
+    const msgDelete = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:3",
+      subject: "Deleted Mid Sync",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "3",
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msgFlag, msgMove, msgDelete);
+    });
+
+    // Start background sync
+    const syncPromise = service.syncAccounts({ accountId, notify: false });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // While sync is in-flight, user stars msg1, moves msg2 to trash (gets Trash:901), deletes msg3
+    await service.updateMessage({
+      accountId,
+      id: msgFlag.id,
+      read: true,
+      starred: true,
+      optimistic: true,
+    });
+    await service.updateMessage({
+      accountId,
+      id: msgMove.id,
+      folder: "trash",
+      optimistic: true,
+    });
+    await service.deleteMessagePermanently(accountId, msgDelete.id, { optimistic: true });
+    await service.waitForPendingRemoteOps(accountId);
+
+    // Now sync finishes with stale flag updates and a downloaded copy of Trash:901
+    releaseSync();
+    await syncPromise;
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    const afterFlag = idx.messages.find((m) => m.id === msgFlag.id);
+    assert.equal(afterFlag?.read, true, "sync must not clobber optimistic read flag");
+    assert.equal(afterFlag?.starred, true, "sync must not clobber optimistic starred flag");
+
+    // msgMove must not be duplicated by Trash:901 downloaded during sync
+    const trashMsgs = idx.messages.filter((m) => m.folder === "trash");
+    assert.equal(trashMsgs.length, 1);
+    assert.equal(trashMsgs[0].id, msgMove.id);
+
+    // msgDelete must not be resurrected
+    assert.equal(idx.messages.find((m) => m.id === msgDelete.id), undefined);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("updateImapFlagsBatch and moveImapMessagesBatch use UID ranges and cachedTargetPath avoids redundant LIST", async () => {
+  const server = await startMockImapServer({
+    mailboxes: {
+      INBOX: { uids: [10, 11, 12] },
+      Trash: { specialUse: "\\Trash", uids: [] },
+    },
+    uidplus: true,
+  });
+
+  try {
+    const config: ImapConfig = {
+      host: "127.0.0.1",
+      port: server.port,
+      security: "none",
+      username: "me@example.com",
+      password: "secret",
+    };
+
+    await updateImapFlagsBatch(config, "INBOX", ["10", "11", "12"], { read: true, starred: true });
+    assert.ok(
+      server.commands.some((cmd) => /UID STORE 10:12 \+FLAGS(?:\.SILENT)? \(\\Seen\)/i.test(cmd)),
+    );
+    assert.ok(
+      server.commands.some((cmd) =>
+        /UID STORE 10:12 \+FLAGS(?:\.SILENT)? \(\\Flagged\)/i.test(cmd),
+      ),
+    );
+
+    const beforeMoveCmds = server.commands.length;
+    const res = await moveImapMessagesBatch(config, "INBOX", ["10", "11"], "trash", {
+      cachedTargetPath: "Trash",
+    });
+    assert.ok(res);
+    assert.equal(res.mailbox, "Trash");
+    const moveCmds = server.commands.slice(beforeMoveCmds);
+    assert.equal(
+      moveCmds.some((cmd) => /^LIST\s+""\s+"\*"/i.test(cmd)),
+      false,
+      "cachedTargetPath should skip full mailbox LIST round-trip",
+    );
+    assert.ok(
+      moveCmds.some((cmd) => /UID (?:MOVE|COPY) 10:11 /i.test(cmd)),
+      "moveImapMessagesBatch should send a batched UID range command",
+    );
+  } finally {
+    server.server.close();
+  }
+});
+
+test("formatRemoteOpFailedToast formats single, batch, and empty-folder rollback toasts cleanly", () => {
+  const dict: Record<string, string> = {
+    "account.syncError": "Sync error",
+    "mail.noSubject": "(No Subject)",
+    "mail.remoteSyncFailedMove":
+      'Sync failed (reverted): Could not move "{{subject}}" to {{folder}} — {{error}}',
+    "mail.remoteSyncFailedMoveBatch":
+      'Sync failed (reverted): Could not move "{{subject}}" and {{others}} more to {{folder}} — {{error}}',
+    "mail.remoteSyncFailedDelete":
+      'Sync failed (reverted): Could not delete "{{subject}}" — {{error}}',
+    "mail.remoteSyncFailedDeleteBatch":
+      'Sync failed (reverted): Could not delete "{{subject}}" and {{others}} more — {{error}}',
+    "mail.remoteSyncFailedFlag":
+      'Sync failed (reverted): Could not update "{{subject}}" — {{error}}',
+    "mail.remoteSyncFailedFlagBatch":
+      'Sync failed (reverted): Could not update "{{subject}}" and {{others}} more — {{error}}',
+    "mail.remoteSyncFailedEmptyTrash": "Sync failed (reverted): Could not empty Trash — {{error}}",
+    "mail.remoteSyncFailedEmptySpam": "Sync failed (reverted): Could not empty Spam — {{error}}",
+  };
+  const fakeT = ((key: string, params?: Record<string, string | number>) => {
+    let tpl = dict[key] ?? key;
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        tpl = tpl.replaceAll(`{{${k}}}`, String(v));
+      }
+    }
+    return tpl;
+  }) as RemoteSyncTranslator;
+
+  const resolveFolder = (folder?: string, mailbox?: string) =>
+    folder === "custom" && mailbox ? mailbox : (folder ?? "Inbox");
+
+  assert.equal(
+    formatRemoteOpFailedToast(
+      {
+        op: "move",
+        subject: "Invoice #42",
+        affectedCount: 1,
+        targetFolder: "archive",
+        error: "Timeout",
+      },
+      fakeT,
+      resolveFolder,
+    ),
+    'Sync failed (reverted): Could not move "Invoice #42" to archive — Timeout',
+  );
+
+  assert.equal(
+    formatRemoteOpFailedToast(
+      {
+        op: "move",
+        subject: "",
+        affectedCount: 3,
+        targetFolder: "custom",
+        targetMailbox: "Work/VIP",
+        error: "Server error",
+      },
+      fakeT,
+      resolveFolder,
+    ),
+    'Sync failed (reverted): Could not move "(No Subject)" and 2 more to Work/VIP — Server error',
+  );
+
+  assert.equal(
+    formatRemoteOpFailedToast(
+      { op: "delete", subject: "Secret Draft", affectedCount: 1, error: "Auth expired" },
+      fakeT,
+      resolveFolder,
+    ),
+    'Sync failed (reverted): Could not delete "Secret Draft" — Auth expired',
+  );
+
+  assert.equal(
+    formatRemoteOpFailedToast(
+      { op: "emptyTrash", affectedCount: 5, error: "Connection reset" },
+      fakeT,
+      resolveFolder,
+    ),
+    "Sync failed (reverted): Could not empty Trash — Connection reset",
+  );
+});
+
+test("EmailService failed optimistic move to trash followed by queued emptyTrash never deletes unmoved message from INBOX", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-empty-after-failed-move-"));
+  const deleteCalls: Array<{ mailbox: string; uids: string[] }> = [];
+  let releaseFirstMove!: () => void;
+  let emptyTrashShouldThrow = false;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessagesBatch: async (_config, _from, uids) => {
+        if (uids.includes("10")) {
+          await new Promise<void>((resolve) => {
+            releaseFirstMove = resolve;
+          });
+          throw new Error("Move to Trash failed");
+        }
+        // Non-UIDPLUS server: move succeeds without returning a newUid
+        return { mailbox: "Trash", uidMap: new Map() };
+      },
+      emptyImapTrashMailbox: async () => {
+        if (emptyTrashShouldThrow) {
+          throw new Error("Empty Trash failed");
+        }
+        return { mailbox: "Trash", deletedCount: 1 };
+      },
+      deleteImapMessagesBatch: async (_config, mailbox, uids) => {
+        deleteCalls.push({ mailbox, uids: [...uids] });
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-empty-failed-move";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const failedMoveMsg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "Keep In Inbox",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    const nonUidplusMovedMsg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:11",
+      subject: "Actually Moved To Trash",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "11",
+    });
+
+    await service.storage.saveMessageBody(
+      accountId,
+      failedMoveMsg.id,
+      makeEmptyStoredBody("Important inbox body"),
+      [{ id: "att-keep", content: Buffer.from("keep-bytes") }],
+      Buffer.from("From: a@b.com\r\nSubject: Keep In Inbox\r\n\r\nImportant inbox body"),
+    );
+    await service.storage.saveMessageBody(
+      accountId,
+      nonUidplusMovedMsg.id,
+      makeEmptyStoredBody("Trash body"),
+    );
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(failedMoveMsg, nonUidplusMovedMsg);
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    // Queue move #1 (fails), move #2 (non-UIDPLUS succeeds), then immediately emptyTrash
+    await service.updateMessage({
+      accountId,
+      id: failedMoveMsg.id,
+      folder: "trash",
+      optimistic: true,
+    });
+    await service.updateMessage({
+      accountId,
+      id: nonUidplusMovedMsg.id,
+      folder: "trash",
+      optimistic: true,
+    });
+    await service.emptyTrash(accountId, { optimistic: true });
+
+    events.length = 0;
+    releaseFirstMove();
+    await service.waitForPendingRemoteOps(accountId);
+
+    // Must NEVER issue IMAP delete against INBOX for the message whose move failed
+    assert.deepEqual(deleteCalls, []);
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    assert.deepEqual(
+      idx.messages.map((m) => m.id),
+      [failedMoveMsg.id],
+    );
+    const restored = idx.messages[0];
+    assert.equal(restored.folder, "inbox");
+    assert.equal(restored.remoteMailbox, "INBOX");
+    assert.equal(restored.remoteUid, "10");
+    assert.equal(
+      (await service.storage.loadMessageBody(accountId, failedMoveMsg.id))?.text,
+      "Important inbox body",
+    );
+    assert.equal(
+      (await service.storage.loadAttachmentBuffer(accountId, failedMoveMsg.id, "att-keep"))?.toString(),
+      "keep-bytes",
+    );
+    // Non-UIDPLUS message whose move succeeded into Trash IS finalized
+    assert.equal(await service.storage.loadMessageBody(accountId, nonUidplusMovedMsg.id), null);
+    assert.ok(events.some((e) => e.type === "updated" && e.accountId === accountId));
+
+    // Also verify when emptyImapTrashMailbox throws after a failed move -> restored to INBOX intact
+    emptyTrashShouldThrow = true;
+    events.length = 0;
+    await service.updateMessage({
+      accountId,
+      id: failedMoveMsg.id,
+      folder: "trash",
+      optimistic: true,
+    });
+    await service.emptyTrash(accountId, { optimistic: true });
+    releaseFirstMove();
+    await service.waitForPendingRemoteOps(accountId);
+
+    assert.deepEqual(deleteCalls, []);
+    const idxAfterThrow = await service.storage.loadAccountIndex(accountId);
+    assert.equal(idxAfterThrow.messages.length, 1);
+    assert.equal(idxAfterThrow.messages[0].folder, "inbox");
+    assert.equal(idxAfterThrow.messages[0].remoteMailbox, "INBOX");
+    assert.equal(idxAfterThrow.messages[0].remoteUid, "10");
+    assert.notEqual(await service.storage.loadMessageBody(accountId, failedMoveMsg.id), null);
+
+    unsub();
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService chained non-UIDPLUS move followed by queued delete or flag rolls back and emits remoteOpFailed", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-non-uidplus-chain-"));
+  const deleteCalls: string[] = [];
+  const flagCalls: string[] = [];
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessagesBatch: async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        // Non-UIDPLUS server: move succeeds without returning new UIDs
+        return { mailbox: "Archive", uidMap: new Map() };
+      },
+      deleteImapMessagesBatch: async (_config, mailbox, uids) => {
+        deleteCalls.push(`${mailbox}:${uids.join(",")}`);
+      },
+      updateImapFlagsBatch: async (_config, mailbox, uids) => {
+        flagCalls.push(`${mailbox}:${uids.join(",")}`);
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-non-uidplus-chain";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const msgDel = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "Non-UIDPLUS Delete Target",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    const msgFlag = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:11",
+      subject: "Non-UIDPLUS Flag Target",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "11",
+      read: false,
+      starred: false,
+    });
+    await service.storage.saveMessageBody(
+      accountId,
+      msgDel.id,
+      makeEmptyStoredBody("keep body on rollback"),
+      [{ id: "att-1", content: Buffer.from("keep-att") }],
+      Buffer.from("From: a@b.com\r\nSubject: Non-UIDPLUS Delete Target\r\n\r\nkeep body"),
+    );
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msgDel, msgFlag);
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    // Chain 1: move -> delete on non-UIDPLUS
+    await service.updateMessage({
+      accountId,
+      id: msgDel.id,
+      folder: "archive",
+      optimistic: true,
+    });
+    await service.deleteMessagePermanently(accountId, msgDel.id, { optimistic: true });
+
+    // Chain 2: move -> flag on non-UIDPLUS
+    await service.updateMessage({
+      accountId,
+      id: msgFlag.id,
+      folder: "archive",
+      optimistic: true,
+    });
+    await service.updateMessage({
+      accountId,
+      id: msgFlag.id,
+      read: true,
+      starred: true,
+      optimistic: true,
+    });
+
+    await service.waitForPendingRemoteOps(accountId);
+
+    assert.deepEqual(deleteCalls, []);
+    assert.deepEqual(flagCalls, []);
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    const restoredDel = idx.messages.find((m) => m.id === msgDel.id);
+    assert.ok(restoredDel, "delete after non-UIDPLUS move must roll back local message");
+    assert.equal(restoredDel.folder, "archive");
+    assert.equal(restoredDel.remoteUid, undefined);
+    assert.equal(
+      (await service.storage.loadMessageBody(accountId, msgDel.id))?.text,
+      "keep body on rollback",
+    );
+    assert.equal(
+      (await service.storage.loadAttachmentBuffer(accountId, msgDel.id, "att-1"))?.toString(),
+      "keep-att",
+    );
+
+    const rolledBackFlag = idx.messages.find((m) => m.id === msgFlag.id);
+    assert.ok(rolledBackFlag);
+    assert.equal(rolledBackFlag.folder, "archive");
+    assert.equal(rolledBackFlag.read, false);
+    assert.equal(rolledBackFlag.starred, false);
+
+    const delFail = events.find((e) => e.type === "remoteOpFailed" && e.op === "delete");
+    assert.ok(delFail);
+    assert.equal(delFail.subject, "Non-UIDPLUS Delete Target");
+    assert.equal(
+      delFail.error,
+      "Message remote UID is pending server sync; try again after syncing",
+    );
+
+    const flagFail = events.find((e) => e.type === "remoteOpFailed" && e.op === "flag");
+    assert.ok(flagFail);
+    assert.equal(flagFail.subject, "Non-UIDPLUS Flag Target");
+    assert.equal(
+      flagFail.error,
+      "Message remote UID is pending server sync; try again after syncing",
+    );
+
+    unsub();
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService getMessage and exportMessage wait for in-flight optimistic custom-folder move before fetching IMAP raw", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-fetch-wait-move-"));
+  const fetchCalls: Array<{ mailbox: string; uid: string }> = [];
+  let releaseMove!: () => void;
+  let moveNonUidplus = false;
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessagesBatch: async (_config, _from, uids, target) => {
+        await new Promise<void>((resolve) => {
+          releaseMove = resolve;
+        });
+        const mailbox = typeof target === "object" ? target.mailbox : "Work";
+        const uidMap = new Map<string, string>();
+        if (!moveNonUidplus) {
+          for (const uid of uids) {
+            uidMap.set(uid, uid === "10" ? "501" : "502");
+          }
+        }
+        return { mailbox, uidMap };
+      },
+      fetchImapRawMessage: async (_config, mailbox, uid) => {
+        fetchCalls.push({ mailbox, uid });
+        return Buffer.from(
+          `From: sender@example.com\r\nTo: me@example.com\r\nSubject: Confirmed ${mailbox}:${uid}\r\n\r\nBody for ${mailbox}:${uid}`,
+        );
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-fetch-wait-move";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+      subscribedMailboxes: [{ path: "Work", name: "Work", delimiter: "/" }],
+    });
+
+    const msg1 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "Large Message 1",
+      snippet: "snippet 1",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    const msg2 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:11",
+      subject: "Large Message 2",
+      snippet: "snippet 2",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "11",
+    });
+    const msg3 = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:12",
+      subject: "Non-UIDPLUS Message",
+      snippet: "snippet 3",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "12",
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg1, msg2, msg3);
+    });
+
+    // Move msg1 and msg2 optimistically to custom folder "Work" (in-flight)
+    await service.batchMessages({
+      kind: "move",
+      folder: "custom",
+      targetMailbox: "Work",
+      items: [
+        { accountId, id: msg1.id },
+        { accountId, id: msg2.id },
+      ],
+    });
+
+    // Trigger on-demand getMessage & exportMessage while move is still in-flight
+    const detailPromise = service.getMessage(accountId, msg1.id);
+    const exportPromise = service.exportMessage({
+      accountId,
+      id: msg2.id,
+      format: "eml",
+      saveToDownloads: false,
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    // Must NOT have fetched using mismatched (Work, 10) or (Work, 11)
+    assert.equal(fetchCalls.length, 0);
+
+    releaseMove();
+    const [detail, exported] = await Promise.all([detailPromise, exportPromise]);
+
+    assert.deepEqual(
+      [...fetchCalls].sort((a, b) => a.uid.localeCompare(b.uid)),
+      [
+        { mailbox: "Work", uid: "501" },
+        { mailbox: "Work", uid: "502" },
+      ],
+    );
+    assert.match(detail.text, /Body for Work:501/);
+    assert.match(
+      Buffer.from(exported.contentBase64 ?? "", "base64").toString("utf8"),
+      /Body for Work:502/,
+    );
+
+    // Non-UIDPLUS custom-folder move clears remoteUid -> getMessage aborts remote fetch
+    moveNonUidplus = true;
+    fetchCalls.length = 0;
+    await service.updateMessage({
+      accountId,
+      id: msg3.id,
+      folder: "custom",
+      targetMailbox: "Work",
+      optimistic: true,
+    });
+    const detail3Promise = service.getMessage(accountId, msg3.id);
+    await new Promise((r) => setTimeout(r, 15));
+    releaseMove();
+    const detail3 = await detail3Promise;
+    assert.deepEqual(fetchCalls, []);
+    assert.equal(detail3.text, "snippet 3");
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService deleteAccount while queued IMAP op is in-flight resolves waiters, suppresses events, and does not recreate account dir", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-delete-acc-inflight-"));
+  let rejectInFlight!: (err: Error) => void;
+  let startedResolve!: () => void;
+  const opStarted = new Promise<void>((resolve) => {
+    startedResolve = resolve;
+  });
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessagesBatch: async () => {
+        startedResolve();
+        await new Promise<void>((_resolve, reject) => {
+          rejectInFlight = reject;
+        });
+        return { mailbox: "Archive", uidMap: new Map() };
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-delete-inflight";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const msg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "In-Flight Move",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg);
+    });
+
+    const events: EmailEvent[] = [];
+    const unsub = service.subscribe((ev) => events.push(ev));
+
+    await service.updateMessage({
+      accountId,
+      id: msg.id,
+      folder: "archive",
+      optimistic: true,
+    });
+    await opStarted;
+
+    // Waiter waiting on the in-flight op must resolve cleanly when deleteAccount runs
+    let waiterResolved = false;
+    const waitPromise = service.waitForPendingRemoteOps(accountId).then(() => {
+      waiterResolved = true;
+    });
+
+    await service.deleteAccount(accountId);
+    await waitPromise;
+    assert.equal(waiterResolved, true);
+
+    const accountDir = join(dataDir, "accounts", accountId);
+    assert.equal(existsSync(accountDir), false);
+
+    // Reject the in-flight IMAP op after account deletion
+    events.length = 0;
+    rejectInFlight(new Error("IMAP connection dropped"));
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(
+      events.some((e) => e.type === "remoteOpFailed" && e.accountId === accountId),
+      false,
+      "must not emit remoteOpFailed for deleted account",
+    );
+    assert.equal(
+      existsSync(accountDir),
+      false,
+      "rollback must not recreate deleted account directory",
+    );
+
+    unsub();
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailService serializes concurrent non-optimistic updateMessage and optimistic batchMessages without stale UIDs", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-concurrent-batch-"));
+  const flagCalls: Array<{ mailbox: string; uids: string[]; read?: boolean }> = [];
+  let releaseNonOptMove!: () => void;
+  let moveStartedResolve!: () => void;
+  const moveStarted = new Promise<void>((resolve) => {
+    moveStartedResolve = resolve;
+  });
+
+  const service = new EmailService({
+    dataDir,
+    imapOps: {
+      moveImapMessage: async () => {
+        moveStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseNonOptMove = resolve;
+        });
+        return { mailbox: "Archive", newUid: "301" };
+      },
+      updateImapFlagsBatch: async (_config, mailbox, uids, patch) => {
+        flagCalls.push({ mailbox, uids: [...uids], read: patch.read });
+      },
+    },
+  });
+
+  try {
+    const accountId = "acc-concurrent-batch";
+    await service.storage.saveAccount({
+      ...makeStoredAccountInput(accountId),
+      receiveProtocol: "imap",
+    });
+
+    const msg = makeImapTestMessage(accountId, {
+      id: "imap:INBOX:10",
+      subject: "Concurrent Target",
+      folder: "inbox",
+      remoteMailbox: "INBOX",
+      remoteUid: "10",
+      read: false,
+    });
+    await service.storage.mutateAccountIndex(accountId, (idx) => {
+      idx.messages.push(msg);
+    });
+
+    // Start non-optimistic archive move (holds message lock while in-flight)
+    const nonOptPromise = service.updateMessage({
+      accountId,
+      id: msg.id,
+      folder: "archive",
+      optimistic: false,
+    });
+    await moveStarted;
+
+    // Issue optimistic batch flag on the exact same message concurrently
+    const batchPromise = service.batchMessages({
+      kind: "flag",
+      read: true,
+      items: [{ accountId, id: msg.id }],
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    // Must not have dispatched flags using stale INBOX:10
+    assert.deepEqual(flagCalls, []);
+
+    releaseNonOptMove();
+    const [moveResult, batchResult] = await Promise.all([nonOptPromise, batchPromise]);
+    assert.equal(moveResult.folder, "archive");
+    assert.equal(moveResult.remoteUid, "301");
+    assert.equal(batchResult.succeededCount, 1);
+
+    await service.waitForPendingRemoteOps(accountId);
+    assert.deepEqual(flagCalls, [{ mailbox: "Archive", uids: ["301"], read: true }]);
+
+    const idx = await service.storage.loadAccountIndex(accountId);
+    const finalMsg = idx.messages.find((m) => m.id === msg.id);
+    assert.equal(finalMsg?.folder, "archive");
+    assert.equal(finalMsg?.remoteMailbox, "Archive");
+    assert.equal(finalMsg?.remoteUid, "301");
+    assert.equal(finalMsg?.read, true);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });

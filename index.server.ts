@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { EmailAgentTools } from "./server/agent-tools";
 import { EmailService } from "./server/service";
 import {
+  batchMessagesRpc,
   deleteAccountRpc,
   deleteMessageRpc,
   emailEventsSub,
@@ -88,20 +89,24 @@ export default function contribute(server: PluginServerContext) {
   );
 
   server.handle(updateMessageRpc, async (input) => ({
-    message: await service.updateMessage(input),
+    message: await service.updateMessage({ ...input, optimistic: true }),
   }));
 
   server.handle(deleteMessageRpc, async (input) => {
-    await service.deleteMessagePermanently(input.accountId, input.id);
+    await service.deleteMessagePermanently(input.accountId, input.id, { optimistic: true });
     return { ok: true };
   });
 
+  server.handle(batchMessagesRpc, async (input) =>
+    service.batchMessages(input, { optimistic: true }),
+  );
+
   server.handle(emptyTrashRpc, async (input) => ({
-    deleted: await service.emptyTrash(input.accountId),
+    deleted: await service.emptyTrash(input.accountId, { optimistic: true }),
   }));
 
   server.handle(emptySpamRpc, async (input) => ({
-    deleted: await service.emptySpam(input.accountId),
+    deleted: await service.emptySpam(input.accountId, { optimistic: true }),
   }));
 
   server.handle(sendEmailRpc, async (input) => ({

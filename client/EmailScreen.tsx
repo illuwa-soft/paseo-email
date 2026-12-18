@@ -9,6 +9,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  batchMessagesRpc,
   deleteMessageRpc,
   emailEventsSub,
   EmailSettings,
@@ -21,7 +22,9 @@ import {
   syncAccountsRpc,
   updateMessageRpc,
   type AccountPublic,
+  type BatchMessageAction,
   type CustomFolderCount,
+  type EmailSubscriptionEvent,
   type FolderCounts,
   type FolderId,
   type LayoutMode,
@@ -64,6 +67,7 @@ import {
   SelectionCheckbox,
   type CheckboxState,
 } from "./MessageListRow";
+import { formatRemoteOpFailedToast } from "./remoteSync";
 import { SelectedMessagesPane } from "./SelectedMessagesPane";
 import { EmailSettingsModal } from "./SettingsScreen";
 import { printHtmlDocument, triggerWebDownload } from "./web";
@@ -159,6 +163,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const syncAccounts = useRpc(syncAccountsRpc);
   const updateMessage = useRpc(updateMessageRpc);
   const deleteMessage = useRpc(deleteMessageRpc);
+  const batchMessages = useRpc(batchMessagesRpc);
   const emptyTrash = useRpc(emptyTrashRpc);
   const emptySpam = useRpc(emptySpamRpc);
   const exportMessage = useRpc(exportMessageRpc);
@@ -561,17 +566,108 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     }
   }, [queryClient, selectedMessageRef]);
 
-  // Real-time daemon updates (sync progress, new mail, flag changes)
-  useSubscription(emailEventsSub, {}, (event) => {
+  const resolveRemoteErrorFolderLabel = useCallback(
+    (targetFolder?: StoredFolder, remoteMailbox?: string, accountId?: string): string => {
+      if (targetFolder === "custom" && remoteMailbox) {
+        if (accountId) {
+          const targetAccount = accounts.find((a) => a.id === accountId);
+          const matched = (targetAccount?.subscribedMailboxes ?? []).find(
+            (m) => m.path === remoteMailbox,
+          );
+          if (matched) return matched.name;
+        }
+        for (const acc of accounts) {
+          const matched = (acc.subscribedMailboxes ?? []).find((m) => m.path === remoteMailbox);
+          if (matched) return matched.name;
+        }
+        return remoteMailbox;
+      }
+      switch (targetFolder) {
+        case "inbox":
+          return t("folders.inbox");
+        case "sent":
+          return t("folders.sent");
+        case "drafts":
+          return t("folders.drafts");
+        case "archive":
+          return t("folders.archive");
+        case "spam":
+          return t("folders.spam");
+        case "trash":
+          return t("folders.trash");
+        default:
+          return remoteMailbox || t("folders.inbox");
+      }
+    },
+    [accounts, t],
+  );
+
+  type MessagesListData = { messages: MessageSummary[]; total: number; counts: FolderCounts };
+  type DetailData = { message: MessageDetail };
+
+  const patchOptimisticMessages = useCallback(
+    (
+      updater: (
+        data: MessagesListData,
+        queryFolder: FolderId | undefined,
+        queryRemoteMailbox: string | null | undefined,
+        queryAccountId: string | null | undefined,
+      ) => MessagesListData,
+    ) => {
+      const previous = queryClient.getQueriesData<MessagesListData>({ queryKey: MESSAGES_KEY });
+      for (const [queryKey, data] of previous) {
+        if (!data) continue;
+        const qFolder = queryKey[2] as FolderId | undefined;
+        const qRemoteMailbox = queryKey[3] as string | null | undefined;
+        const qAccountId = queryKey[4] as string | null | undefined;
+        const next = updater(data, qFolder, qRemoteMailbox, qAccountId);
+        if (next !== data) {
+          queryClient.setQueryData<MessagesListData>(queryKey, next);
+        }
+      }
+      return previous;
+    },
+    [queryClient],
+  );
+
+  const restoreOptimisticMessages = useCallback(
+    (previous: ReadonlyArray<[readonly unknown[], MessagesListData | undefined]> | undefined) => {
+      if (!previous) return;
+      for (const [queryKey, data] of previous) {
+        queryClient.setQueryData(queryKey, data);
+      }
+    },
+    [queryClient],
+  );
+
+  const onEmailEventRef = useRef<(event: EmailSubscriptionEvent) => void>(() => {});
+  onEmailEventRef.current = (event) => {
     void queryClient.invalidateQueries({ queryKey: STATE_KEY });
-    if (event.type === "updated" || event.type === "newMail" || event.type === "syncEnd") {
+    if (
+      event.type === "updated" ||
+      event.type === "newMail" ||
+      event.type === "syncEnd" ||
+      event.type === "remoteOpFailed"
+    ) {
       void queryClient.invalidateQueries({ queryKey: MESSAGES_KEY });
     }
-    if (event.type === "updated" && selectedMessageRef) {
+    if ((event.type === "updated" || event.type === "remoteOpFailed") && selectedMessageRef) {
       void queryClient.invalidateQueries({
         queryKey: [...DETAIL_KEY, selectedMessageRef.accountId, selectedMessageRef.id],
       });
     }
+    if (event.type === "remoteOpFailed") {
+      toast.error(
+        formatRemoteOpFailedToast(event, t, (targetFolder, remoteMailbox) =>
+          resolveRemoteErrorFolderLabel(targetFolder, remoteMailbox, event.accountId),
+        ),
+      );
+    }
+  };
+
+  // Real-time daemon updates (sync progress, new mail, flag changes, async sync failures)
+  useSubscription(emailEventsSub, {}, (event) => {
+    onEmailEventRef.current(event);
   });
 
   const syncMutation = useMutation({
@@ -589,10 +685,79 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const updateMutation = useMutation({
     mutationFn: updateMessage,
+    onMutate: async (vars) => {
+      const previousMessages = patchOptimisticMessages((data, qFolder, qRemoteMailbox) => {
+        const idx = data.messages.findIndex(
+          (m) => m.accountId === vars.accountId && m.id === vars.id,
+        );
+        if (idx < 0) return data;
+        const current = data.messages[idx];
+        const nextFolder = vars.folder ?? current.folder;
+        const nextRemoteMailbox =
+          vars.folder === "custom" ? (vars.targetMailbox ?? current.remoteMailbox) : current.remoteMailbox;
+        const nextStarred = vars.starred ?? current.starred;
+        const nextRead = vars.read ?? current.read;
+
+        const staysInView =
+          qFolder === "starred"
+            ? nextStarred && nextFolder !== "trash" && nextFolder !== "spam"
+            : qFolder === "custom"
+              ? nextFolder === "custom" && nextRemoteMailbox === qRemoteMailbox
+              : qFolder === undefined || nextFolder === qFolder;
+
+        if (!staysInView) {
+          const filtered = data.messages.filter((_, i) => i !== idx);
+          return {
+            ...data,
+            messages: filtered,
+            total: Math.max(0, data.total - 1),
+          };
+        }
+
+        const updated = [...data.messages];
+        updated[idx] = {
+          ...current,
+          folder: nextFolder,
+          remoteMailbox: nextRemoteMailbox,
+          read: nextRead,
+          starred: nextStarred,
+        };
+        return {
+          ...data,
+          messages: updated,
+        };
+      });
+
+      const detailKey = [...DETAIL_KEY, vars.accountId, vars.id];
+      const previousDetail = queryClient.getQueryData<DetailData>(detailKey);
+      if (previousDetail) {
+        queryClient.setQueryData<DetailData>(detailKey, {
+          message: {
+            ...previousDetail.message,
+            ...(vars.read !== undefined ? { read: vars.read } : {}),
+            ...(vars.starred !== undefined ? { starred: vars.starred } : {}),
+            ...(vars.folder !== undefined ? { folder: vars.folder } : {}),
+            ...(vars.folder === "custom" && vars.targetMailbox
+              ? { remoteMailbox: vars.targetMailbox }
+              : {}),
+          },
+        });
+      }
+
+      return { previousMessages, detailKey, previousDetail };
+    },
     onSuccess: () => {
       invalidateAll();
     },
-    onError: (err) => {
+    onError: (err, _vars, context) => {
+      restoreOptimisticMessages(context?.previousMessages);
+      if (context?.detailKey && context.previousDetail !== undefined) {
+        queryClient.setQueryData(context.detailKey, context.previousDetail);
+      }
+      invalidateAll();
+      if (context?.detailKey) {
+        void queryClient.invalidateQueries({ queryKey: context.detailKey });
+      }
       toast.error(err instanceof Error ? err.message : String(err));
     },
   });
@@ -706,6 +871,20 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const deleteMutation = useMutation({
     mutationFn: deleteMessage,
+    onMutate: async (vars) => {
+      const previousMessages = patchOptimisticMessages((data) => {
+        const idx = data.messages.findIndex(
+          (m) => m.accountId === vars.accountId && m.id === vars.id,
+        );
+        if (idx < 0) return data;
+        return {
+          ...data,
+          messages: data.messages.filter((_, i) => i !== idx),
+          total: Math.max(0, data.total - 1),
+        };
+      });
+      return { previousMessages };
+    },
     onSuccess: (_res, vars) => {
       const key = messageKey(vars);
       setSwipedRowKey((curr) => (curr === key ? null : curr));
@@ -724,7 +903,9 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       void queryClient.invalidateQueries({ queryKey: STATE_KEY });
       void queryClient.invalidateQueries({ queryKey: MESSAGES_KEY });
     },
-    onError: (err) => {
+    onError: (err, _vars, context) => {
+      restoreOptimisticMessages(context?.previousMessages);
+      invalidateAll();
       toast.error(err instanceof Error ? err.message : String(err));
     },
   });
@@ -738,88 +919,99 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       let failedCount = 0;
       let firstError: string | null = null;
 
-      for (const msg of input.messages) {
+      const runBatchAction = async (action: BatchMessageAction, removesFromView: boolean) => {
+        if (action.items.length === 0) return;
         try {
-          if (input.kind === "star") {
-            if (msg.starred === input.starred) continue;
-            await updateMessage({
-              accountId: msg.accountId,
-              id: msg.id,
-              starred: input.starred,
-            });
-            succeededCount += 1;
-            if (sourceFolder === "starred" && !input.starred) {
-              removedKeys.push(messageKey(msg));
+          const res = await batchMessages(action);
+          succeededCount += res.succeededCount;
+          failedCount += res.failedCount;
+          if (res.firstError && !firstError) {
+            firstError = res.firstError;
+          }
+          if (removesFromView) {
+            for (const item of res.succeededItems) {
+              removedKeys.push(messageKey(item));
             }
-          } else if (input.kind === "read") {
-            if (msg.folder === "drafts" || msg.read === input.read) continue;
-            await updateMessage({
-              accountId: msg.accountId,
-              id: msg.id,
-              read: input.read,
-            });
-            succeededCount += 1;
-          } else if (input.kind === "moveTrash") {
-            if (msg.folder === "drafts") {
-              await deleteMessage({ accountId: msg.accountId, id: msg.id });
-            } else {
-              await updateMessage({
-                accountId: msg.accountId,
-                id: msg.id,
-                folder: "trash",
-              });
-            }
-            succeededCount += 1;
-            removedKeys.push(messageKey(msg));
-          } else if (input.kind === "restore") {
-            const msgAcc = accounts.find((a) => a.id === msg.accountId);
-            await updateMessage({
-              accountId: msg.accountId,
-              id: msg.id,
-              folder: msgAcc?.receiveProtocol === "none" ? "sent" : "inbox",
-            });
-            succeededCount += 1;
-            removedKeys.push(messageKey(msg));
-          } else if (input.kind === "deleteForever") {
-            await deleteMessage({ accountId: msg.accountId, id: msg.id });
-            succeededCount += 1;
-            removedKeys.push(messageKey(msg));
-          } else if (input.kind === "move") {
-            if (msg.folder === "drafts") continue;
+          }
+        } catch (err) {
+          failedCount += action.items.length;
+          if (!firstError) {
+            firstError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      };
+
+      if (input.kind === "star") {
+        const items = input.messages
+          .filter((msg) => msg.starred !== input.starred)
+          .map((msg) => ({ accountId: msg.accountId, id: msg.id }));
+        await runBatchAction(
+          { kind: "flag", items, starred: input.starred },
+          sourceFolder === "starred" && !input.starred,
+        );
+      } else if (input.kind === "read") {
+        const items = input.messages
+          .filter((msg) => msg.folder !== "drafts" && msg.read !== input.read)
+          .map((msg) => ({ accountId: msg.accountId, id: msg.id }));
+        await runBatchAction({ kind: "flag", items, read: input.read }, false);
+      } else if (input.kind === "moveTrash") {
+        const draftItems = input.messages
+          .filter((msg) => msg.folder === "drafts")
+          .map((msg) => ({ accountId: msg.accountId, id: msg.id }));
+        const nonDraftItems = input.messages
+          .filter((msg) => msg.folder !== "drafts")
+          .map((msg) => ({ accountId: msg.accountId, id: msg.id }));
+        await runBatchAction({ kind: "delete", items: draftItems }, true);
+        await runBatchAction({ kind: "move", items: nonDraftItems, folder: "trash" }, true);
+      } else if (input.kind === "restore") {
+        const smtpOnlyItems: Array<{ accountId: string; id: string }> = [];
+        const inboxItems: Array<{ accountId: string; id: string }> = [];
+        for (const msg of input.messages) {
+          const msgAcc = accounts.find((a) => a.id === msg.accountId);
+          if (msgAcc?.receiveProtocol === "none") {
+            smtpOnlyItems.push({ accountId: msg.accountId, id: msg.id });
+          } else {
+            inboxItems.push({ accountId: msg.accountId, id: msg.id });
+          }
+        }
+        await runBatchAction({ kind: "move", items: smtpOnlyItems, folder: "sent" }, true);
+        await runBatchAction({ kind: "move", items: inboxItems, folder: "inbox" }, true);
+      } else if (input.kind === "deleteForever") {
+        const items = input.messages.map((msg) => ({ accountId: msg.accountId, id: msg.id }));
+        await runBatchAction({ kind: "delete", items }, true);
+      } else if (input.kind === "move") {
+        const items = input.messages
+          .filter((msg) => {
+            if (msg.folder === "drafts") return false;
             if (
               msg.folder === input.targetFolder &&
               (input.targetFolder !== "custom" || msg.remoteMailbox === input.targetMailbox)
             ) {
-              continue;
+              return false;
             }
             const msgAcc = accounts.find((a) => a.id === msg.accountId);
             if (
               msgAcc?.receiveProtocol === "none" &&
               SMTP_ONLY_HIDDEN_FOLDERS.has(input.targetFolder)
             ) {
-              continue;
+              return false;
             }
-            await updateMessage({
-              accountId: msg.accountId,
-              id: msg.id,
-              folder: input.targetFolder,
-              targetMailbox: input.targetFolder === "custom" ? input.targetMailbox : undefined,
-            });
-            succeededCount += 1;
-            const staysInCurrentView =
-              sourceFolder === "starred" &&
-              input.targetFolder !== "trash" &&
-              input.targetFolder !== "spam";
-            if (!staysInCurrentView) {
-              removedKeys.push(messageKey(msg));
-            }
-          }
-        } catch (err) {
-          failedCount += 1;
-          if (!firstError) {
-            firstError = err instanceof Error ? err.message : String(err);
-          }
-        }
+            return true;
+          })
+          .map((msg) => ({ accountId: msg.accountId, id: msg.id }));
+        const staysInCurrentView =
+          sourceFolder === "starred" &&
+          input.targetFolder !== "trash" &&
+          input.targetFolder !== "spam";
+        await runBatchAction(
+          {
+            kind: "move",
+            items,
+            folder: input.targetFolder,
+            targetMailbox: input.targetFolder === "custom" ? input.targetMailbox : undefined,
+          },
+          !staysInCurrentView,
+        );
       }
 
       return {
@@ -1047,6 +1239,23 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const emptyTrashMutation = useMutation({
     mutationFn: () => emptyTrash({ accountId: selectedAccountId }),
+    onMutate: async () => {
+      const targetAccountId = selectedAccountId;
+      const previousMessages = patchOptimisticMessages((data, qFolder) => {
+        if (qFolder !== "trash") return data;
+        if (!targetAccountId) {
+          return data.messages.length === 0 ? data : { ...data, messages: [], total: 0 };
+        }
+        const remaining = data.messages.filter((m) => m.accountId !== targetAccountId);
+        if (remaining.length === data.messages.length) return data;
+        return {
+          ...data,
+          messages: remaining,
+          total: Math.max(0, data.total - (data.messages.length - remaining.length)),
+        };
+      });
+      return { previousMessages };
+    },
     onSuccess: () => {
       setConfirmEmptyTrash(false);
       selectionNeighborsRef.current = null;
@@ -1057,13 +1266,32 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       setSwipedRowKey(null);
       invalidateAll();
     },
-    onError: (err) => {
+    onError: (err, _vars, context) => {
+      restoreOptimisticMessages(context?.previousMessages);
+      invalidateAll();
       toast.error(err instanceof Error ? err.message : String(err));
     },
   });
 
   const emptySpamMutation = useMutation({
     mutationFn: () => emptySpam({ accountId: selectedAccountId }),
+    onMutate: async () => {
+      const targetAccountId = selectedAccountId;
+      const previousMessages = patchOptimisticMessages((data, qFolder) => {
+        if (qFolder !== "spam") return data;
+        if (!targetAccountId) {
+          return data.messages.length === 0 ? data : { ...data, messages: [], total: 0 };
+        }
+        const remaining = data.messages.filter((m) => m.accountId !== targetAccountId);
+        if (remaining.length === data.messages.length) return data;
+        return {
+          ...data,
+          messages: remaining,
+          total: Math.max(0, data.total - (data.messages.length - remaining.length)),
+        };
+      });
+      return { previousMessages };
+    },
     onSuccess: () => {
       setConfirmEmptySpam(false);
       selectionNeighborsRef.current = null;
@@ -1074,7 +1302,9 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       setSwipedRowKey(null);
       invalidateAll();
     },
-    onError: (err) => {
+    onError: (err, _vars, context) => {
+      restoreOptimisticMessages(context?.previousMessages);
+      invalidateAll();
       toast.error(err instanceof Error ? err.message : String(err));
     },
   });

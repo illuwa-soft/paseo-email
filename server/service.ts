@@ -7,6 +7,8 @@ import type {
   AccountInput,
   AccountPublic,
   AttachmentMeta,
+  BatchMessageAction,
+  BatchMessageItem,
   EmailAddress,
   ExportFormat,
   FolderId,
@@ -14,6 +16,7 @@ import type {
   MessageSummary,
   OutgoingAttachment,
   RemoteMailboxInfo,
+  RemoteOpKind,
   SecurityMode,
   StoredFolder,
 } from "../shared/contracts";
@@ -48,11 +51,15 @@ import {
   fetchImapRawMessage,
   listImapMailboxes,
   moveImapMessage,
+  moveImapMessagesBatch,
   syncImapAccount,
   testImapConnection,
   updateImapFlags,
+  updateImapFlagsBatch,
+  type ImapBatchMoveResult,
   type ImapConfig,
   type ImapMoveTarget,
+  type ImapSystemMailboxMap,
 } from "./imap";
 import { parseRawEmail } from "./mime";
 import { Pop3Client, testPop3Connection } from "./pop3";
@@ -124,9 +131,15 @@ export function resolveOutgoingFrom(
 }
 
 export type EmailEvent = {
-  type: "updated" | "syncStart" | "syncEnd" | "newMail";
+  type: "updated" | "syncStart" | "syncEnd" | "newMail" | "remoteOpFailed";
   accountId?: string;
   unreadCount?: number;
+  op?: RemoteOpKind;
+  subject?: string;
+  affectedCount?: number;
+  targetFolder?: StoredFolder;
+  targetMailbox?: string;
+  error?: string;
 };
 
 type EventListener = (event: EmailEvent) => void;
@@ -266,7 +279,9 @@ export interface ImapOperations {
   syncImapAccount: typeof syncImapAccount;
   fetchImapRawMessage: typeof fetchImapRawMessage;
   updateImapFlags: typeof updateImapFlags;
+  updateImapFlagsBatch: typeof updateImapFlagsBatch;
   moveImapMessage: typeof moveImapMessage;
+  moveImapMessagesBatch: typeof moveImapMessagesBatch;
   appendImapDraft: typeof appendImapDraft;
   deleteImapMessagesBatch: typeof deleteImapMessagesBatch;
   deleteImapMessagePermanently: typeof deleteImapMessagePermanently;
@@ -280,7 +295,9 @@ const DEFAULT_IMAP_OPERATIONS: ImapOperations = {
   syncImapAccount,
   fetchImapRawMessage,
   updateImapFlags,
+  updateImapFlagsBatch,
   moveImapMessage,
+  moveImapMessagesBatch,
   appendImapDraft,
   deleteImapMessagesBatch,
   deleteImapMessagePermanently,
@@ -288,10 +305,106 @@ const DEFAULT_IMAP_OPERATIONS: ImapOperations = {
   emptyImapSpamMailbox,
 };
 
+interface ConfirmedMessageState {
+  folder: StoredFolder;
+  remoteMailbox?: string;
+  remoteUid?: string;
+  read: boolean;
+  starred: boolean;
+}
+
+interface PendingMessageTracker {
+  confirmed: ConfirmedMessageState;
+  pendingOps: number;
+  readRev: number;
+  starredRev: number;
+  folderRev: number;
+  stagedDeleteSummary?: MessageSummary;
+  touchedScopedUids: Set<string>;
+}
+
+interface QueuedFlagOp {
+  kind: "flag";
+  items: Array<{
+    messageId: string;
+    subject: string;
+    readRev?: number;
+    starredRev?: number;
+  }>;
+  read?: boolean;
+  starred?: boolean;
+}
+
+interface QueuedMoveOp {
+  kind: "move";
+  items: Array<{
+    messageId: string;
+    subject: string;
+    folderRev: number;
+    readRev?: number;
+    starredRev?: number;
+  }>;
+  targetFolder: StoredFolder;
+  targetMailbox?: string;
+  target: ImapMoveTarget;
+  read?: boolean;
+  starred?: boolean;
+}
+
+interface QueuedDeleteOp {
+  kind: "delete";
+  items: Array<{
+    messageId: string;
+    subject: string;
+    folderRev: number;
+  }>;
+}
+
+interface QueuedEmptyFolderOp {
+  kind: "emptyFolder";
+  folder: "trash" | "spam";
+  stagedIds: string[];
+}
+
+type QueuedRemoteOp = QueuedFlagOp | QueuedMoveOp | QueuedDeleteOp | QueuedEmptyFolderOp;
+
+interface AccountRemoteQueue {
+  queue: QueuedRemoteOp[];
+  running: boolean;
+  cancelled: boolean;
+  idleWaiters: Set<() => void>;
+  trackers: Map<string, PendingMessageTracker>;
+  systemMailboxes?: ImapSystemMailboxMap;
+  activeSyncRuns: number;
+  activeSyncDirtyIds: Set<string>;
+  activeSyncDirtyScopedUids: Set<string>;
+}
+
+function toImapConfig(account: DecryptedAccount): ImapConfig {
+  return {
+    host: account.receiveHost,
+    port: account.receivePort,
+    security: account.receiveSecurity,
+    username: account.username,
+    password: account.password,
+  };
+}
+
+function emptySystemMailboxes(): ImapSystemMailboxMap {
+  return {
+    sent: null,
+    drafts: null,
+    archive: null,
+    spam: null,
+    trash: null,
+  };
+}
+
 export class EmailService {
   readonly storage: EmailStorage;
   private readonly notifications?: PluginNotifications;
   private readonly imapOps: ImapOperations;
+  private readonly customImapOps: Partial<ImapOperations>;
   private readonly listeners = new Set<EventListener>();
   private readonly syncingPromises = new Map<
     string,
@@ -300,6 +413,7 @@ export class EmailService {
   private readonly pendingImapMovesByAccount = new Map<string, Set<Promise<void>>>();
   private readonly pendingImapMovesByMessage = new Map<string, Set<Promise<void>>>();
   private readonly pendingMessageUpdates = new Map<string, Promise<void>>();
+  private readonly accountQueues = new Map<string, AccountRemoteQueue>();
   private readonly pollIntervalUnitMs: number;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private syncIntervalMinutes = 5;
@@ -314,6 +428,7 @@ export class EmailService {
   }) {
     this.storage = new EmailStorage(options?.dataDir);
     this.notifications = options?.notifications;
+    this.customImapOps = options?.imapOps ?? {};
     this.imapOps = {
       ...DEFAULT_IMAP_OPERATIONS,
       ...options?.imapOps,
@@ -324,6 +439,1029 @@ export class EmailService {
       options.pollIntervalUnitMs > 0
         ? options.pollIntervalUnitMs
         : 60_000;
+  }
+
+  private getOrCreateAccountQueue(accountId: string): AccountRemoteQueue {
+    let q = this.accountQueues.get(accountId);
+    if (!q) {
+      q = {
+        queue: [],
+        running: false,
+        cancelled: false,
+        idleWaiters: new Set(),
+        trackers: new Map(),
+        activeSyncRuns: 0,
+        activeSyncDirtyIds: new Set(),
+        activeSyncDirtyScopedUids: new Set(),
+      };
+      this.accountQueues.set(accountId, q);
+    }
+    return q;
+  }
+
+  private isQueueCancelled(accountId: string, q: AccountRemoteQueue): boolean {
+    return this.disposed || q.cancelled || this.accountQueues.get(accountId) !== q;
+  }
+
+  private ensureMessageTracker(
+    q: AccountRemoteQueue,
+    msg: Pick<MessageSummary, "id" | "folder" | "remoteMailbox" | "remoteUid" | "read" | "starred">,
+  ): PendingMessageTracker {
+    let tracker = q.trackers.get(msg.id);
+    if (!tracker) {
+      const touched = new Set<string>();
+      if (msg.remoteMailbox && msg.remoteUid) {
+        touched.add(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
+      }
+      tracker = {
+        confirmed: {
+          folder: msg.folder,
+          remoteMailbox: msg.remoteMailbox,
+          remoteUid: msg.remoteUid,
+          read: msg.read,
+          starred: msg.starred,
+        },
+        pendingOps: 0,
+        readRev: 0,
+        starredRev: 0,
+        folderRev: 0,
+        touchedScopedUids: touched,
+      };
+      q.trackers.set(msg.id, tracker);
+    }
+    return tracker;
+  }
+
+  private markActiveSyncDirty(
+    q: AccountRemoteQueue,
+    messageId: string,
+    tracker: PendingMessageTracker,
+  ): void {
+    if (q.activeSyncRuns <= 0) return;
+    q.activeSyncDirtyIds.add(messageId);
+    for (const scoped of tracker.touchedScopedUids) {
+      q.activeSyncDirtyScopedUids.add(scoped);
+    }
+    if (tracker.confirmed.remoteMailbox && tracker.confirmed.remoteUid) {
+      q.activeSyncDirtyScopedUids.add(
+        encodeScopedUid(tracker.confirmed.remoteMailbox, tracker.confirmed.remoteUid),
+      );
+    }
+  }
+
+  private releaseTrackerOp(q: AccountRemoteQueue, messageId: string): void {
+    const tracker = q.trackers.get(messageId);
+    if (!tracker) return;
+    tracker.pendingOps = Math.max(0, tracker.pendingOps - 1);
+    if (tracker.pendingOps === 0 && !tracker.stagedDeleteSummary) {
+      q.trackers.delete(messageId);
+    }
+  }
+
+  private resolveIdleWaiters(q: AccountRemoteQueue, force = false): void {
+    if (!force && !q.cancelled && (q.running || q.queue.length > 0)) return;
+    const waiters = Array.from(q.idleWaiters);
+    q.idleWaiters.clear();
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  async waitForPendingRemoteOps(accountId?: string): Promise<void> {
+    if (accountId !== undefined) {
+      await this.waitForPendingImapMoves(accountId);
+      return;
+    }
+    while (true) {
+      const activeAccountIds = new Set<string>([
+        ...this.pendingImapMovesByAccount.keys(),
+        ...Array.from(this.accountQueues.entries())
+          .filter(([, q]) => !q.cancelled && (q.running || q.queue.length > 0))
+          .map(([id]) => id),
+      ]);
+      if (activeAccountIds.size === 0) return;
+      await Promise.all(Array.from(activeAccountIds).map((id) => this.waitForPendingImapMoves(id)));
+    }
+  }
+
+  private async runImapFlagsBatch(
+    config: ImapConfig,
+    mailbox: string,
+    uids: readonly string[],
+    patch: { read?: boolean; starred?: boolean },
+  ): Promise<void> {
+    if (uids.length === 0) return;
+    if (this.customImapOps.updateImapFlagsBatch) {
+      await this.customImapOps.updateImapFlagsBatch(config, mailbox, uids, patch);
+      return;
+    }
+    if (this.customImapOps.updateImapFlags) {
+      for (const uid of uids) {
+        await this.customImapOps.updateImapFlags(config, mailbox, uid, patch);
+      }
+      return;
+    }
+    await this.imapOps.updateImapFlagsBatch(config, mailbox, uids, patch);
+  }
+
+  private async runImapMoveBatch(
+    config: ImapConfig,
+    fromMailbox: string,
+    uids: readonly string[],
+    target: ImapMoveTarget,
+    options?: { cachedTargetPath?: string },
+  ): Promise<ImapBatchMoveResult | null> {
+    if (uids.length === 0) return null;
+    if (this.customImapOps.moveImapMessagesBatch) {
+      return this.customImapOps.moveImapMessagesBatch(config, fromMailbox, uids, target, options);
+    }
+    if (this.customImapOps.moveImapMessage) {
+      let resolvedMailbox: string | null = null;
+      const uidMap = new Map<string, string>();
+      for (const uid of uids) {
+        const res = await this.customImapOps.moveImapMessage(
+          config,
+          fromMailbox,
+          uid,
+          target,
+          options,
+        );
+        if (!res) {
+          return null;
+        }
+        resolvedMailbox = res.mailbox;
+        if (res.newUid) {
+          uidMap.set(uid, res.newUid);
+        }
+      }
+      return resolvedMailbox ? { mailbox: resolvedMailbox, uidMap } : null;
+    }
+    return this.imapOps.moveImapMessagesBatch(config, fromMailbox, uids, target, options);
+  }
+
+  private async runImapDeleteBatch(
+    config: ImapConfig,
+    mailbox: string,
+    uids: readonly string[],
+  ): Promise<void> {
+    if (uids.length === 0) return;
+    if (
+      uids.length === 1 &&
+      !this.customImapOps.deleteImapMessagesBatch &&
+      this.customImapOps.deleteImapMessagePermanently
+    ) {
+      await this.customImapOps.deleteImapMessagePermanently(config, mailbox, uids[0]);
+      return;
+    }
+    await this.imapOps.deleteImapMessagesBatch(config, mailbox, uids);
+  }
+
+  private enqueueAccountRemoteOp(accountId: string, op: QueuedRemoteOp): void {
+    const q = this.getOrCreateAccountQueue(accountId);
+    q.queue.push(op);
+    if (!q.running && !q.cancelled && !this.disposed) {
+      void this.processAccountQueue(accountId);
+    }
+  }
+
+  private dequeueCoalescedOp(q: AccountRemoteQueue): QueuedRemoteOp | undefined {
+    const head = q.queue.shift();
+    if (!head || head.kind === "emptyFolder") {
+      return head;
+    }
+
+    if (head.kind === "flag") {
+      const seenIds = new Set(head.items.map((item) => item.messageId));
+      while (q.queue.length > 0) {
+        const next = q.queue[0];
+        if (
+          next.kind !== "flag" ||
+          next.read !== head.read ||
+          next.starred !== head.starred ||
+          next.items.some((item) => seenIds.has(item.messageId))
+        ) {
+          break;
+        }
+        q.queue.shift();
+        for (const item of next.items) {
+          seenIds.add(item.messageId);
+          head.items.push(item);
+        }
+      }
+      return head;
+    }
+
+    if (head.kind === "move") {
+      const seenIds = new Set(head.items.map((item) => item.messageId));
+      while (q.queue.length > 0) {
+        const next = q.queue[0];
+        if (
+          next.kind !== "move" ||
+          next.targetFolder !== head.targetFolder ||
+          next.targetMailbox !== head.targetMailbox ||
+          next.read !== head.read ||
+          next.starred !== head.starred ||
+          next.items.some((item) => seenIds.has(item.messageId))
+        ) {
+          break;
+        }
+        q.queue.shift();
+        for (const item of next.items) {
+          seenIds.add(item.messageId);
+          head.items.push(item);
+        }
+      }
+      return head;
+    }
+
+    // head.kind === "delete"
+    const seenIds = new Set(head.items.map((item) => item.messageId));
+    while (q.queue.length > 0) {
+      const next = q.queue[0];
+      if (next.kind !== "delete" || next.items.some((item) => seenIds.has(item.messageId))) {
+        break;
+      }
+      q.queue.shift();
+      for (const item of next.items) {
+        seenIds.add(item.messageId);
+        head.items.push(item);
+      }
+    }
+    return head;
+  }
+
+  private async emitRemoteOpFailed(input: {
+    accountId: string;
+    op: RemoteOpKind;
+    subject?: string;
+    affectedCount?: number;
+    targetFolder?: StoredFolder;
+    targetMailbox?: string;
+    error: string;
+  }): Promise<void> {
+    if (this.disposed) return;
+    const accountExists = (await this.storage.listStoredAccounts()).some(
+      (a) => a.id === input.accountId,
+    );
+    if (!accountExists || this.disposed) return;
+    const { counts } = await this.storage.computeCountsAndAccounts();
+    if (this.disposed) return;
+    this.emit({
+      type: "remoteOpFailed",
+      accountId: input.accountId,
+      unreadCount: counts.inboxUnread,
+      op: input.op,
+      ...(input.subject !== undefined ? { subject: input.subject } : {}),
+      ...(input.affectedCount !== undefined ? { affectedCount: input.affectedCount } : {}),
+      ...(input.targetFolder !== undefined ? { targetFolder: input.targetFolder } : {}),
+      ...(input.targetMailbox !== undefined ? { targetMailbox: input.targetMailbox } : {}),
+      error: input.error,
+    });
+    this.emit({
+      type: "updated",
+      accountId: input.accountId,
+      unreadCount: counts.inboxUnread,
+    });
+  }
+
+  private async processAccountQueue(accountId: string): Promise<void> {
+    const q = this.accountQueues.get(accountId);
+    if (!q || q.running || q.cancelled) return;
+    q.running = true;
+    try {
+      while (!this.disposed && !q.cancelled && q.queue.length > 0) {
+        const op = this.dequeueCoalescedOp(q);
+        if (!op) break;
+        const account = await this.storage.getDecryptedAccount(accountId);
+        if (this.isQueueCancelled(accountId, q)) {
+          break;
+        }
+        if (!account || account.receiveProtocol !== "imap") {
+          this.discardQueuedOpTrackers(q, op);
+          continue;
+        }
+        try {
+          if (op.kind === "flag") {
+            await this.executeQueuedFlagOp(account, q, op);
+          } else if (op.kind === "move") {
+            await this.executeQueuedMoveOp(account, q, op);
+          } else if (op.kind === "delete") {
+            await this.executeQueuedDeleteOp(account, q, op);
+          } else {
+            await this.executeQueuedEmptyFolderOp(account, q, op);
+          }
+        } catch {
+          // Individual op handlers already perform rollback and emit remoteOpFailed.
+        }
+      }
+    } finally {
+      q.running = false;
+      this.resolveIdleWaiters(q);
+    }
+  }
+
+  private discardQueuedOpTrackers(q: AccountRemoteQueue, op: QueuedRemoteOp): void {
+    if (op.kind === "emptyFolder") {
+      for (const id of op.stagedIds) {
+        const tracker = q.trackers.get(id);
+        if (tracker) {
+          tracker.stagedDeleteSummary = undefined;
+          this.releaseTrackerOp(q, id);
+        }
+      }
+      return;
+    }
+    for (const item of op.items) {
+      const tracker = q.trackers.get(item.messageId);
+      if (tracker && op.kind === "delete") {
+        tracker.stagedDeleteSummary = undefined;
+      }
+      this.releaseTrackerOp(q, item.messageId);
+    }
+  }
+
+  private async executeQueuedFlagOp(
+    account: DecryptedAccount,
+    q: AccountRemoteQueue,
+    op: QueuedFlagOp,
+  ): Promise<void> {
+    if (this.isQueueCancelled(account.id, q)) return;
+    const imapConfig = toImapConfig(account);
+    const byMailbox = new Map<
+      string,
+      Array<{
+        item: QueuedFlagOp["items"][number];
+        tracker: PendingMessageTracker;
+        uid: string;
+      }>
+    >();
+    const missingUidEntries: Array<{
+      item: QueuedFlagOp["items"][number];
+      tracker: PendingMessageTracker;
+    }> = [];
+
+    for (const item of op.items) {
+      const tracker = q.trackers.get(item.messageId);
+      if (!tracker) continue;
+      if (item.messageId.startsWith("pop3:")) {
+        this.releaseTrackerOp(q, item.messageId);
+        continue;
+      }
+      const mailbox = tracker.confirmed.remoteMailbox;
+      const uid = tracker.confirmed.remoteUid;
+      if (!mailbox || !uid) {
+        missingUidEntries.push({ item, tracker });
+        continue;
+      }
+      let group = byMailbox.get(mailbox);
+      if (!group) {
+        group = [];
+        byMailbox.set(mailbox, group);
+      }
+      group.push({ item, tracker, uid });
+    }
+
+    if (missingUidEntries.length > 0) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      const missingErr = "Message remote UID is pending server sync; try again after syncing";
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        for (const { item, tracker } of missingUidEntries) {
+          const rollbackRead = op.read !== undefined && item.readRev === tracker.readRev;
+          const rollbackStarred =
+            op.starred !== undefined && item.starredRev === tracker.starredRev;
+          if (!rollbackRead && !rollbackStarred) continue;
+
+          const stored = idx.messages.find((m) => m.id === item.messageId);
+          if (stored) {
+            if (rollbackRead) stored.read = tracker.confirmed.read;
+            if (rollbackStarred) stored.starred = tracker.confirmed.starred;
+          }
+          if (tracker.stagedDeleteSummary) {
+            if (rollbackRead) tracker.stagedDeleteSummary.read = tracker.confirmed.read;
+            if (rollbackStarred) tracker.stagedDeleteSummary.starred = tracker.confirmed.starred;
+          }
+        }
+      });
+      for (const { item } of missingUidEntries) {
+        this.releaseTrackerOp(q, item.messageId);
+      }
+      if (this.isQueueCancelled(account.id, q)) return;
+      await this.emitRemoteOpFailed({
+        accountId: account.id,
+        op: "flag",
+        subject: missingUidEntries[0].item.subject,
+        affectedCount: missingUidEntries.length,
+        error: missingErr,
+      });
+    }
+
+    for (const [mailbox, group] of byMailbox) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      const uids = group.map((entry) => entry.uid);
+      try {
+        await this.runImapFlagsBatch(imapConfig, mailbox, uids, {
+          read: op.read,
+          starred: op.starred,
+        });
+        if (this.isQueueCancelled(account.id, q)) return;
+        for (const entry of group) {
+          if (op.read !== undefined) entry.tracker.confirmed.read = op.read;
+          if (op.starred !== undefined) entry.tracker.confirmed.starred = op.starred;
+          this.releaseTrackerOp(q, entry.item.messageId);
+        }
+      } catch (err) {
+        if (this.isQueueCancelled(account.id, q)) return;
+        const msg = errorMessage(err);
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          for (const entry of group) {
+            const { item, tracker } = entry;
+            const rollbackRead = op.read !== undefined && item.readRev === tracker.readRev;
+            const rollbackStarred =
+              op.starred !== undefined && item.starredRev === tracker.starredRev;
+            if (!rollbackRead && !rollbackStarred) continue;
+
+            const stored = idx.messages.find((m) => m.id === item.messageId);
+            if (stored) {
+              if (rollbackRead) stored.read = tracker.confirmed.read;
+              if (rollbackStarred) stored.starred = tracker.confirmed.starred;
+            }
+            if (tracker.stagedDeleteSummary) {
+              if (rollbackRead) tracker.stagedDeleteSummary.read = tracker.confirmed.read;
+              if (rollbackStarred) tracker.stagedDeleteSummary.starred = tracker.confirmed.starred;
+            }
+          }
+        });
+        for (const entry of group) {
+          this.releaseTrackerOp(q, entry.item.messageId);
+        }
+        if (this.isQueueCancelled(account.id, q)) return;
+        await this.emitRemoteOpFailed({
+          accountId: account.id,
+          op: "flag",
+          subject: group[0].item.subject,
+          affectedCount: group.length,
+          error: msg,
+        });
+      }
+    }
+  }
+
+  private async executeQueuedMoveOp(
+    account: DecryptedAccount,
+    q: AccountRemoteQueue,
+    op: QueuedMoveOp,
+  ): Promise<void> {
+    if (this.isQueueCancelled(account.id, q)) return;
+    const imapConfig = toImapConfig(account);
+    const byMailbox = new Map<
+      string,
+      Array<{
+        item: QueuedMoveOp["items"][number];
+        tracker: PendingMessageTracker;
+        uid: string;
+      }>
+    >();
+    const missingUidEntries: Array<{
+      item: QueuedMoveOp["items"][number];
+      tracker: PendingMessageTracker;
+    }> = [];
+
+    for (const item of op.items) {
+      const tracker = q.trackers.get(item.messageId);
+      if (!tracker) continue;
+      const mailbox = tracker.confirmed.remoteMailbox;
+      const uid = tracker.confirmed.remoteUid;
+      if (!mailbox || !uid || item.messageId.startsWith("pop3:")) {
+        missingUidEntries.push({ item, tracker });
+        continue;
+      }
+      let group = byMailbox.get(mailbox);
+      if (!group) {
+        group = [];
+        byMailbox.set(mailbox, group);
+      }
+      group.push({ item, tracker, uid });
+    }
+
+    if (missingUidEntries.length > 0) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      const missingErr = "Message remote UID is pending server sync; try again after syncing";
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        for (const { item, tracker } of missingUidEntries) {
+          const stored = idx.messages.find((m) => m.id === item.messageId);
+          if (stored) {
+            if (item.folderRev === tracker.folderRev) {
+              stored.folder = tracker.confirmed.folder;
+              stored.remoteMailbox = tracker.confirmed.remoteMailbox;
+              stored.remoteUid = tracker.confirmed.remoteUid;
+            }
+            if (op.read !== undefined && item.readRev === tracker.readRev) {
+              stored.read = tracker.confirmed.read;
+            }
+            if (op.starred !== undefined && item.starredRev === tracker.starredRev) {
+              stored.starred = tracker.confirmed.starred;
+            }
+          }
+        }
+      });
+      for (const { item } of missingUidEntries) {
+        this.releaseTrackerOp(q, item.messageId);
+      }
+      if (this.isQueueCancelled(account.id, q)) return;
+      await this.emitRemoteOpFailed({
+        accountId: account.id,
+        op: "move",
+        subject: missingUidEntries[0].item.subject,
+        affectedCount: missingUidEntries.length,
+        targetFolder: op.targetFolder,
+        targetMailbox: op.targetMailbox,
+        error: missingErr,
+      });
+    }
+
+    for (const [sourceMailbox, group] of byMailbox) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      const uids = group.map((entry) => entry.uid);
+      const cachedTargetPath =
+        typeof op.target === "string" && op.target !== "inbox"
+          ? (q.systemMailboxes?.[op.target] ?? undefined)
+          : undefined;
+      try {
+        if (op.read !== undefined || op.starred !== undefined) {
+          await this.runImapFlagsBatch(imapConfig, sourceMailbox, uids, {
+            read: op.read,
+            starred: op.starred,
+          }).catch(() => {});
+          if (this.isQueueCancelled(account.id, q)) return;
+        }
+
+        const res = await this.runImapMoveBatch(
+          imapConfig,
+          sourceMailbox,
+          uids,
+          op.target,
+          cachedTargetPath ? { cachedTargetPath } : undefined,
+        );
+        if (this.isQueueCancelled(account.id, q)) return;
+        if (!res) {
+          if (op.targetFolder === "custom" && op.targetMailbox) {
+            throw new Error(`Failed to move message to "${op.targetMailbox}" on IMAP server`);
+          }
+          if (op.targetFolder === "archive" || op.targetFolder === "spam" || op.targetFolder === "trash") {
+            throw new Error(
+              `Remote ${op.targetFolder} mailbox is not available on this IMAP server`,
+            );
+          }
+          throw new Error(`Failed to move message to ${op.targetFolder} on IMAP server`);
+        }
+
+        if (typeof op.target === "string" && op.target !== "inbox" && res.mailbox) {
+          q.systemMailboxes = {
+            ...(q.systemMailboxes ?? emptySystemMailboxes()),
+            [op.target]: res.mailbox,
+          };
+        }
+
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          for (const { item, tracker, uid: oldUid } of group) {
+            const newUid = res.uidMap.get(oldUid);
+            tracker.confirmed.folder = op.targetFolder;
+            if (op.read !== undefined) tracker.confirmed.read = op.read;
+            if (op.starred !== undefined) tracker.confirmed.starred = op.starred;
+
+            if (newUid) {
+              tracker.confirmed.remoteMailbox = res.mailbox;
+              tracker.confirmed.remoteUid = newUid;
+              const newScoped = encodeScopedUid(res.mailbox, newUid);
+              tracker.touchedScopedUids.add(newScoped);
+              if (q.activeSyncRuns > 0) {
+                q.activeSyncDirtyScopedUids.add(newScoped);
+              }
+            } else if (op.targetFolder === "custom") {
+              tracker.confirmed.remoteMailbox = res.mailbox;
+              tracker.confirmed.remoteUid = undefined;
+            } else {
+              tracker.confirmed.remoteMailbox = undefined;
+              tracker.confirmed.remoteUid = undefined;
+            }
+
+            if (res.mailbox !== sourceMailbox || newUid !== oldUid) {
+              idx.deletedRemoteUids = appendDeletedRemoteUid(
+                idx.deletedRemoteUids,
+                encodeScopedUid(sourceMailbox, oldUid),
+              );
+            }
+
+            const stored = idx.messages.find((m) => m.id === item.messageId);
+            if (stored) {
+              if (tracker.folderRev === item.folderRev) {
+                stored.remoteMailbox = tracker.confirmed.remoteMailbox;
+                stored.remoteUid = tracker.confirmed.remoteUid;
+              } else if (stored.folder !== "custom") {
+                stored.remoteMailbox = tracker.confirmed.remoteMailbox;
+                stored.remoteUid = tracker.confirmed.remoteUid;
+              }
+            }
+            if (tracker.stagedDeleteSummary) {
+              tracker.stagedDeleteSummary.folder = tracker.confirmed.folder;
+              tracker.stagedDeleteSummary.remoteMailbox = tracker.confirmed.remoteMailbox;
+              tracker.stagedDeleteSummary.remoteUid = tracker.confirmed.remoteUid;
+            }
+          }
+        });
+
+        for (const entry of group) {
+          this.releaseTrackerOp(q, entry.item.messageId);
+        }
+      } catch (err) {
+        if (this.isQueueCancelled(account.id, q)) return;
+        if (cachedTargetPath && typeof op.target === "string" && op.target !== "inbox" && q.systemMailboxes) {
+          q.systemMailboxes[op.target] = null;
+        }
+        const msg = errorMessage(err);
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          for (const { item, tracker } of group) {
+            const stored = idx.messages.find((m) => m.id === item.messageId);
+            if (stored) {
+              if (item.folderRev === tracker.folderRev) {
+                stored.folder = tracker.confirmed.folder;
+                stored.remoteMailbox = tracker.confirmed.remoteMailbox;
+                stored.remoteUid = tracker.confirmed.remoteUid;
+              }
+              if (op.read !== undefined && item.readRev === tracker.readRev) {
+                stored.read = tracker.confirmed.read;
+              }
+              if (op.starred !== undefined && item.starredRev === tracker.starredRev) {
+                stored.starred = tracker.confirmed.starred;
+              }
+            }
+          }
+        });
+        for (const entry of group) {
+          this.releaseTrackerOp(q, entry.item.messageId);
+        }
+        if (this.isQueueCancelled(account.id, q)) return;
+        await this.emitRemoteOpFailed({
+          accountId: account.id,
+          op: "move",
+          subject: group[0].item.subject,
+          affectedCount: group.length,
+          targetFolder: op.targetFolder,
+          targetMailbox: op.targetMailbox,
+          error: msg,
+        });
+      }
+    }
+  }
+
+  private async executeQueuedDeleteOp(
+    account: DecryptedAccount,
+    q: AccountRemoteQueue,
+    op: QueuedDeleteOp,
+  ): Promise<void> {
+    if (this.isQueueCancelled(account.id, q)) return;
+    const imapConfig = toImapConfig(account);
+    const byMailbox = new Map<
+      string,
+      Array<{
+        item: QueuedDeleteOp["items"][number];
+        tracker: PendingMessageTracker;
+        uid: string;
+      }>
+    >();
+    const missingUidEntries: Array<{
+      item: QueuedDeleteOp["items"][number];
+      tracker: PendingMessageTracker;
+    }> = [];
+    const localOnly: Array<{
+      item: QueuedDeleteOp["items"][number];
+      tracker: PendingMessageTracker;
+    }> = [];
+
+    for (const item of op.items) {
+      const tracker = q.trackers.get(item.messageId);
+      if (!tracker) continue;
+      if (item.messageId.startsWith("pop3:")) {
+        localOnly.push({ item, tracker });
+        continue;
+      }
+      const mailbox = tracker.confirmed.remoteMailbox;
+      const uid = tracker.confirmed.remoteUid;
+      if (!mailbox || !uid) {
+        missingUidEntries.push({ item, tracker });
+        continue;
+      }
+      let group = byMailbox.get(mailbox);
+      if (!group) {
+        group = [];
+        byMailbox.set(mailbox, group);
+      }
+      group.push({ item, tracker, uid });
+    }
+
+    if (missingUidEntries.length > 0) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      const missingErr = "Message remote UID is pending server sync; try again after syncing";
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        const existingIds = new Set(idx.messages.map((m) => m.id));
+        for (const { item, tracker } of missingUidEntries) {
+          if (!tracker.stagedDeleteSummary || existingIds.has(item.messageId)) continue;
+          idx.messages.push({
+            ...tracker.stagedDeleteSummary,
+            folder: tracker.confirmed.folder,
+            remoteMailbox: tracker.confirmed.remoteMailbox,
+            remoteUid: tracker.confirmed.remoteUid,
+            read: tracker.confirmed.read,
+            starred: tracker.confirmed.starred,
+          });
+          existingIds.add(item.messageId);
+        }
+      });
+      for (const { item, tracker } of missingUidEntries) {
+        tracker.stagedDeleteSummary = undefined;
+        this.releaseTrackerOp(q, item.messageId);
+      }
+      if (this.isQueueCancelled(account.id, q)) return;
+      await this.emitRemoteOpFailed({
+        accountId: account.id,
+        op: "delete",
+        subject: missingUidEntries[0].item.subject,
+        affectedCount: missingUidEntries.length,
+        error: missingErr,
+      });
+    }
+
+    for (const { item, tracker } of localOnly) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      if (tracker.confirmed.remoteUid && item.messageId.startsWith("pop3:")) {
+        const popUid = tracker.confirmed.remoteUid;
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, popUid);
+        });
+      }
+      if (this.isQueueCancelled(account.id, q)) return;
+      await this.storage.removeMessageArtifacts(account.id, item.messageId);
+      tracker.stagedDeleteSummary = undefined;
+      this.releaseTrackerOp(q, item.messageId);
+    }
+
+    for (const [mailbox, group] of byMailbox) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      const uids = group.map((entry) => entry.uid);
+      try {
+        await this.runImapDeleteBatch(imapConfig, mailbox, uids);
+        if (this.isQueueCancelled(account.id, q)) return;
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          for (const { uid } of group) {
+            idx.deletedRemoteUids = appendDeletedRemoteUid(
+              idx.deletedRemoteUids,
+              encodeScopedUid(mailbox, uid),
+            );
+          }
+        });
+        for (const { item, tracker } of group) {
+          if (this.isQueueCancelled(account.id, q)) return;
+          await this.storage.removeMessageArtifacts(account.id, item.messageId);
+          tracker.stagedDeleteSummary = undefined;
+          this.releaseTrackerOp(q, item.messageId);
+        }
+      } catch (err) {
+        if (this.isQueueCancelled(account.id, q)) return;
+        const msg = errorMessage(err);
+        await this.storage.mutateAccountIndex(account.id, (idx) => {
+          const existingIds = new Set(idx.messages.map((m) => m.id));
+          for (const { item, tracker } of group) {
+            if (!tracker.stagedDeleteSummary || existingIds.has(item.messageId)) continue;
+            idx.messages.push({
+              ...tracker.stagedDeleteSummary,
+              folder: tracker.confirmed.folder,
+              remoteMailbox: tracker.confirmed.remoteMailbox,
+              remoteUid: tracker.confirmed.remoteUid,
+              read: tracker.confirmed.read,
+              starred: tracker.confirmed.starred,
+            });
+            existingIds.add(item.messageId);
+          }
+        });
+        for (const { item, tracker } of group) {
+          tracker.stagedDeleteSummary = undefined;
+          this.releaseTrackerOp(q, item.messageId);
+        }
+        if (this.isQueueCancelled(account.id, q)) return;
+        await this.emitRemoteOpFailed({
+          accountId: account.id,
+          op: "delete",
+          subject: group[0].item.subject,
+          affectedCount: group.length,
+          error: msg,
+        });
+      }
+    }
+  }
+
+  private async executeQueuedEmptyFolderOp(
+    account: DecryptedAccount,
+    q: AccountRemoteQueue,
+    op: QueuedEmptyFolderOp,
+  ): Promise<void> {
+    if (this.isQueueCancelled(account.id, q)) return;
+    const imapConfig = toImapConfig(account);
+    const opKind: RemoteOpKind = op.folder === "trash" ? "emptyTrash" : "emptySpam";
+    const cachedTargetPath = q.systemMailboxes?.[op.folder] ?? undefined;
+
+    let remoteResult: { mailbox: string | null; deletedCount: number };
+    try {
+      remoteResult =
+        op.folder === "trash"
+          ? await this.imapOps.emptyImapTrashMailbox(
+              imapConfig,
+              cachedTargetPath ? { cachedTargetPath } : undefined,
+            )
+          : await this.imapOps.emptyImapSpamMailbox(
+              imapConfig,
+              cachedTargetPath ? { cachedTargetPath } : undefined,
+            );
+    } catch (err) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      if (cachedTargetPath && q.systemMailboxes) {
+        q.systemMailboxes[op.folder] = null;
+      }
+      const msg = errorMessage(err);
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        const existingIds = new Set(idx.messages.map((m) => m.id));
+        for (const id of op.stagedIds) {
+          const tracker = q.trackers.get(id);
+          if (!tracker?.stagedDeleteSummary || existingIds.has(id)) continue;
+          idx.messages.push({
+            ...tracker.stagedDeleteSummary,
+            folder: tracker.confirmed.folder,
+            remoteMailbox: tracker.confirmed.remoteMailbox,
+            remoteUid: tracker.confirmed.remoteUid,
+            read: tracker.confirmed.read,
+            starred: tracker.confirmed.starred,
+          });
+          existingIds.add(id);
+        }
+      });
+      for (const id of op.stagedIds) {
+        const tracker = q.trackers.get(id);
+        if (tracker) {
+          tracker.stagedDeleteSummary = undefined;
+          this.releaseTrackerOp(q, id);
+        }
+      }
+      if (this.isQueueCancelled(account.id, q)) return;
+      await this.emitRemoteOpFailed({
+        accountId: account.id,
+        op: opKind,
+        affectedCount: op.stagedIds.length,
+        error: msg,
+      });
+      return;
+    }
+
+    if (this.isQueueCancelled(account.id, q)) return;
+
+    if (remoteResult.mailbox) {
+      q.systemMailboxes = {
+        ...(q.systemMailboxes ?? emptySystemMailboxes()),
+        [op.folder]: remoteResult.mailbox,
+      };
+    }
+
+    const inTargetIds: string[] = [];
+    const unconfirmedWrongFolderIds: string[] = [];
+    const nonTargetByMailbox = new Map<string, Array<{ id: string; uid: string }>>();
+    for (const id of op.stagedIds) {
+      const tracker = q.trackers.get(id);
+      if (!tracker) continue;
+      if (tracker.confirmed.folder !== op.folder) {
+        unconfirmedWrongFolderIds.push(id);
+        continue;
+      }
+      const mailbox = tracker.confirmed.remoteMailbox;
+      const uid = tracker.confirmed.remoteUid;
+      if (
+        !mailbox ||
+        !uid ||
+        id.startsWith("pop3:") ||
+        (remoteResult.mailbox && mailbox === remoteResult.mailbox)
+      ) {
+        inTargetIds.push(id);
+      } else {
+        let list = nonTargetByMailbox.get(mailbox);
+        if (!list) {
+          list = [];
+          nonTargetByMailbox.set(mailbox, list);
+        }
+        list.push({ id, uid });
+      }
+    }
+
+    const succeededOther: Array<{ id: string; mailbox: string; uid: string }> = [];
+    const failedOtherIds: string[] = [];
+    let firstOtherError: string | null = null;
+
+    for (const [mailbox, entries] of nonTargetByMailbox) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      try {
+        await this.runImapDeleteBatch(
+          imapConfig,
+          mailbox,
+          entries.map((e) => e.uid),
+        );
+        if (this.isQueueCancelled(account.id, q)) return;
+        for (const e of entries) {
+          succeededOther.push({ id: e.id, mailbox, uid: e.uid });
+        }
+      } catch (err) {
+        if (this.isQueueCancelled(account.id, q)) return;
+        if (!firstOtherError) firstOtherError = errorMessage(err);
+        for (const e of entries) {
+          failedOtherIds.push(e.id);
+        }
+      }
+    }
+
+    if (this.isQueueCancelled(account.id, q)) return;
+
+    const finalizedIds = [...inTargetIds, ...succeededOther.map((e) => e.id)];
+    const restoreIds = [...failedOtherIds, ...unconfirmedWrongFolderIds];
+
+    await this.storage.mutateAccountIndex(account.id, (idx) => {
+      if (remoteResult.mailbox) {
+        const emptiedMailbox = remoteResult.mailbox;
+        idx.deletedRemoteUids = idx.deletedRemoteUids.filter((entry) => {
+          const parsed = parseScopedUid(entry);
+          return !(parsed && parsed.mailbox === emptiedMailbox);
+        });
+      }
+      for (const item of succeededOther) {
+        idx.deletedRemoteUids = appendDeletedRemoteUid(
+          idx.deletedRemoteUids,
+          encodeScopedUid(item.mailbox, item.uid),
+        );
+      }
+      for (const id of inTargetIds) {
+        const tracker = q.trackers.get(id);
+        if (tracker?.confirmed.remoteUid && id.startsWith("pop3:")) {
+          idx.deletedRemoteUids = appendDeletedRemoteUid(
+            idx.deletedRemoteUids,
+            tracker.confirmed.remoteUid,
+          );
+        }
+      }
+      if (restoreIds.length > 0) {
+        const existingIds = new Set(idx.messages.map((m) => m.id));
+        for (const id of restoreIds) {
+          const tracker = q.trackers.get(id);
+          if (!tracker?.stagedDeleteSummary || existingIds.has(id)) continue;
+          idx.messages.push({
+            ...tracker.stagedDeleteSummary,
+            folder: tracker.confirmed.folder,
+            remoteMailbox: tracker.confirmed.remoteMailbox,
+            remoteUid: tracker.confirmed.remoteUid,
+            read: tracker.confirmed.read,
+            starred: tracker.confirmed.starred,
+          });
+          existingIds.add(id);
+        }
+      }
+    });
+
+    for (const id of finalizedIds) {
+      if (this.isQueueCancelled(account.id, q)) return;
+      await this.storage.removeMessageArtifacts(account.id, id);
+    }
+    for (const id of op.stagedIds) {
+      const tracker = q.trackers.get(id);
+      if (tracker) {
+        tracker.stagedDeleteSummary = undefined;
+        this.releaseTrackerOp(q, id);
+      }
+    }
+
+    if (this.isQueueCancelled(account.id, q)) return;
+
+    if (failedOtherIds.length > 0 && firstOtherError) {
+      await this.emitRemoteOpFailed({
+        accountId: account.id,
+        op: opKind,
+        affectedCount: failedOtherIds.length,
+        error: firstOtherError,
+      });
+    } else if (
+      unconfirmedWrongFolderIds.length > 0 ||
+      (remoteResult.deletedCount > 0 && op.stagedIds.length === 0)
+    ) {
+      const { counts } = await this.storage.computeCountsAndAccounts();
+      if (this.isQueueCancelled(account.id, q)) return;
+      this.emit({
+        type: "updated",
+        accountId: account.id,
+        unreadCount: counts.inboxUnread,
+      });
+    }
   }
 
   private trackPendingImapMove(accountId: string, messageId: string, promise: Promise<void>): void {
@@ -364,9 +1502,61 @@ export class EmailService {
         messageId !== undefined
           ? this.pendingImapMovesByMessage.get(`${accountId}\0${messageId}`)
           : this.pendingImapMovesByAccount.get(accountId);
-      if (!set || set.size === 0) return;
-      const snapshot = Array.from(set);
-      await Promise.allSettled(snapshot);
+      const q = this.accountQueues.get(accountId);
+      const hasQueuedWork = Boolean(
+        q &&
+          !q.cancelled &&
+          (q.running || q.queue.length > 0) &&
+          (messageId === undefined || q.trackers.has(messageId)),
+      );
+      if ((!set || set.size === 0) && !hasQueuedWork) return;
+      const waits: Promise<unknown>[] = [];
+      if (set && set.size > 0) {
+        waits.push(...Array.from(set));
+      }
+      if (hasQueuedWork && q) {
+        waits.push(
+          new Promise<void>((resolve) => {
+            q.idleWaiters.add(resolve);
+          }),
+        );
+      }
+      await Promise.allSettled(waits);
+    }
+  }
+
+  private async waitForNonOptimisticImapMoves(
+    accountId: string,
+    messageIds: readonly string[],
+  ): Promise<void> {
+    while (true) {
+      const waits: Promise<unknown>[] = [];
+      for (const messageId of messageIds) {
+        const set = this.pendingImapMovesByMessage.get(`${accountId}\0${messageId}`);
+        if (set && set.size > 0) {
+          waits.push(...Array.from(set));
+        }
+      }
+      if (waits.length === 0) return;
+      await Promise.allSettled(waits);
+    }
+  }
+
+  private async waitForAccountNonOptimisticUpdates(accountId: string): Promise<void> {
+    const prefix = `${accountId}\0`;
+    while (true) {
+      const waits: Promise<unknown>[] = [];
+      const moveSet = this.pendingImapMovesByAccount.get(accountId);
+      if (moveSet && moveSet.size > 0) {
+        waits.push(...Array.from(moveSet));
+      }
+      for (const [key, promise] of this.pendingMessageUpdates) {
+        if (key.startsWith(prefix)) {
+          waits.push(promise);
+        }
+      }
+      if (waits.length === 0) return;
+      await Promise.allSettled(waits);
     }
   }
 
@@ -390,6 +1580,44 @@ export class EmailService {
       release();
       if (this.pendingMessageUpdates.get(key) === chained) {
         this.pendingMessageUpdates.delete(key);
+      }
+    }
+  }
+
+  private async withMessageUpdateLocks<T>(
+    accountId: string,
+    messageIds: readonly string[],
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const sorted = Array.from(new Set(messageIds)).sort();
+    if (sorted.length === 0) {
+      return fn();
+    }
+    if (sorted.length === 1) {
+      return this.withMessageUpdateLock(accountId, sorted[0], fn);
+    }
+    const acquired: Array<{ key: string; chained: Promise<void>; release: () => void }> = [];
+    try {
+      for (const messageId of sorted) {
+        const key = `${accountId}\0${messageId}`;
+        const prev = this.pendingMessageUpdates.get(key) ?? Promise.resolve();
+        let release!: () => void;
+        const next = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const chained = prev.then(() => next);
+        this.pendingMessageUpdates.set(key, chained);
+        acquired.push({ key, chained, release });
+        await prev;
+      }
+      return await fn();
+    } finally {
+      for (let i = acquired.length - 1; i >= 0; i -= 1) {
+        const { key, chained, release } = acquired[i];
+        release();
+        if (this.pendingMessageUpdates.get(key) === chained) {
+          this.pendingMessageUpdates.delete(key);
+        }
       }
     }
   }
@@ -436,6 +1664,11 @@ export class EmailService {
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       this.syncTimer = null;
+    }
+    for (const q of this.accountQueues.values()) {
+      q.cancelled = true;
+      q.queue.length = 0;
+      this.resolveIdleWaiters(q, true);
     }
     this.listeners.clear();
   }
@@ -812,6 +2045,18 @@ export class EmailService {
       username,
       password,
     });
+    if (input.accountId && existing?.receiveProtocol === "imap" && !input.receiveHost) {
+      const q = this.getOrCreateAccountQueue(input.accountId);
+      const mapped = emptySystemMailboxes();
+      for (const m of mailboxes) {
+        if (m.mappedSystemFolder === "sent") mapped.sent = m.path;
+        else if (m.mappedSystemFolder === "drafts") mapped.drafts = m.path;
+        else if (m.mappedSystemFolder === "archive") mapped.archive = m.path;
+        else if (m.mappedSystemFolder === "spam") mapped.spam = m.path;
+        else if (m.mappedSystemFolder === "trash") mapped.trash = m.path;
+      }
+      q.systemMailboxes = mapped;
+    }
     return { mailboxes };
   }
 
@@ -822,10 +2067,23 @@ export class EmailService {
     }
 
     // If summary exists without cached body (e.g. large IMAP email), download on demand.
-    const idx = await this.storage.loadAccountIndex(accountId);
-    const summary = idx.messages.find((m) => m.id === id);
+    let idx = await this.storage.loadAccountIndex(accountId);
+    let summary = idx.messages.find((m) => m.id === id);
     if (!summary) {
       throw new Error("Message not found");
+    }
+
+    if (summary.remoteMailbox && summary.remoteUid) {
+      await this.waitForPendingImapMoves(accountId, id);
+      idx = await this.storage.loadAccountIndex(accountId);
+      summary = idx.messages.find((m) => m.id === id);
+      if (!summary) {
+        throw new Error("Message not found");
+      }
+      const cachedAfterWait = await this.storage.getMessageDetailFromCache(accountId, id);
+      if (cachedAfterWait) {
+        return ensureMessageDetailSize(cachedAfterWait);
+      }
     }
 
     if (summary.remoteMailbox && summary.remoteUid) {
@@ -907,13 +2165,23 @@ export class EmailService {
     accountId: string,
     id: string,
   ): Promise<{ summary: MessageSummary; rawBuf: Buffer | null }> {
-    const idx = await this.storage.loadAccountIndex(accountId);
-    const summary = idx.messages.find((m) => m.id === id);
+    let idx = await this.storage.loadAccountIndex(accountId);
+    let summary = idx.messages.find((m) => m.id === id);
     if (!summary) {
       throw new Error("Message not found");
     }
 
     let rawBuf = await this.storage.loadMessageRaw(accountId, id);
+
+    if (!rawBuf) {
+      await this.waitForPendingImapMoves(accountId, id);
+      idx = await this.storage.loadAccountIndex(accountId);
+      summary = idx.messages.find((m) => m.id === id);
+      if (!summary) {
+        throw new Error("Message not found");
+      }
+      rawBuf = await this.storage.loadMessageRaw(accountId, id);
+    }
 
     if (!rawBuf && summary.remoteUid) {
       const account = await this.storage.getDecryptedAccount(accountId);
@@ -1249,6 +2517,7 @@ export class EmailService {
       }
     }
     if (existing && (removedSubscribedPaths.size > 0 || savedRecord.receiveProtocol !== "imap")) {
+      await this.waitForPendingImapMoves(id);
       const removedArtifactIds: string[] = [];
       await this.storage.mutateAccountIndex(id, (idx) => {
         const remaining: MessageSummary[] = [];
@@ -1279,6 +2548,11 @@ export class EmailService {
       }
     }
 
+    const existingQueue = this.accountQueues.get(id);
+    if (existingQueue) {
+      existingQueue.systemMailboxes = undefined;
+    }
+
     this.emit({ type: "updated", accountId: id });
 
     // Kick off initial sync in the background for accounts with an incoming server.
@@ -1295,6 +2569,15 @@ export class EmailService {
   }
 
   async deleteAccount(accountId: string): Promise<void> {
+    const q = this.accountQueues.get(accountId);
+    if (q) {
+      q.cancelled = true;
+      q.queue.length = 0;
+      q.trackers.clear();
+      q.systemMailboxes = undefined;
+      this.accountQueues.delete(accountId);
+      this.resolveIdleWaiters(q, true);
+    }
     await this.storage.deleteAccount(accountId);
     this.emit({ type: "updated", accountId });
   }
@@ -1513,211 +2796,298 @@ export class EmailService {
 
     // IMAP sync
     await this.waitForPendingImapMoves(account.id);
-    const imapIndex = await this.storage.loadAccountIndex(account.id);
-    const knownUidsByMailbox = new Map<string, Set<string>>();
-    const preSyncRemoteScopedUids = new Set<string>();
-    const addKnownUid = (mailbox: string, uid: string) => {
-      let set = knownUidsByMailbox.get(mailbox);
-      if (!set) {
-        set = new Set<string>();
-        knownUidsByMailbox.set(mailbox, set);
+    const accountQueue = this.getOrCreateAccountQueue(account.id);
+    accountQueue.activeSyncRuns += 1;
+    try {
+      const imapIndex = await this.storage.loadAccountIndex(account.id);
+      const knownUidsByMailbox = new Map<string, Set<string>>();
+      const preSyncRemoteScopedUids = new Set<string>();
+      const addKnownUid = (mailbox: string, uid: string) => {
+        let set = knownUidsByMailbox.get(mailbox);
+        if (!set) {
+          set = new Set<string>();
+          knownUidsByMailbox.set(mailbox, set);
+        }
+        set.add(uid);
+      };
+
+      for (const msg of imapIndex.messages) {
+        if (!msg.remoteMailbox || !msg.remoteUid) continue;
+        addKnownUid(msg.remoteMailbox, msg.remoteUid);
+        preSyncRemoteScopedUids.add(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
       }
-      set.add(uid);
-    };
-
-    for (const msg of imapIndex.messages) {
-      if (!msg.remoteMailbox || !msg.remoteUid) continue;
-      addKnownUid(msg.remoteMailbox, msg.remoteUid);
-      preSyncRemoteScopedUids.add(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
-    }
-    for (const entry of imapIndex.deletedRemoteUids) {
-      const parsed = parseScopedUid(entry);
-      if (parsed) {
-        addKnownUid(parsed.mailbox, parsed.uid);
+      for (const entry of imapIndex.deletedRemoteUids) {
+        const parsed = parseScopedUid(entry);
+        if (parsed) {
+          addKnownUid(parsed.mailbox, parsed.uid);
+        }
       }
-    }
 
-    const subscribedPaths = (account.subscribedMailboxes ?? []).map((m) => m.path);
-    const { downloaded, flagUpdates, syncedWindows } = await this.imapOps.syncImapAccount(
-      account.id,
-      {
-        host: account.receiveHost,
-        port: account.receivePort,
-        security: account.receiveSecurity,
-        username: account.username,
-        password: account.password,
-      },
-      knownUidsByMailbox,
-      undefined,
-      subscribedPaths,
-    );
-
-    const latestAccounts = await this.storage.listStoredAccounts();
-    const latestAccount = latestAccounts.find((a) => a.id === account.id);
-    if (!latestAccount) {
-      return { newInboxMessages: [] };
-    }
-    const activeSubscribedPaths = new Set(
-      latestAccount.receiveProtocol === "imap"
-        ? (latestAccount.subscribedMailboxes ?? []).map((m) => m.path)
-        : [],
-    );
-    const filteredDownloaded = downloaded.filter(
-      (item) =>
-        item.summary.folder !== "custom" ||
-        (Boolean(item.summary.remoteMailbox) && activeSubscribedPaths.has(item.summary.remoteMailbox!)),
-    );
-
-    for (const item of filteredDownloaded) {
-      if (!item.parsed) continue;
-      const nonInline = item.parsed.attachments.filter((a) => !a.meta.inline);
-      await this.storage.saveMessageBody(
-        account.id,
-        item.summary.id,
-        {
-          bcc: item.parsed.bcc.length > 0 ? item.parsed.bcc : undefined,
-          text: item.parsed.text,
-          html: item.parsed.html,
-          attachments: nonInline.map((a) => a.meta),
-          hasExternalImages: item.parsed.hasExternalImages,
-          externalImageOrigins: item.parsed.externalImageOrigins,
-          inReplyTo: item.parsed.inReplyTo,
-          references: item.parsed.references.length > 0 ? item.parsed.references : undefined,
-        },
-        nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
-        item.raw,
-      );
-    }
-
-    const removedArtifactIds: string[] = [];
-
-    await this.storage.mutateAccountIndex(account.id, (idx) => {
-      // Reconcile remotely deleted/moved messages within synced windows
-      if (syncedWindows.length > 0) {
-        const windowByMailbox = new Map(
-          syncedWindows.map((w) => [
-            w.remoteMailbox,
-            { folder: w.folder, minUid: w.minUid, presentSet: new Set(w.presentUids) },
-          ]),
+      const subscribedPaths = (account.subscribedMailboxes ?? []).map((m) => m.path);
+      const { downloaded, flagUpdates, syncedWindows, systemMailboxes } =
+        await this.imapOps.syncImapAccount(
+          account.id,
+          {
+            host: account.receiveHost,
+            port: account.receivePort,
+            security: account.receiveSecurity,
+            username: account.username,
+            password: account.password,
+          },
+          knownUidsByMailbox,
+          undefined,
+          subscribedPaths,
         );
-        const remaining: MessageSummary[] = [];
-        for (const msg of idx.messages) {
-          const win = msg.remoteMailbox ? windowByMailbox.get(msg.remoteMailbox) : undefined;
+
+      if (systemMailboxes) {
+        accountQueue.systemMailboxes = { ...systemMailboxes };
+      }
+
+      const latestAccounts = await this.storage.listStoredAccounts();
+      const latestAccount = latestAccounts.find((a) => a.id === account.id);
+      if (!latestAccount) {
+        return { newInboxMessages: [] };
+      }
+      const activeSubscribedPaths = new Set(
+        latestAccount.receiveProtocol === "imap"
+          ? (latestAccount.subscribedMailboxes ?? []).map((m) => m.path)
+          : [],
+      );
+      const filteredDownloaded = downloaded.filter(
+        (item) =>
+          item.summary.folder !== "custom" ||
+          (Boolean(item.summary.remoteMailbox) &&
+            activeSubscribedPaths.has(item.summary.remoteMailbox!)),
+      );
+
+      for (const item of filteredDownloaded) {
+        if (!item.parsed) continue;
+        const nonInline = item.parsed.attachments.filter((a) => !a.meta.inline);
+        await this.storage.saveMessageBody(
+          account.id,
+          item.summary.id,
+          {
+            bcc: item.parsed.bcc.length > 0 ? item.parsed.bcc : undefined,
+            text: item.parsed.text,
+            html: item.parsed.html,
+            attachments: nonInline.map((a) => a.meta),
+            hasExternalImages: item.parsed.hasExternalImages,
+            externalImageOrigins: item.parsed.externalImageOrigins,
+            inReplyTo: item.parsed.inReplyTo,
+            references: item.parsed.references.length > 0 ? item.parsed.references : undefined,
+          },
+          nonInline.map((a) => ({ id: a.meta.id, content: a.content })),
+          item.raw,
+        );
+      }
+
+      const removedArtifactIds: string[] = [];
+
+      const isMessageProtected = (msgId: string): boolean =>
+        accountQueue.trackers.has(msgId) || accountQueue.activeSyncDirtyIds.has(msgId);
+
+      const isScopedUidProtected = (remoteMailbox?: string, remoteUid?: string): boolean => {
+        if (!remoteMailbox || !remoteUid) return false;
+        const scoped = encodeScopedUid(remoteMailbox, remoteUid);
+        if (accountQueue.activeSyncDirtyScopedUids.has(scoped)) return true;
+        for (const tracker of accountQueue.trackers.values()) {
+          if (tracker.touchedScopedUids.has(scoped)) return true;
+        }
+        return false;
+      };
+
+      await this.storage.mutateAccountIndex(account.id, (idx) => {
+        // Reconcile remotely deleted/moved messages within synced windows
+        if (syncedWindows.length > 0) {
+          const windowByMailbox = new Map(
+            syncedWindows.map((w) => [
+              w.remoteMailbox,
+              { folder: w.folder, minUid: w.minUid, presentSet: new Set(w.presentUids) },
+            ]),
+          );
+          const remaining: MessageSummary[] = [];
+          for (const msg of idx.messages) {
+            if (isMessageProtected(msg.id)) {
+              remaining.push(msg);
+              continue;
+            }
+            const win = msg.remoteMailbox ? windowByMailbox.get(msg.remoteMailbox) : undefined;
+            if (
+              win &&
+              msg.remoteMailbox &&
+              msg.remoteUid &&
+              preSyncRemoteScopedUids.has(encodeScopedUid(msg.remoteMailbox, msg.remoteUid)) &&
+              (win.minUid === null || Number.parseInt(msg.remoteUid, 10) >= win.minUid) &&
+              !win.presentSet.has(msg.remoteUid)
+            ) {
+              removedArtifactIds.push(msg.id);
+              continue;
+            }
+            // If a previously custom-subscribed mailbox (e.g. Drafts) is now mapped to a
+            // built-in system folder, migrate its cached messages to the built-in folder.
+            if (win && win.folder !== "custom" && msg.folder === "custom") {
+              msg.folder = win.folder;
+              if (win.folder === "drafts") {
+                msg.read = true;
+              }
+            }
+            remaining.push(msg);
+          }
+          idx.messages = remaining;
+        }
+
+        // Apply flag updates from server
+        if (flagUpdates.length > 0) {
+          const updateMap = new Map(
+            flagUpdates.map((u) => [encodeScopedUid(u.remoteMailbox, u.remoteUid), u]),
+          );
+          for (const msg of idx.messages) {
+            if (!msg.remoteMailbox || !msg.remoteUid) continue;
+            const upd = updateMap.get(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
+            if (upd) {
+              if (!isMessageProtected(msg.id)) {
+                msg.read = upd.read;
+                msg.starred = upd.starred;
+              }
+              if (upd.size !== undefined) {
+                msg.size = upd.size;
+              }
+              if (msg.replyTo === undefined && upd.replyTo !== undefined) {
+                msg.replyTo = upd.replyTo;
+              }
+            }
+          }
+        }
+
+        const deletedRemoteUidSet = new Set(idx.deletedRemoteUids);
+        const existingIds = new Set(idx.messages.map((m) => m.id));
+        for (const item of filteredDownloaded) {
+          if (existingIds.has(item.summary.id)) continue;
           if (
-            win &&
-            msg.remoteMailbox &&
-            msg.remoteUid &&
-            preSyncRemoteScopedUids.has(encodeScopedUid(msg.remoteMailbox, msg.remoteUid)) &&
-            (win.minUid === null || Number.parseInt(msg.remoteUid, 10) >= win.minUid) &&
-            !win.presentSet.has(msg.remoteUid)
+            isMessageProtected(item.summary.id) ||
+            isScopedUidProtected(item.summary.remoteMailbox, item.summary.remoteUid)
           ) {
-            removedArtifactIds.push(msg.id);
+            if (item.parsed) {
+              removedArtifactIds.push(item.summary.id);
+            }
             continue;
           }
-          // If a previously custom-subscribed mailbox (e.g. Drafts) is now mapped to a
-          // built-in system folder, migrate its cached messages to the built-in folder.
-          if (win && win.folder !== "custom" && msg.folder === "custom") {
-            msg.folder = win.folder;
-            if (win.folder === "drafts") {
-              msg.read = true;
+          if (
+            item.summary.remoteMailbox &&
+            item.summary.remoteUid &&
+            deletedRemoteUidSet.has(
+              encodeScopedUid(item.summary.remoteMailbox, item.summary.remoteUid),
+            )
+          ) {
+            if (item.parsed) {
+              removedArtifactIds.push(item.summary.id);
+            }
+            continue;
+          }
+
+          // Deduplicate UID-less local copies across all folders (e.g. locally sent messages or
+          // messages moved on non-UIDPLUS servers) when the remote copy arrives in the same folder.
+          let replacedLocalCopy = false;
+          if (item.summary.messageId) {
+            const localCopyIdx = idx.messages.findIndex(
+              (m) =>
+                m.folder === item.summary.folder &&
+                (m.folder !== "custom" ||
+                  (Boolean(item.summary.remoteMailbox) &&
+                    m.remoteMailbox === item.summary.remoteMailbox)) &&
+                !m.remoteUid &&
+                m.messageId &&
+                m.messageId === item.summary.messageId,
+            );
+            if (localCopyIdx >= 0) {
+              const [removedLocal] = idx.messages.splice(localCopyIdx, 1);
+              if (removedLocal) {
+                removedArtifactIds.push(removedLocal.id);
+                existingIds.delete(removedLocal.id);
+                replacedLocalCopy = true;
+              }
             }
           }
-          remaining.push(msg);
+
+          idx.messages.push(item.summary);
+          existingIds.add(item.summary.id);
+
+          if (
+            !isFirstSync &&
+            !replacedLocalCopy &&
+            item.summary.folder === "inbox" &&
+            !item.summary.read
+          ) {
+            newInboxMessages.push(item.summary);
+          }
         }
-        idx.messages = remaining;
+      });
+
+      for (const removedId of removedArtifactIds) {
+        await this.storage.removeMessageArtifacts(account.id, removedId);
       }
 
-      // Apply flag updates from server
-      if (flagUpdates.length > 0) {
-        const updateMap = new Map(
-          flagUpdates.map((u) => [encodeScopedUid(u.remoteMailbox, u.remoteUid), u]),
-        );
-        for (const msg of idx.messages) {
-          if (!msg.remoteMailbox || !msg.remoteUid) continue;
-          const upd = updateMap.get(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
-          if (upd) {
-            msg.read = upd.read;
-            msg.starred = upd.starred;
-            if (upd.size !== undefined) {
-              msg.size = upd.size;
-            }
-            if (msg.replyTo === undefined && upd.replyTo !== undefined) {
-              msg.replyTo = upd.replyTo;
-            }
-          }
+      const mappedSystemPathsToPrune = new Set<string>();
+      for (const win of syncedWindows) {
+        if (win.folder !== "custom" && activeSubscribedPaths.has(win.remoteMailbox)) {
+          mappedSystemPathsToPrune.add(win.remoteMailbox);
         }
       }
-
-      const deletedRemoteUidSet = new Set(idx.deletedRemoteUids);
-      const existingIds = new Set(idx.messages.map((m) => m.id));
-      for (const item of filteredDownloaded) {
-        if (existingIds.has(item.summary.id)) continue;
-        if (
-          item.summary.remoteMailbox &&
-          item.summary.remoteUid &&
-          deletedRemoteUidSet.has(
-            encodeScopedUid(item.summary.remoteMailbox, item.summary.remoteUid),
-          )
-        ) {
-          if (item.parsed) {
-            removedArtifactIds.push(item.summary.id);
-          }
-          continue;
-        }
-
-        // Deduplicate UID-less local copies across all folders (e.g. locally sent messages or
-        // messages moved on non-UIDPLUS servers) when the remote copy arrives in the same folder.
-        let replacedLocalCopy = false;
-        if (item.summary.messageId) {
-          const localCopyIdx = idx.messages.findIndex(
-            (m) =>
-              m.folder === item.summary.folder &&
-              (m.folder !== "custom" ||
-                (Boolean(item.summary.remoteMailbox) &&
-                  m.remoteMailbox === item.summary.remoteMailbox)) &&
-              !m.remoteUid &&
-              m.messageId &&
-              m.messageId === item.summary.messageId,
-          );
-          if (localCopyIdx >= 0) {
-            const [removedLocal] = idx.messages.splice(localCopyIdx, 1);
-            if (removedLocal) {
-              removedArtifactIds.push(removedLocal.id);
-              existingIds.delete(removedLocal.id);
-              replacedLocalCopy = true;
-            }
-          }
-        }
-
-        idx.messages.push(item.summary);
-        existingIds.add(item.summary.id);
-
-        if (
-          !isFirstSync &&
-          !replacedLocalCopy &&
-          item.summary.folder === "inbox" &&
-          !item.summary.read
-        ) {
-          newInboxMessages.push(item.summary);
-        }
+      if (mappedSystemPathsToPrune.size > 0) {
+        await this.storage.pruneSubscribedMailboxes(account.id, mappedSystemPathsToPrune);
       }
-    });
 
-    for (const removedId of removedArtifactIds) {
-      await this.storage.removeMessageArtifacts(account.id, removedId);
-    }
-
-    const mappedSystemPathsToPrune = new Set<string>();
-    for (const win of syncedWindows) {
-      if (win.folder !== "custom" && activeSubscribedPaths.has(win.remoteMailbox)) {
-        mappedSystemPathsToPrune.add(win.remoteMailbox);
+      return { newInboxMessages };
+    } finally {
+      accountQueue.activeSyncRuns = Math.max(0, accountQueue.activeSyncRuns - 1);
+      if (accountQueue.activeSyncRuns === 0) {
+        accountQueue.activeSyncDirtyIds.clear();
+        accountQueue.activeSyncDirtyScopedUids.clear();
       }
     }
-    if (mappedSystemPathsToPrune.size > 0) {
-      await this.storage.pruneSubscribedMailboxes(account.id, mappedSystemPathsToPrune);
-    }
+  }
 
-    return { newInboxMessages };
+  private validateFolderTransition(
+    storedAccount: StoredAccountRecord,
+    folder: StoredFolder,
+    normalizedTargetMailbox?: string,
+  ): void {
+    if (
+      storedAccount.receiveProtocol === "none" &&
+      (folder === "inbox" || folder === "archive" || folder === "spam" || folder === "custom")
+    ) {
+      throw new Error("SMTP-only accounts do not support incoming folders");
+    }
+    if (folder === "custom") {
+      if (!normalizedTargetMailbox) {
+        throw new Error("Target mailbox is required when moving to a custom folder");
+      }
+      if (storedAccount.receiveProtocol !== "imap") {
+        throw new Error("Custom folders are only supported for IMAP accounts");
+      }
+      if (normalizedTargetMailbox.toUpperCase() === "INBOX") {
+        throw new Error("INBOX cannot be used as a custom target mailbox");
+      }
+      const isSubscribed = (storedAccount.subscribedMailboxes ?? []).some(
+        (m) => m.path === normalizedTargetMailbox,
+      );
+      if (!isSubscribed) {
+        throw new Error("Target mailbox is not subscribed");
+      }
+    }
+  }
+
+  private resolveMoveTarget(
+    folder: StoredFolder,
+    normalizedTargetMailbox?: string,
+  ): ImapMoveTarget | null {
+    if (folder === "trash" || folder === "inbox" || folder === "archive" || folder === "spam") {
+      return folder;
+    }
+    if (folder === "custom" && normalizedTargetMailbox) {
+      return { mailbox: normalizedTargetMailbox };
+    }
+    return null;
   }
 
   async updateMessage(input: {
@@ -1727,7 +3097,12 @@ export class EmailService {
     starred?: boolean;
     folder?: StoredFolder;
     targetMailbox?: string;
+    optimistic?: boolean;
   }): Promise<MessageSummary> {
+    if (input.optimistic) {
+      return this.updateMessageOptimistic(input);
+    }
+
     const targetSummary = await this.withMessageUpdateLock(
       input.accountId,
       input.id,
@@ -1744,32 +3119,7 @@ export class EmailService {
           if (!storedAccount) {
             throw new Error("Account not found");
           }
-          if (
-            storedAccount.receiveProtocol === "none" &&
-            (input.folder === "inbox" ||
-              input.folder === "archive" ||
-              input.folder === "spam" ||
-              input.folder === "custom")
-          ) {
-            throw new Error("SMTP-only accounts do not support incoming folders");
-          }
-          if (input.folder === "custom") {
-            if (!normalizedTargetMailbox) {
-              throw new Error("Target mailbox is required when moving to a custom folder");
-            }
-            if (storedAccount.receiveProtocol !== "imap") {
-              throw new Error("Custom folders are only supported for IMAP accounts");
-            }
-            if (normalizedTargetMailbox.toUpperCase() === "INBOX") {
-              throw new Error("INBOX cannot be used as a custom target mailbox");
-            }
-            const isSubscribed = (storedAccount.subscribedMailboxes ?? []).some(
-              (m) => m.path === normalizedTargetMailbox,
-            );
-            if (!isSubscribed) {
-              throw new Error("Target mailbox is not subscribed");
-            }
-          }
+          this.validateFolderTransition(storedAccount, input.folder, normalizedTargetMailbox);
           if (storedAccount.receiveProtocol === "imap") {
             decryptedAccount = await this.storage.getDecryptedAccount(input.accountId);
             if (!decryptedAccount) {
@@ -1990,7 +3340,182 @@ export class EmailService {
     return targetSummary;
   }
 
-  async deleteMessagePermanently(accountId: string, id: string): Promise<void> {
+  private async updateMessageOptimistic(input: {
+    accountId: string;
+    id: string;
+    read?: boolean;
+    starred?: boolean;
+    folder?: StoredFolder;
+    targetMailbox?: string;
+  }): Promise<MessageSummary> {
+    const normalizedTargetMailbox = input.targetMailbox?.trim() || undefined;
+    const storedAccount = (await this.storage.listStoredAccounts()).find(
+      (a) => a.id === input.accountId,
+    );
+    if (!storedAccount) {
+      throw new Error("Account not found");
+    }
+    if (input.folder !== undefined) {
+      this.validateFolderTransition(storedAccount, input.folder, normalizedTargetMailbox);
+    }
+
+    const { summary, changed } = await this.withMessageUpdateLock(
+      input.accountId,
+      input.id,
+      async () => {
+        await this.waitForNonOptimisticImapMoves(input.accountId, [input.id]);
+        const isImapAccount = storedAccount.receiveProtocol === "imap";
+        let resultSummary: MessageSummary | undefined;
+        let didChange = false;
+        let opToEnqueue: QueuedRemoteOp | null = null;
+
+        await this.storage.mutateAccountIndex(input.accountId, (idx) => {
+          const msg = idx.messages.find((m) => m.id === input.id);
+          if (!msg) {
+            throw new Error("Message not found");
+          }
+
+          const folderChanged =
+            input.folder !== undefined &&
+            !(
+              msg.folder === input.folder &&
+              (input.folder !== "custom" || msg.remoteMailbox === normalizedTargetMailbox)
+            );
+          const readChanged = input.read !== undefined && input.read !== msg.read;
+          const starredChanged = input.starred !== undefined && input.starred !== msg.starred;
+
+          if (!folderChanged && !readChanged && !starredChanged) {
+            resultSummary = { ...msg };
+            return;
+          }
+
+          const beforeSnapshot: MessageSummary = { ...msg };
+          didChange = true;
+
+          if (readChanged && input.read !== undefined) {
+            msg.read = input.read;
+          }
+          if (starredChanged && input.starred !== undefined) {
+            msg.starred = input.starred;
+          }
+          if (folderChanged && input.folder !== undefined) {
+            msg.folder = input.folder;
+            if (input.folder === "custom" && normalizedTargetMailbox) {
+              msg.remoteMailbox = normalizedTargetMailbox;
+            }
+          }
+
+          resultSummary = { ...msg };
+
+          if (!isImapAccount || beforeSnapshot.id.startsWith("pop3:")) {
+            return;
+          }
+
+          const q = this.getOrCreateAccountQueue(input.accountId);
+          const existingTracker = q.trackers.get(beforeSnapshot.id);
+          const hasRemoteIdentity = Boolean(
+            existingTracker || (beforeSnapshot.remoteMailbox && beforeSnapshot.remoteUid),
+          );
+          if (!hasRemoteIdentity) {
+            return;
+          }
+
+          const moveTarget =
+            folderChanged && input.folder !== undefined
+              ? this.resolveMoveTarget(input.folder, normalizedTargetMailbox)
+              : null;
+
+          if (moveTarget && input.folder !== undefined) {
+            const tracker = this.ensureMessageTracker(q, beforeSnapshot);
+            tracker.pendingOps += 1;
+            tracker.folderRev += 1;
+            let readRev: number | undefined;
+            let starredRev: number | undefined;
+            if (readChanged) {
+              tracker.readRev += 1;
+              readRev = tracker.readRev;
+            }
+            if (starredChanged) {
+              tracker.starredRev += 1;
+              starredRev = tracker.starredRev;
+            }
+            this.markActiveSyncDirty(q, beforeSnapshot.id, tracker);
+            opToEnqueue = {
+              kind: "move",
+              items: [
+                {
+                  messageId: beforeSnapshot.id,
+                  subject: beforeSnapshot.subject,
+                  folderRev: tracker.folderRev,
+                  ...(readRev !== undefined ? { readRev } : {}),
+                  ...(starredRev !== undefined ? { starredRev } : {}),
+                },
+              ],
+              targetFolder: input.folder,
+              ...(input.folder === "custom" && normalizedTargetMailbox
+                ? { targetMailbox: normalizedTargetMailbox }
+                : {}),
+              target: moveTarget,
+              ...(readChanged ? { read: input.read } : {}),
+              ...(starredChanged ? { starred: input.starred } : {}),
+            };
+          } else if (readChanged || starredChanged) {
+            const tracker = this.ensureMessageTracker(q, beforeSnapshot);
+            tracker.pendingOps += 1;
+            let readRev: number | undefined;
+            let starredRev: number | undefined;
+            if (readChanged) {
+              tracker.readRev += 1;
+              readRev = tracker.readRev;
+            }
+            if (starredChanged) {
+              tracker.starredRev += 1;
+              starredRev = tracker.starredRev;
+            }
+            this.markActiveSyncDirty(q, beforeSnapshot.id, tracker);
+            opToEnqueue = {
+              kind: "flag",
+              items: [
+                {
+                  messageId: beforeSnapshot.id,
+                  subject: beforeSnapshot.subject,
+                  ...(readRev !== undefined ? { readRev } : {}),
+                  ...(starredRev !== undefined ? { starredRev } : {}),
+                },
+              ],
+              ...(readChanged ? { read: input.read } : {}),
+              ...(starredChanged ? { starred: input.starred } : {}),
+            };
+          }
+        });
+
+        if (!resultSummary) {
+          throw new Error("Message not found");
+        }
+        if (opToEnqueue) {
+          this.enqueueAccountRemoteOp(input.accountId, opToEnqueue);
+        }
+        return { summary: resultSummary, changed: didChange };
+      },
+    );
+
+    if (changed) {
+      const { counts } = await this.storage.computeCountsAndAccounts();
+      this.emit({ type: "updated", accountId: input.accountId, unreadCount: counts.inboxUnread });
+    }
+    return summary;
+  }
+
+  async deleteMessagePermanently(
+    accountId: string,
+    id: string,
+    options?: { optimistic?: boolean },
+  ): Promise<void> {
+    if (options?.optimistic) {
+      await this.deleteMessagePermanentlyOptimistic(accountId, id);
+      return;
+    }
+
     await this.waitForPendingImapMoves(accountId, id);
 
     const account = await this.storage.getDecryptedAccount(accountId);
@@ -2039,18 +3564,93 @@ export class EmailService {
     this.emit({ type: "updated", accountId, unreadCount: counts.inboxUnread });
   }
 
-  async emptyTrash(accountId?: string | null): Promise<number> {
-    return this.emptySpecialFolder("trash", accountId);
+  private async deleteMessagePermanentlyOptimistic(accountId: string, id: string): Promise<void> {
+    const storedAccount = (await this.storage.listStoredAccounts()).find((a) => a.id === accountId);
+    const isImapAccount = storedAccount?.receiveProtocol === "imap";
+
+    await this.withMessageUpdateLock(accountId, id, async () => {
+      await this.waitForNonOptimisticImapMoves(accountId, [id]);
+      let stagedForRemote = false;
+      let removedLocal = false;
+      let opToEnqueue: QueuedDeleteOp | null = null;
+
+      await this.storage.mutateAccountIndex(accountId, (currentIdx) => {
+        const pos = currentIdx.messages.findIndex((m) => m.id === id);
+        if (pos < 0) return;
+        const removed = currentIdx.messages[pos];
+        currentIdx.messages.splice(pos, 1);
+        removedLocal = true;
+
+        const q = isImapAccount ? this.getOrCreateAccountQueue(accountId) : null;
+        const existingTracker = q?.trackers.get(removed.id);
+        const needsRemoteDelete = Boolean(
+          isImapAccount &&
+            !removed.id.startsWith("pop3:") &&
+            (existingTracker || (removed.remoteMailbox && removed.remoteUid)),
+        );
+
+        if (needsRemoteDelete && q) {
+          stagedForRemote = true;
+          const tracker = this.ensureMessageTracker(q, removed);
+          tracker.pendingOps += 1;
+          tracker.folderRev += 1;
+          tracker.stagedDeleteSummary = { ...removed };
+          this.markActiveSyncDirty(q, removed.id, tracker);
+          opToEnqueue = {
+            kind: "delete",
+            items: [
+              {
+                messageId: removed.id,
+                subject: removed.subject,
+                folderRev: tracker.folderRev,
+              },
+            ],
+          };
+        } else if (removed.remoteUid) {
+          const isImap = isImapAccount && !removed.id.startsWith("pop3:");
+          const key =
+            isImap && removed.remoteMailbox
+              ? encodeScopedUid(removed.remoteMailbox, removed.remoteUid)
+              : removed.remoteUid;
+          currentIdx.deletedRemoteUids = appendDeletedRemoteUid(currentIdx.deletedRemoteUids, key);
+        }
+      });
+
+      if (removedLocal && !stagedForRemote) {
+        await this.storage.removeMessageArtifacts(accountId, id);
+      }
+      if (opToEnqueue) {
+        this.enqueueAccountRemoteOp(accountId, opToEnqueue);
+      }
+    });
+
+    const { counts } = await this.storage.computeCountsAndAccounts();
+    this.emit({ type: "updated", accountId, unreadCount: counts.inboxUnread });
   }
 
-  async emptySpam(accountId?: string | null): Promise<number> {
-    return this.emptySpecialFolder("spam", accountId);
+  async emptyTrash(
+    accountId?: string | null,
+    options?: { optimistic?: boolean },
+  ): Promise<number> {
+    return this.emptySpecialFolder("trash", accountId, options);
+  }
+
+  async emptySpam(
+    accountId?: string | null,
+    options?: { optimistic?: boolean },
+  ): Promise<number> {
+    return this.emptySpecialFolder("spam", accountId, options);
   }
 
   private async emptySpecialFolder(
     folder: "trash" | "spam",
     accountId?: string | null,
+    options?: { optimistic?: boolean },
   ): Promise<number> {
+    if (options?.optimistic) {
+      return this.emptySpecialFolderOptimistic(folder, accountId);
+    }
+
     const accounts = await this.storage.listStoredAccounts();
     const targets = accountId ? accounts.filter((a) => a.id === accountId) : accounts;
     let deleted = 0;
@@ -2074,10 +3674,18 @@ export class EmailService {
           password: decrypted.password,
         };
 
+        const q = this.accountQueues.get(acc.id);
+        const cachedTargetPath = q?.systemMailboxes?.[folder] ?? undefined;
         const remoteResult =
           folder === "trash"
-            ? await this.imapOps.emptyImapTrashMailbox(imapConfig)
-            : await this.imapOps.emptyImapSpamMailbox(imapConfig);
+            ? await this.imapOps.emptyImapTrashMailbox(
+                imapConfig,
+                cachedTargetPath ? { cachedTargetPath } : undefined,
+              )
+            : await this.imapOps.emptyImapSpamMailbox(
+                imapConfig,
+                cachedTargetPath ? { cachedTargetPath } : undefined,
+              );
 
         const nonTargetUidsByMailbox = new Map<string, string[]>();
         for (const msg of localFolderMessages) {
@@ -2198,6 +3806,387 @@ export class EmailService {
     }
 
     return deleted;
+  }
+
+  private async emptySpecialFolderOptimistic(
+    folder: "trash" | "spam",
+    accountId?: string | null,
+  ): Promise<number> {
+    const accounts = await this.storage.listStoredAccounts();
+    const targets = accountId ? accounts.filter((a) => a.id === accountId) : accounts;
+    let deleted = 0;
+
+    for (const acc of targets) {
+      await this.waitForAccountNonOptimisticUpdates(acc.id);
+      const currentAcc = (await this.storage.listStoredAccounts()).find((a) => a.id === acc.id);
+      if (!currentAcc) continue;
+
+      if (currentAcc.receiveProtocol === "imap") {
+        const q = this.getOrCreateAccountQueue(acc.id);
+        const stagedIds: string[] = [];
+
+        await this.storage.mutateAccountIndex(acc.id, (idx) => {
+          const remaining: MessageSummary[] = [];
+          for (const msg of idx.messages) {
+            if (msg.folder === folder) {
+              const tracker = this.ensureMessageTracker(q, msg);
+              tracker.pendingOps += 1;
+              tracker.folderRev += 1;
+              tracker.stagedDeleteSummary = { ...msg };
+              this.markActiveSyncDirty(q, msg.id, tracker);
+              stagedIds.push(msg.id);
+            } else {
+              remaining.push(msg);
+            }
+          }
+          idx.messages = remaining;
+        });
+
+        deleted += stagedIds.length;
+        this.enqueueAccountRemoteOp(acc.id, {
+          kind: "emptyFolder",
+          folder,
+          stagedIds,
+        });
+        continue;
+      }
+
+      const removed: MessageSummary[] = [];
+      await this.storage.mutateAccountIndex(acc.id, (idx) => {
+        const remaining: MessageSummary[] = [];
+        for (const msg of idx.messages) {
+          if (msg.folder === folder) {
+            removed.push(msg);
+            if (msg.remoteUid) {
+              idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, msg.remoteUid);
+            }
+          } else {
+            remaining.push(msg);
+          }
+        }
+        idx.messages = remaining;
+      });
+
+      if (removed.length === 0) continue;
+      deleted += removed.length;
+      for (const msg of removed) {
+        await this.storage.removeMessageArtifacts(acc.id, msg.id);
+      }
+    }
+
+    if (deleted > 0) {
+      const { counts } = await this.storage.computeCountsAndAccounts();
+      this.emit({
+        type: "updated",
+        accountId: accountId ?? undefined,
+        unreadCount: counts.inboxUnread,
+      });
+    }
+
+    return deleted;
+  }
+
+  async batchMessages(
+    action: BatchMessageAction,
+    options?: { optimistic?: boolean },
+  ): Promise<{
+    succeededCount: number;
+    failedCount: number;
+    succeededItems: BatchMessageItem[];
+    firstError?: string;
+  }> {
+    const optimistic = options?.optimistic ?? true;
+    if (!optimistic) {
+      let succeededCount = 0;
+      let failedCount = 0;
+      const succeededItems: BatchMessageItem[] = [];
+      let firstError: string | undefined;
+      for (const item of action.items) {
+        try {
+          if (action.kind === "delete") {
+            await this.deleteMessagePermanently(item.accountId, item.id, { optimistic: false });
+          } else if (action.kind === "move") {
+            await this.updateMessage({
+              accountId: item.accountId,
+              id: item.id,
+              folder: action.folder,
+              targetMailbox: action.targetMailbox,
+              optimistic: false,
+            });
+          } else {
+            await this.updateMessage({
+              accountId: item.accountId,
+              id: item.id,
+              read: action.read,
+              starred: action.starred,
+              optimistic: false,
+            });
+          }
+          succeededCount += 1;
+          succeededItems.push(item);
+        } catch (err) {
+          failedCount += 1;
+          if (!firstError) firstError = errorMessage(err);
+        }
+      }
+      return {
+        succeededCount,
+        failedCount,
+        succeededItems,
+        ...(firstError ? { firstError } : {}),
+      };
+    }
+
+    const itemsByAccount = new Map<string, string[]>();
+    const dedupPerAccount = new Map<string, Set<string>>();
+    for (const item of action.items) {
+      let seen = dedupPerAccount.get(item.accountId);
+      if (!seen) {
+        seen = new Set();
+        dedupPerAccount.set(item.accountId, seen);
+      }
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      let list = itemsByAccount.get(item.accountId);
+      if (!list) {
+        list = [];
+        itemsByAccount.set(item.accountId, list);
+      }
+      list.push(item.id);
+    }
+
+    let succeededCount = 0;
+    let failedCount = 0;
+    const succeededItems: BatchMessageItem[] = [];
+    let firstError: string | undefined;
+    const touchedAccountIds: string[] = [];
+    const normalizedTargetMailbox =
+      action.kind === "move" ? action.targetMailbox?.trim() || undefined : undefined;
+
+    for (const [accountId, ids] of itemsByAccount) {
+      await this.withMessageUpdateLocks(accountId, ids, async () => {
+        await this.waitForNonOptimisticImapMoves(accountId, ids);
+        const storedAccount = (await this.storage.listStoredAccounts()).find(
+          (a) => a.id === accountId,
+        );
+        if (!storedAccount) {
+          failedCount += ids.length;
+          if (!firstError) firstError = "Account not found";
+          return;
+        }
+
+        if (action.kind === "move") {
+          try {
+            this.validateFolderTransition(storedAccount, action.folder, normalizedTargetMailbox);
+          } catch (err) {
+            failedCount += ids.length;
+            if (!firstError) firstError = errorMessage(err);
+            return;
+          }
+        }
+
+        const isImapAccount = storedAccount.receiveProtocol === "imap";
+        const localArtifactsToRemove: string[] = [];
+        const queuedFlagItems: QueuedFlagOp["items"] = [];
+        const queuedMoveItems: QueuedMoveOp["items"] = [];
+        const queuedDeleteItems: QueuedDeleteOp["items"] = [];
+        let accountMutated = false;
+
+        await this.storage.mutateAccountIndex(accountId, (idx) => {
+          const msgById = new Map(idx.messages.map((m) => [m.id, m]));
+          const idsToRemove = new Set<string>();
+
+          for (const id of ids) {
+            const msg = msgById.get(id);
+            if (!msg) {
+              failedCount += 1;
+              if (!firstError) firstError = "Message not found";
+              continue;
+            }
+
+            if (action.kind === "delete") {
+              const snapshot: MessageSummary = { ...msg };
+              idsToRemove.add(id);
+              accountMutated = true;
+              succeededCount += 1;
+              succeededItems.push({ accountId, id });
+
+              const q = isImapAccount ? this.getOrCreateAccountQueue(accountId) : null;
+              const existingTracker = q?.trackers.get(id);
+              const needsRemoteDelete = Boolean(
+                isImapAccount &&
+                  !id.startsWith("pop3:") &&
+                  (existingTracker || (snapshot.remoteMailbox && snapshot.remoteUid)),
+              );
+
+              if (needsRemoteDelete && q) {
+                const tracker = this.ensureMessageTracker(q, snapshot);
+                tracker.pendingOps += 1;
+                tracker.folderRev += 1;
+                tracker.stagedDeleteSummary = snapshot;
+                this.markActiveSyncDirty(q, id, tracker);
+                queuedDeleteItems.push({
+                  messageId: id,
+                  subject: snapshot.subject,
+                  folderRev: tracker.folderRev,
+                });
+              } else {
+                if (snapshot.remoteUid) {
+                  const isImap = isImapAccount && !id.startsWith("pop3:");
+                  const key =
+                    isImap && snapshot.remoteMailbox
+                      ? encodeScopedUid(snapshot.remoteMailbox, snapshot.remoteUid)
+                      : snapshot.remoteUid;
+                  idx.deletedRemoteUids = appendDeletedRemoteUid(idx.deletedRemoteUids, key);
+                }
+                localArtifactsToRemove.push(id);
+              }
+              continue;
+            }
+
+            if (action.kind === "move") {
+              const folderChanged = !(
+                msg.folder === action.folder &&
+                (action.folder !== "custom" || msg.remoteMailbox === normalizedTargetMailbox)
+              );
+              if (!folderChanged) {
+                succeededCount += 1;
+                succeededItems.push({ accountId, id });
+                continue;
+              }
+              const beforeSnapshot: MessageSummary = { ...msg };
+              msg.folder = action.folder;
+              if (action.folder === "custom" && normalizedTargetMailbox) {
+                msg.remoteMailbox = normalizedTargetMailbox;
+              }
+              accountMutated = true;
+              succeededCount += 1;
+              succeededItems.push({ accountId, id });
+
+              if (isImapAccount && !id.startsWith("pop3:")) {
+                const q = this.getOrCreateAccountQueue(accountId);
+                const existingTracker = q.trackers.get(id);
+                const hasRemoteIdentity = Boolean(
+                  existingTracker || (beforeSnapshot.remoteMailbox && beforeSnapshot.remoteUid),
+                );
+                const moveTarget = this.resolveMoveTarget(action.folder, normalizedTargetMailbox);
+                if (hasRemoteIdentity && moveTarget) {
+                  const tracker = this.ensureMessageTracker(q, beforeSnapshot);
+                  tracker.pendingOps += 1;
+                  tracker.folderRev += 1;
+                  this.markActiveSyncDirty(q, id, tracker);
+                  queuedMoveItems.push({
+                    messageId: id,
+                    subject: beforeSnapshot.subject,
+                    folderRev: tracker.folderRev,
+                  });
+                }
+              }
+              continue;
+            }
+
+            // action.kind === "flag"
+            const readChanged = action.read !== undefined && action.read !== msg.read;
+            const starredChanged = action.starred !== undefined && action.starred !== msg.starred;
+            if (!readChanged && !starredChanged) {
+              succeededCount += 1;
+              succeededItems.push({ accountId, id });
+              continue;
+            }
+            const beforeSnapshot: MessageSummary = { ...msg };
+            if (readChanged && action.read !== undefined) msg.read = action.read;
+            if (starredChanged && action.starred !== undefined) msg.starred = action.starred;
+            accountMutated = true;
+            succeededCount += 1;
+            succeededItems.push({ accountId, id });
+
+            if (isImapAccount && !id.startsWith("pop3:")) {
+              const q = this.getOrCreateAccountQueue(accountId);
+              const existingTracker = q.trackers.get(id);
+              const hasRemoteIdentity = Boolean(
+                existingTracker || (beforeSnapshot.remoteMailbox && beforeSnapshot.remoteUid),
+              );
+              if (hasRemoteIdentity) {
+                const tracker = this.ensureMessageTracker(q, beforeSnapshot);
+                tracker.pendingOps += 1;
+                let readRev: number | undefined;
+                let starredRev: number | undefined;
+                if (readChanged) {
+                  tracker.readRev += 1;
+                  readRev = tracker.readRev;
+                }
+                if (starredChanged) {
+                  tracker.starredRev += 1;
+                  starredRev = tracker.starredRev;
+                }
+                this.markActiveSyncDirty(q, id, tracker);
+                queuedFlagItems.push({
+                  messageId: id,
+                  subject: beforeSnapshot.subject,
+                  ...(readRev !== undefined ? { readRev } : {}),
+                  ...(starredRev !== undefined ? { starredRev } : {}),
+                });
+              }
+            }
+          }
+
+          if (idsToRemove.size > 0) {
+            idx.messages = idx.messages.filter((m) => !idsToRemove.has(m.id));
+          }
+        });
+
+        for (const id of localArtifactsToRemove) {
+          await this.storage.removeMessageArtifacts(accountId, id);
+        }
+
+        if (action.kind === "flag" && queuedFlagItems.length > 0) {
+          this.enqueueAccountRemoteOp(accountId, {
+            kind: "flag",
+            items: queuedFlagItems,
+            ...(action.read !== undefined ? { read: action.read } : {}),
+            ...(action.starred !== undefined ? { starred: action.starred } : {}),
+          });
+        } else if (action.kind === "move" && queuedMoveItems.length > 0) {
+          const moveTarget = this.resolveMoveTarget(action.folder, normalizedTargetMailbox);
+          if (moveTarget) {
+            this.enqueueAccountRemoteOp(accountId, {
+              kind: "move",
+              items: queuedMoveItems,
+              targetFolder: action.folder,
+              ...(action.folder === "custom" && normalizedTargetMailbox
+                ? { targetMailbox: normalizedTargetMailbox }
+                : {}),
+              target: moveTarget,
+            });
+          }
+        } else if (action.kind === "delete" && queuedDeleteItems.length > 0) {
+          this.enqueueAccountRemoteOp(accountId, {
+            kind: "delete",
+            items: queuedDeleteItems,
+          });
+        }
+
+        if (accountMutated) {
+          touchedAccountIds.push(accountId);
+        }
+      });
+    }
+
+    if (touchedAccountIds.length > 0) {
+      const { counts } = await this.storage.computeCountsAndAccounts();
+      this.emit({
+        type: "updated",
+        accountId: touchedAccountIds.length === 1 ? touchedAccountIds[0] : undefined,
+        unreadCount: counts.inboxUnread,
+      });
+    }
+
+    return {
+      succeededCount,
+      failedCount,
+      succeededItems,
+      ...(firstError ? { firstError } : {}),
+    };
   }
 
   async sendEmail(input: {
