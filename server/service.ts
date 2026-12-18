@@ -19,11 +19,17 @@ import type {
 } from "../shared/contracts";
 import {
   buildExportFilename,
+  buildForwardSubject,
+  buildQuotedBody,
+  buildReplySubject,
+  formatAddressFull,
   formatAddressShort,
   isValidEmailDomain,
   isValidEmailLocalPart,
   makeSnippet,
   normalizeAccountEmailInput,
+  resolveReplyRecipients,
+  resolveSmartReplyFrom,
   splitEmailAddress,
 } from "../shared/format";
 import {
@@ -51,7 +57,12 @@ import {
 import { parseRawEmail } from "./mime";
 import { Pop3Client, testPop3Connection } from "./pop3";
 import { sendSmtpMail, testSmtpConnection } from "./smtp";
-import { EmailStorage, type DecryptedAccount, type StoredAccountRecord } from "./storage";
+import {
+  EmailStorage,
+  type DecryptedAccount,
+  type SearchMessagesParams,
+  type StoredAccountRecord,
+} from "./storage";
 
 export interface ResolvedOutgoingFrom {
   fromEmail: string;
@@ -209,16 +220,19 @@ function appendDeletedRemoteUid(list: string[], key: string): string[] {
   return list;
 }
 
-async function writeUniqueDownloadFile(filename: string, buffer: Buffer): Promise<string> {
+async function writeUniqueDownloadFile(
+  filename: string,
+  buffer: Buffer,
+  targetDir: string = join(homedir(), "Downloads"),
+): Promise<string> {
   const rawName = basename(filename).replace(/[/\\:*?"<>|]/g, "_").trim();
   const safeName = !rawName || rawName === "." || rawName === ".." ? "attachment" : rawName;
-  const downloadsDir = join(homedir(), "Downloads");
-  await mkdir(downloadsDir, { recursive: true });
+  await mkdir(targetDir, { recursive: true });
   const ext = extname(safeName);
   const stem = ext ? safeName.slice(0, -ext.length) : safeName;
 
   for (let i = 0; i < 100; i++) {
-    const candidate = join(downloadsDir, i === 0 ? safeName : `${stem} (${i})${ext}`);
+    const candidate = join(targetDir, i === 0 ? safeName : `${stem} (${i})${ext}`);
     try {
       await writeFile(candidate, buffer, { flag: "wx" });
       return candidate;
@@ -231,7 +245,7 @@ async function writeUniqueDownloadFile(filename: string, buffer: Buffer): Promis
   }
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const fallback = join(downloadsDir, `${stem}-${Date.now()}-${randomUUID().slice(0, 6)}${ext}`);
+    const fallback = join(targetDir, `${stem}-${Date.now()}-${randomUUID().slice(0, 6)}${ext}`);
     try {
       await writeFile(fallback, buffer, { flag: "wx" });
       return fallback;
@@ -462,6 +476,302 @@ export class EmailService {
     offset?: number;
   }) {
     return this.storage.queryMessages(input);
+  }
+
+  async searchMessages(params: SearchMessagesParams) {
+    return this.storage.searchMessages(params);
+  }
+
+  async findMessageOwnerAccount(
+    messageId: string,
+    allowedAccountIds?: readonly string[],
+  ): Promise<string> {
+    const accounts = await this.storage.listStoredAccounts();
+    const allowedSet =
+      allowedAccountIds && allowedAccountIds.length > 0 ? new Set(allowedAccountIds) : null;
+    const candidates = allowedSet ? accounts.filter((a) => allowedSet.has(a.id)) : accounts;
+
+    const matches: string[] = [];
+    for (const acc of candidates) {
+      const idx = await this.storage.loadAccountIndex(acc.id);
+      if (idx.messages.some((m) => m.id === messageId)) {
+        matches.push(acc.id);
+      }
+    }
+
+    if (matches.length === 0) {
+      throw new Error("Message not found");
+    }
+    if (matches.length > 1) {
+      throw new Error(
+        `Message ID matches multiple accounts (${matches.join(", ")}); specify accountId`,
+      );
+    }
+    return matches[0];
+  }
+
+  private async resolveMessageAndOutgoingAccount(input: {
+    messageId: string;
+    referenceAccountId?: string;
+    accountId?: string;
+    allowedAccountIds?: readonly string[];
+    fromAddress?: string;
+  }): Promise<{
+    original: MessageDetail;
+    sourceAccountId: string;
+    targetAccount: StoredAccountRecord;
+    fromAddress?: string;
+    allowedAccounts: StoredAccountRecord[];
+  }> {
+    const allAccounts = await this.storage.listStoredAccounts();
+    const allowedSet =
+      input.allowedAccountIds && input.allowedAccountIds.length > 0
+        ? new Set(input.allowedAccountIds)
+        : null;
+    const allowedAccounts = allowedSet
+      ? allAccounts.filter((a) => allowedSet.has(a.id))
+      : allAccounts;
+
+    const assertAllowed = (accId: string) => {
+      if (allowedSet && !allowedSet.has(accId)) {
+        throw new Error(`Access denied: account "${accId}" is not allowed`);
+      }
+    };
+
+    let sourceAccountId: string;
+    let explicitOutgoingAccountId: string | undefined;
+
+    if (input.referenceAccountId) {
+      assertAllowed(input.referenceAccountId);
+      sourceAccountId = input.referenceAccountId;
+      if (input.accountId) {
+        assertAllowed(input.accountId);
+        explicitOutgoingAccountId = input.accountId;
+      }
+    } else if (input.accountId) {
+      assertAllowed(input.accountId);
+      const idx = await this.storage.loadAccountIndex(input.accountId);
+      if (idx.messages.some((m) => m.id === input.messageId)) {
+        sourceAccountId = input.accountId;
+      } else {
+        sourceAccountId = await this.findMessageOwnerAccount(
+          input.messageId,
+          input.allowedAccountIds,
+        );
+        explicitOutgoingAccountId = input.accountId;
+      }
+    } else {
+      sourceAccountId = await this.findMessageOwnerAccount(
+        input.messageId,
+        input.allowedAccountIds,
+      );
+    }
+
+    const original = await this.getMessage(sourceAccountId, input.messageId);
+    const smartFrom = resolveSmartReplyFrom(original, allowedAccounts);
+
+    let targetAccountId = explicitOutgoingAccountId ?? smartFrom.accountId;
+    let resolvedFromAddress =
+      input.fromAddress?.trim() ||
+      (targetAccountId === smartFrom.accountId ? smartFrom.fromAddress : undefined);
+
+    let targetAccount = allowedAccounts.find((a) => a.id === targetAccountId);
+    if (!targetAccount) {
+      throw new Error("Account not found");
+    }
+
+    if (resolvedFromAddress) {
+      try {
+        resolveOutgoingFrom(targetAccount, resolvedFromAddress);
+      } catch (err) {
+        if (!explicitOutgoingAccountId) {
+          const matchedAccounts = allowedAccounts.filter((acc) => {
+            try {
+              resolveOutgoingFrom(acc, resolvedFromAddress);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (matchedAccounts.length === 1) {
+            targetAccount = matchedAccounts[0];
+            targetAccountId = targetAccount.id;
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    return {
+      original,
+      sourceAccountId,
+      targetAccount,
+      fromAddress: resolvedFromAddress,
+      allowedAccounts,
+    };
+  }
+
+  async composeReply(input: {
+    messageId: string;
+    referenceAccountId?: string;
+    accountId?: string;
+    allowedAccountIds?: readonly string[];
+    replyAll?: boolean;
+    fromAddress?: string;
+    to?: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject?: string;
+    text?: string;
+    html?: string;
+    includeQuote?: boolean;
+    attachments?: OutgoingAttachment[];
+    locale?: string;
+  }): Promise<{
+    accountId: string;
+    fromAddress?: string;
+    to: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject: string;
+    text: string;
+    html?: string;
+    inReplyTo?: string;
+    references?: string[];
+    attachments?: OutgoingAttachment[];
+  }> {
+    const { original, sourceAccountId, targetAccount, fromAddress, allowedAccounts } =
+      await this.resolveMessageAndOutgoingAccount(input);
+
+    const owningAccount = allowedAccounts.find((a) => a.id === sourceAccountId);
+    const selfAddresses = [owningAccount?.email, targetAccount.email, fromAddress].filter(
+      (addr): addr is string => Boolean(addr && !addr.startsWith("@")),
+    );
+
+    const resolvedRecipients = resolveReplyRecipients(original, {
+      selfAddresses,
+      all: Boolean(input.replyAll),
+    });
+
+    const to = input.to && input.to.length > 0 ? input.to : resolvedRecipients.to;
+    const toLowerSet = new Set(to.map((addr) => addr.trim().toLowerCase()));
+
+    const ccSeen = new Set<string>(toLowerSet);
+    const mergedCc: string[] = [];
+    for (const addr of [...resolvedRecipients.cc, ...(input.cc ?? [])]) {
+      const trimmed = addr.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (!ccSeen.has(lower)) {
+        ccSeen.add(lower);
+        mergedCc.push(trimmed);
+      }
+    }
+
+    const refs = [...(original.references ?? [])];
+    if (original.messageId && !refs.includes(original.messageId)) {
+      refs.push(original.messageId);
+    }
+
+    const bodyText = input.text ?? "";
+    const includeQuote = input.includeQuote ?? true;
+    const finalText = includeQuote
+      ? `${bodyText}${buildQuotedBody(original.text || original.snippet, original.from, original.date, input.locale ?? "en")}`
+      : bodyText;
+
+    return {
+      accountId: targetAccount.id,
+      ...(fromAddress ? { fromAddress } : {}),
+      to,
+      ...(mergedCc.length > 0 ? { cc: mergedCc } : {}),
+      ...(input.bcc && input.bcc.length > 0 ? { bcc: input.bcc } : {}),
+      subject: input.subject !== undefined ? input.subject : buildReplySubject(original.subject),
+      text: finalText,
+      ...(input.html !== undefined ? { html: input.html } : {}),
+      ...(original.messageId ? { inReplyTo: original.messageId } : {}),
+      ...(refs.length > 0 ? { references: refs } : {}),
+      ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
+    };
+  }
+
+  async composeForward(input: {
+    messageId: string;
+    referenceAccountId?: string;
+    accountId?: string;
+    allowedAccountIds?: readonly string[];
+    fromAddress?: string;
+    to?: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject?: string;
+    note?: string;
+    includeOriginalAttachments?: boolean;
+    attachments?: OutgoingAttachment[];
+  }): Promise<{
+    accountId: string;
+    fromAddress?: string;
+    to: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject: string;
+    text: string;
+    attachments?: OutgoingAttachment[];
+  }> {
+    const { original, sourceAccountId, targetAccount, fromAddress } =
+      await this.resolveMessageAndOutgoingAccount(input);
+
+    const headerLines = [
+      "---------- Forwarded message ----------",
+      `From: ${formatAddressFull(original.from)}`,
+    ];
+    if (original.replyTo && original.replyTo.length > 0) {
+      headerLines.push(`Reply-To: ${original.replyTo.map(formatAddressFull).join(", ")}`);
+    }
+    headerLines.push(
+      `Date: ${original.date}`,
+      `Subject: ${original.subject}`,
+      `To: ${original.to.map(formatAddressFull).join(", ")}`,
+      "",
+      original.text || original.snippet,
+    );
+    const forwardedBlock = headerLines.join("\n");
+    const noteText = input.note?.trim() ?? "";
+    const finalText = noteText ? `${noteText}\n\n${forwardedBlock}` : `\n\n${forwardedBlock}`;
+
+    const includeOriginalAttachments = input.includeOriginalAttachments ?? true;
+    const originalAttachments: OutgoingAttachment[] = [];
+    if (includeOriginalAttachments && original.attachments.length > 0) {
+      for (const meta of original.attachments) {
+        const content = await this.storage.loadAttachmentBuffer(
+          sourceAccountId,
+          original.id,
+          meta.id,
+        );
+        if (content) {
+          originalAttachments.push({
+            filename: meta.filename,
+            contentType: meta.contentType,
+            contentBase64: content.toString("base64"),
+          });
+        }
+      }
+    }
+
+    const mergedAttachments = [...originalAttachments, ...(input.attachments ?? [])];
+
+    return {
+      accountId: targetAccount.id,
+      ...(fromAddress ? { fromAddress } : {}),
+      to: input.to ?? [],
+      ...(input.cc && input.cc.length > 0 ? { cc: input.cc } : {}),
+      ...(input.bcc && input.bcc.length > 0 ? { bcc: input.bcc } : {}),
+      subject: input.subject !== undefined ? input.subject : buildForwardSubject(original.subject),
+      text: finalText,
+      ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+    };
   }
 
   async listAccountMailboxes(input: {
@@ -2481,6 +2791,7 @@ export class EmailService {
     messageId: string;
     attachmentId: string;
     saveToDownloads?: boolean;
+    saveDir?: string;
   }) {
     const detail = await this.getMessage(input.accountId, input.messageId);
     const meta = detail.attachments.find((a) => a.id === input.attachmentId);
@@ -2497,8 +2808,12 @@ export class EmailService {
       throw new Error("Attachment data unavailable");
     }
 
-    if (input.saveToDownloads) {
-      const targetPath = await writeUniqueDownloadFile(meta.filename, buffer);
+    if (input.saveToDownloads || input.saveDir) {
+      const targetPath = await writeUniqueDownloadFile(
+        meta.filename,
+        buffer,
+        input.saveDir ?? join(homedir(), "Downloads"),
+      );
       return {
         filename: meta.filename,
         contentType: meta.contentType,

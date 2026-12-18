@@ -56,6 +56,23 @@ export interface StoredMessageBody {
   references?: string[];
 }
 
+export interface SearchMessagesParams {
+  folder?: FolderId | "all";
+  remoteMailbox?: string;
+  accountId?: string | null;
+  allowedAccountIds?: readonly string[];
+  query?: string;
+  from?: string;
+  unreadOnly?: boolean;
+  starredOnly?: boolean;
+  hasAttachments?: boolean;
+  after?: string;
+  before?: string;
+  includeTrashSpam?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
 interface AccountIndexFile {
   messages: MessageSummary[];
   deletedRemoteUids: string[];
@@ -674,6 +691,124 @@ export class EmailStorage {
       messages: filtered.slice(offset, offset + limit),
       total: filtered.length,
       counts,
+    };
+  }
+
+  async searchMessages(
+    params: SearchMessagesParams,
+  ): Promise<{ messages: MessageSummary[]; total: number }> {
+    const accounts = await this.listStoredAccounts();
+    const allowedSet =
+      params.allowedAccountIds && params.allowedAccountIds.length > 0
+        ? new Set(params.allowedAccountIds)
+        : null;
+
+    const targetAccounts = accounts.filter((acc) => {
+      if (allowedSet && !allowedSet.has(acc.id)) return false;
+      if (params.accountId && acc.id !== params.accountId) return false;
+      return true;
+    });
+
+    const folder = params.folder ?? "all";
+    const includeTrashSpam = params.includeTrashSpam ?? false;
+    const q = params.query?.trim().toLowerCase() ?? "";
+    const fromQ = params.from?.trim().toLowerCase() ?? "";
+
+    let afterMs: number | null = null;
+    if (params.after?.trim()) {
+      const parsed = Date.parse(params.after.trim());
+      if (Number.isFinite(parsed)) {
+        afterMs = parsed;
+      }
+    }
+
+    let beforeMs: number | null = null;
+    if (params.before?.trim()) {
+      const trimmedBefore = params.before.trim();
+      const parsed = /^\d{4}-\d{2}-\d{2}$/.test(trimmedBefore)
+        ? Date.parse(`${trimmedBefore}T23:59:59.999Z`)
+        : Date.parse(trimmedBefore);
+      if (Number.isFinite(parsed)) {
+        beforeMs = parsed;
+      }
+    }
+
+    const matched: MessageSummary[] = [];
+
+    for (const acc of targetAccounts) {
+      const isSmtpOnly = acc.receiveProtocol === "none";
+      const idx = await this.loadAccountIndex(acc.id);
+      for (const msg of idx.messages) {
+        if (
+          isSmtpOnly &&
+          (msg.folder === "inbox" ||
+            msg.folder === "archive" ||
+            msg.folder === "spam" ||
+            msg.folder === "custom")
+        ) {
+          continue;
+        }
+
+        let matchesFolder = false;
+        if (folder === "all") {
+          if (params.remoteMailbox) {
+            matchesFolder = msg.folder === "custom" && msg.remoteMailbox === params.remoteMailbox;
+          } else {
+            matchesFolder = includeTrashSpam || (msg.folder !== "trash" && msg.folder !== "spam");
+          }
+        } else if (folder === "starred") {
+          matchesFolder = msg.starred && msg.folder !== "trash" && msg.folder !== "spam";
+        } else if (folder === "custom") {
+          matchesFolder =
+            msg.folder === "custom" &&
+            (!params.remoteMailbox || msg.remoteMailbox === params.remoteMailbox);
+        } else {
+          matchesFolder = msg.folder === folder;
+        }
+        if (!matchesFolder) continue;
+
+        if (params.unreadOnly && msg.read) continue;
+        if (params.starredOnly && !msg.starred) continue;
+        if (params.hasAttachments && !msg.hasAttachments && msg.attachmentCount <= 0) continue;
+
+        if (fromQ) {
+          const fromHay = `${msg.from.name ?? ""} ${msg.from.address}`.toLowerCase();
+          if (!fromHay.includes(fromQ)) continue;
+        }
+
+        if (afterMs !== null || beforeMs !== null) {
+          const msgMs = Date.parse(msg.date);
+          if (!Number.isFinite(msgMs)) continue;
+          if (afterMs !== null && msgMs < afterMs) continue;
+          if (beforeMs !== null && msgMs > beforeMs) continue;
+        }
+
+        if (q) {
+          const hay = [
+            msg.subject,
+            msg.snippet,
+            msg.from.name ?? "",
+            msg.from.address,
+            ...(msg.replyTo ?? []).map((r) => `${r.name ?? ""} ${r.address}`),
+            ...msg.to.map((t) => `${t.name ?? ""} ${t.address}`),
+            ...(msg.cc ?? []).map((c) => `${c.name ?? ""} ${c.address}`),
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+
+        matched.push(msg);
+      }
+    }
+
+    matched.sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+
+    const offset = Math.max(0, Math.floor(params.offset ?? 0));
+    const limit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 20)));
+    return {
+      messages: matched.slice(offset, offset + limit),
+      total: matched.length,
     };
   }
 
