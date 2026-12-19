@@ -29,6 +29,7 @@ paseo plugin add git:versun/paseo-email
 | **Workspace & layouts** | Thunderbird-inspired Classic (top/bottom) and Vertical (3-column) layouts, Table and Cards message lists, Archive/Spam/subscribed IMAP folders with move & remote Drafts sync, optional Unified Folders, quick filters, and batch actions. |
 | **Reading, print & export** | Sandboxed `HtmlFrame` rendering, plain-text (`TXT`) and raw `EML` source views, `Reply-To` awareness, system print (including Save as PDF and merged batch printing on desktop/web), and single or batch `EML` export. |
 | **Privacy & security** | Independent controls for tracker blocking (pixels, CSS beacons, `ping` attributes), external image blocking, and tracking-link cleaning, plus an Email Privacy Report and offline anti-phishing link confirmation. |
+| **AI email tools** | Built-in `email_*` agent tools and a Composer email attachment source, on by default in `draft_only` mode (background agents off, per-account allowlists, untrusted-content boundaries, and an opt-out switch). |
 | **Shortcuts & sync** | Background polling with native Paseo new-mail notifications, sidebar unread badge, Command Center actions, and `/email [to@example.com]` slash command. |
 | **Local storage** | Credentials encrypted at rest (AES-256-GCM) alongside cached messages and attachments under `~/.paseo/plugin-data/paseo-email/` (`0o600` / `0o700`). |
 
