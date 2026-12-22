@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
-import { PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
+import { PluginAttachmentItemSchema, PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
 import type {
   AgentToolContext,
   AgentToolDefinition,
@@ -10881,8 +10881,20 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
     assert.ok(validated.items[0].text.includes("Launch checklist ready for review."));
     assert.ok(!validated.items[0].text.includes("Hidden injection"));
 
+    // A single message picked in the mail view yields the same snapshot as its search result
+    const picked = await agentTools.getAttachmentItem(acc1.id, "imap:INBOX:42");
+    assert.deepEqual(PluginAttachmentItemSchema.parse(picked), validated.items[0]);
+    await assert.rejects(
+      agentTools.getAttachmentItem(acc2.id, "imap:INBOX:99"),
+      /not in the AI allowed accounts list/,
+    );
+
     // When AI tools are disabled, attachment search returns empty list
     agentTools.configure({ aiToolsEnabled: false });
+    await assert.rejects(
+      agentTools.getAttachmentItem(acc1.id, "imap:INBOX:42"),
+      /AI email skills are disabled/,
+    );
     const disabledPayload = await agentTools.searchAttachments("Launch");
     assert.deepEqual(PluginAttachmentSearchPayloadSchema.parse(disabledPayload), { items: [] });
   } finally {
