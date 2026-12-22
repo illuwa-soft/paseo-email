@@ -3,6 +3,7 @@ import {
   defineRpc,
   defineSettings,
   defineSubscription,
+  PluginAttachmentItemSchema,
   PluginAttachmentSearchPayloadSchema,
 } from "@getpaseo/plugin";
 import { z } from "zod";
@@ -518,6 +519,15 @@ export const searchEmailAttachmentsRpc = defineRpc({
     query: z.string(),
   }),
   output: PluginAttachmentSearchPayloadSchema,
+});
+
+export const getEmailAttachmentItemRpc = defineRpc({
+  name: "email.attachments.snapshot",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string().min(1),
+  }),
+  output: z.object({ item: PluginAttachmentItemSchema }),
 });
 
 export const emailAttachmentSource = defineAttachmentSource({

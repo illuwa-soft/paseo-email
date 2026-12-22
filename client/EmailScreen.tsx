@@ -3889,6 +3889,13 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         moveOptions={detailMoveOptions}
         onMoveToFolder={handleMoveMessage}
         isSmtpOnlyAccount={detailAccount?.receiveProtocol === "none"}
+        canUseEmailAi={
+          settings.status === "ready" &&
+          settings.values.aiToolsEnabled &&
+          detailMessage != null &&
+          (settings.values.aiAllowedAccountIds.length === 0 ||
+            settings.values.aiAllowedAccountIds.includes(detailMessage.accountId))
+        }
         onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}
       />
     );
