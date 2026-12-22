@@ -11,6 +11,7 @@ import {
   emptyTrashRpc,
   exportMessageRpc,
   getAttachmentRpc,
+  getEmailAttachmentItemRpc,
   getMessageRawRpc,
   getMessageRpc,
   listAccountMailboxesRpc,
@@ -124,6 +125,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(searchEmailAttachmentsRpc, async (input) =>
     agentTools.searchAttachments(input.query),
   );
+
+  server.handle(getEmailAttachmentItemRpc, async (input) => ({
+    item: await agentTools.getAttachmentItem(input.accountId, input.id),
+  }));
 
   server.handle(emailEventsSub, (_input, context) => {
     const unsubscribe = service.subscribe((event) => {
