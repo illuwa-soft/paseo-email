@@ -12,6 +12,8 @@ import {
   batchMessagesRpc,
   deleteMessageRpc,
   emailEventsSub,
+  cancelTranslationRpc,
+  startTranslationRpc,
   EmailSettings,
   emptySpamRpc,
   emptyTrashRpc,
@@ -50,7 +52,7 @@ import { buildBatchEmailPrintHtml, resolveBatchPrintTitle } from "../shared/prin
 import { AccountModal } from "./AccountModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
 import { useEmailTranslation } from "./i18n";
-import { MailDetail, type MoveFolderOption } from "./MailDetail";
+import { MailDetail, type MessageTranslation, type MoveFolderOption } from "./MailDetail";
 import {
   buildSelectionNeighborSnapshot,
   getMessageKey,
@@ -152,6 +154,9 @@ function badgeForFolder(counts: FolderCounts, id: FolderId): number {
   }
 }
 
+// Finished translations by `accountId:messageId`. Kept for as long as the app runs, never on disk.
+const translationMemory = new Map<string, MessageTranslation>();
+
 export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
@@ -167,8 +172,23 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const emptyTrash = useRpc(emptyTrashRpc);
   const emptySpam = useRpc(emptySpamRpc);
   const exportMessage = useRpc(exportMessageRpc);
+  const startTranslation = useRpc(startTranslationRpc);
+  const cancelTranslation = useRpc(cancelTranslationRpc);
 
   const settings = useSettings(EmailSettings);
+  const translationModel = settings.status === "ready" ? settings.values.translationModel : "";
+  const translationLanguage =
+    (settings.status === "ready" ? settings.values.translationLanguage.trim() : "") || locale;
+  const [translations, setTranslations] = useState<Record<string, MessageTranslation>>(() =>
+    Object.fromEntries(translationMemory),
+  );
+  const setTranslation = (key: string, next: MessageTranslation | null) => {
+    if (next?.status === "done") translationMemory.set(key, next);
+    setTranslations((prev) => {
+      const { [key]: _removed, ...rest } = prev;
+      return next ? { ...rest, [key]: next } : rest;
+    });
+  };
   const autoLoadImages =
     settings.status === "ready" ? Boolean(settings.values.autoLoadImages) : false;
   const defaultFormat: MailFormat =
@@ -642,6 +662,21 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const onEmailEventRef = useRef<(event: EmailSubscriptionEvent) => void>(() => {});
   onEmailEventRef.current = (event) => {
+    if (event.type === "translation") {
+      if (!event.accountId || !event.messageId) return;
+      const key = `${event.accountId}:${event.messageId}`;
+      if (event.translation) {
+        setTranslation(key, {
+          status: "done",
+          language: event.targetLanguage ?? "",
+          ...event.translation,
+        });
+      } else {
+        setTranslation(key, null);
+        if (event.error !== "Translation was cancelled.") toast.error(t("mail.translationFailed"));
+      }
+      return;
+    }
     void queryClient.invalidateQueries({ queryKey: STATE_KEY });
     if (
       event.type === "updated" ||
@@ -3897,6 +3932,33 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             settings.values.aiAllowedAccountIds.includes(detailMessage.accountId))
         }
         onDeleteForever={(msg) => handleDeleteMessage(msg, { permanent: true })}
+        translation={(() => {
+          const entry = detailMessage
+            ? translations[`${detailMessage.accountId}:${detailMessage.id}`]
+            : undefined;
+          if (!entry) return null;
+          return entry.status === "done" && entry.language !== translationLanguage ? null : entry;
+        })()}
+        onTranslate={(msg) => {
+          if (!translationModel) {
+            toast.error(t("mail.translationModelMissing"));
+            return;
+          }
+          const key = `${msg.accountId}:${msg.id}`;
+          setTranslation(key, { status: "pending" });
+          startTranslation({
+            accountId: msg.accountId,
+            id: msg.id,
+            targetLanguage: translationLanguage,
+          }).catch(() => {
+            setTranslation(key, null);
+            toast.error(t("mail.translationFailed"));
+          });
+        }}
+        onCancelTranslation={(msg) => {
+          setTranslation(`${msg.accountId}:${msg.id}`, null);
+          void cancelTranslation({ accountId: msg.accountId, id: msg.id }).catch(() => {});
+        }}
       />
     );
 

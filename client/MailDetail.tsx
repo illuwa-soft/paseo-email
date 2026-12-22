@@ -18,7 +18,6 @@ import {
   getAttachmentRpc,
   getEmailAttachmentItemRpc,
   getMessageRawRpc,
-  translateMessageSub,
   type AttachmentMeta,
   type MailFormat,
   type MessageDetail,
@@ -164,43 +163,18 @@ export interface MoveFolderOption {
   isCustom?: boolean;
 }
 
-// Prototype constant: the target language becomes a setting later.
-const TRANSLATION_TARGET_LANGUAGE = "Korean";
+/** One message's translation: running, or finished with the parts that replace the original. */
+export type MessageTranslation =
+  | { status: "pending" }
+  | {
+      status: "done";
+      language: string;
+      subject: string | null;
+      html: string | null;
+      text: string | null;
+      truncated: boolean;
+    };
 
-/**
- * Shown while one translation runs. Mounting it starts the request and unmounting cancels it,
- * because the request is a subscription: a plugin RPC would be cut off after 30 s.
- */
-function TranslationPending({
-  accountId,
-  id,
-  style,
-  onDone,
-  onFailed,
-}: {
-  accountId: string;
-  id: string;
-  style: { color: string; fontSize: number; marginBottom: number };
-  onDone: (result: { translation: string; truncated: boolean }) => void;
-  onFailed: () => void;
-}) {
-  const { t } = useEmailTranslation();
-  const [received, setReceived] = useState(false);
-  const { status } = useSubscription(
-    translateMessageSub,
-    { accountId, id, targetLanguage: TRANSLATION_TARGET_LANGUAGE },
-    (result) => {
-      setReceived(true);
-      onDone(result);
-    },
-  );
-  const ended = !received && (status === "error" || status === "closed");
-  useEffect(() => {
-    if (ended) onFailed();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- report the end of this request once
-  }, [ended]);
-  return <Text style={style}>{t("mail.translating")}</Text>;
-}
 const FORWARD_AGENT_LIMIT = 20;
 
 function ForwardAgentRow({
@@ -327,6 +301,10 @@ interface MailDetailProps {
   isSmtpOnlyAccount?: boolean;
   /** AI email skills are on and this message's account is allowed for agents. */
   canForwardToAgent?: boolean;
+  /** This message's translation into the current target language, if one is running or done. */
+  translation?: MessageTranslation | null;
+  onTranslate?: (message: MessageDetail) => void;
+  onCancelTranslation?: (message: MessageDetail) => void;
 }
 
 export function MailDetail({
@@ -357,6 +335,9 @@ export function MailDetail({
   onMoveToFolder,
   isSmtpOnlyAccount = false,
   canForwardToAgent = false,
+  translation = null,
+  onTranslate,
+  onCancelTranslation,
 }: MailDetailProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
@@ -384,16 +365,12 @@ export function MailDetail({
   const [agentMenuMessageKey, setAgentMenuMessageKey] = useState<string | null>(null);
   const [agentBtnX, setAgentBtnX] = useState(0);
   const [forwardAgentId, setForwardAgentId] = useState<string | null>(null);
-  const [translationRequest, setTranslationRequest] = useState<{
-    messageKey: string;
-    accountId: string;
-    id: string;
-  } | null>(null);
-  const [translationState, setTranslationState] = useState<{
-    messageKey: string;
-    translation: string;
-    truncated: boolean;
-  } | null>(null);
+  const [originalShownMessageKey, setOriginalShownMessageKey] = useState<string | null>(null);
+  // The finished translation while it is the one on screen; the button switches back to the original
+  const shownTranslation =
+    translation?.status === "done" && originalShownMessageKey !== messageKey ? translation : null;
+  const bodyHtml = shownTranslation?.html ?? message?.html;
+  const bodyText = shownTranslation?.text ?? message?.text;
   const [privacyModalState, setPrivacyModalState] = useState<{
     messageKey: string;
     initialSection?: PrivacySectionKey;
@@ -684,15 +661,6 @@ export function MailDetail({
     },
   });
 
-  // Leaving a message cancels its running translation instead of restarting it on return.
-  useEffect(() => {
-    setTranslationRequest(null);
-  }, [messageKey]);
-  const translatingThisMessage =
-    messageKey !== null && translationRequest?.messageKey === messageKey;
-  const translation =
-    messageKey !== null && translationState?.messageKey === messageKey ? translationState : null;
-
   const createForwardAgentMutation = useMutation({
     mutationFn: async (input: { workspaceId: string; provider: string; title: string }) =>
       paseo.workspaces.ref(input.workspaceId).agents.create({
@@ -770,9 +738,10 @@ export function MailDetail({
     });
   }, [message, printMutation, allowImages, blockTrackers, blockTrackingLinks, locale]);
 
+  // A translated body is prepared exactly like the original: same sanitizing and image blocking
   const preparedHtml = useMemo(() => {
-    if (!message?.html) return null;
-    return prepareEmailHtmlDocument(message.html, theme.colors, {
+    if (!bodyHtml || !message) return null;
+    return prepareEmailHtmlDocument(bodyHtml, theme.colors, {
       showImages: allowImages,
       allowInlineImages: true,
       blockTrackers,
@@ -780,7 +749,7 @@ export function MailDetail({
       senderDomain: message.from.address,
     });
   }, [
-    message?.html,
+    bodyHtml,
     message?.from.address,
     theme.colors,
     allowImages,
@@ -800,8 +769,8 @@ export function MailDetail({
   );
 
   const plainTextSegments = useMemo(
-    () => (message?.text ? splitPlainTextWithUrls(message.text) : []),
-    [message?.text],
+    () => (bodyText ? splitPlainTextWithUrls(bodyText) : []),
+    [bodyText],
   );
 
   const senderDomain = useMemo(
@@ -816,7 +785,11 @@ export function MailDetail({
   const effectiveExternalImageOrigins = preparedHtml?.externalImageOrigins ?? [];
   const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
   const effectiveFormat: MailFormat =
-    selectedFormat === "eml" ? "eml" : selectedFormat === "html" && hasHtml ? "html" : "txt";
+    selectedFormat === "eml"
+      ? "eml"
+      : (selectedFormat === "html" || shownTranslation?.html) && hasHtml
+        ? "html"
+        : "txt";
 
   const activePrivacyReport: EmailPrivacyReport | null =
     effectiveFormat === "html"
@@ -1222,18 +1195,28 @@ export function MailDetail({
                 )}
                 {canForwardToAgent && (
                   <HeaderActionButton
-                    icon="Languages"
-                    label={t("mail.translate")}
-                    showLabel={showActionLabels}
-                    disabled={translatingThisMessage}
-                    theme={theme}
-                    onPress={() =>
-                      setTranslationRequest({
-                        messageKey: `${message.accountId}:${message.id}`,
-                        accountId: message.accountId,
-                        id: message.id,
-                      })
+                    icon={
+                      translation?.status === "pending"
+                        ? "X"
+                        : shownTranslation
+                          ? "Undo2"
+                          : "Languages"
                     }
+                    label={
+                      translation?.status === "pending"
+                        ? t("mail.translating")
+                        : shownTranslation
+                          ? t("mail.showOriginal")
+                          : t("mail.translate")
+                    }
+                    showLabel={showActionLabels}
+                    theme={theme}
+                    onPress={() => {
+                      if (translation?.status === "pending") onCancelTranslation?.(message);
+                      else if (shownTranslation) setOriginalShownMessageKey(messageKey);
+                      else if (translation) setOriginalShownMessageKey(null);
+                      else onTranslate?.(message);
+                    }}
                   />
                 )}
               </>
@@ -1513,7 +1496,7 @@ export function MailDetail({
               flexShrink: 1,
             }}
           >
-            {message.subject || t("mail.noSubject")}
+            {shownTranslation?.subject || message.subject || t("mail.noSubject")}
           </Text>
         </View>
 
@@ -2004,45 +1987,18 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {translatingThisMessage && translationRequest ? (
-          <TranslationPending
-            accountId={translationRequest.accountId}
-            id={translationRequest.id}
+        {translation?.status === "pending" || shownTranslation?.truncated ? (
+          <Text
             style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, marginBottom: 12 }}
-            onDone={(result) => {
-              setTranslationState({ messageKey: translationRequest.messageKey, ...result });
-              setTranslationRequest(null);
-            }}
-            onFailed={() => {
-              setTranslationRequest(null);
-              toast.error(t("mail.translationFailed"));
-            }}
-          />
-        ) : translation ? (
-          <View
-            style={{
-              marginBottom: 16,
-              padding: 12,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              gap: 8,
-            }}
           >
-            <Text selectable style={{ color: theme.colors.foreground, fontSize: fontSizeSm + 1 }}>
-              {translation.translation}
-            </Text>
-            {translation.truncated ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-                {t("mail.translationTruncated")}
-              </Text>
-            ) : null}
-          </View>
+            {translation?.status === "pending"
+              ? t("mail.translating")
+              : t("mail.translationTruncated")}
+          </Text>
         ) : null}
         {effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
-            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}`}
+            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}-${shownTranslation ? "translated" : "original"}`}
             html={htmlDocument}
             csp={
               allowImages && effectiveExternalImageOrigins.length > 0
@@ -2164,7 +2120,7 @@ export function MailDetail({
                     segment.value
                   ),
                 )
-              : message.text || ""}
+              : bodyText || ""}
           </Text>
         )}
       </ScrollView>

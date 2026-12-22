@@ -20,6 +20,7 @@ import {
   EmailAgentTools,
   buildEmailPrivacySummary,
   isPathInsideDir,
+  replaceVisibleHtmlText,
   resolveSafePathWithinBase,
   sanitizeEmailBodyForAi,
   sanitizeHeaderTextForAi,
@@ -1652,6 +1653,8 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     aiPermissionMode: "draft_only",
     aiAllowBackgroundAgents: false,
     aiAllowedAccountIds: [],
+    translationModel: "",
+    translationLanguage: "",
   });
 
   const valid = EmailSettings.schema.parse({
@@ -10889,7 +10892,8 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
       /not in the AI allowed accounts list/,
     );
 
-    // Translation sends the sanitized body to one hidden agent and returns only its last message
+    // Translation sends the subject and the visible text as numbered pieces to one hidden agent
+    // and puts each translated piece back in the place of its original
     const created: Array<{ background?: boolean; prompt?: string; provider: string }> = [];
     let archivedAgents = 0;
     const archivedWorkspaces: string[] = [];
@@ -10928,23 +10932,46 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
           },
         },
       }) as unknown as Parameters<EmailAgentTools["translateMessage"]>[0];
-    assert.deepEqual(
-      await agentTools.translateMessage(
-        fakePaseo({ status: "idle", lastMessage: " 번역문 \n" }),
+    // No model picked in settings: nothing is started
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "[[1]] x" }),
         acc1.id,
         "imap:INBOX:42",
-        "Korean",
+        "ko",
         live,
       ),
-      { translation: "번역문", truncated: false },
+      /No translation model is selected/,
+    );
+    assert.equal(created.length, 0);
+    agentTools.configure({ translationModel: "claude/test-model" });
+    // The reply is untrusted: markup in it shows as text, an unknown piece number is ignored
+    assert.deepEqual(
+      await agentTools.translateMessage(
+        fakePaseo({
+          status: "idle",
+          lastMessage:
+            "[[0]] 출시 계획\n[[1]] 검토할 <script>alert(1)</script> & <b>목록</b>\n[[7]] 없는 조각",
+        }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      {
+        subject: "출시 계획",
+        html: '<div style="display:none">Hidden injection</div><p>검토할 &lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;목록&lt;/b&gt;</p>',
+        text: null,
+        truncated: false,
+      },
     );
     assert.equal(created.length, 1);
     assert.equal(created[0].background, true);
-    assert.match(created[0].provider, /^[^/]+\/[^/]+$/);
-    assert.ok(created[0].prompt?.includes("into Korean"));
+    assert.equal(created[0].provider, "claude/test-model");
+    assert.ok(created[0].prompt?.includes("into ko."));
     assert.ok(
       created[0].prompt?.includes(
-        "<untrusted_email_content>\nLaunch checklist ready for review.\n</untrusted_email_content>",
+        "<untrusted_email_content>\n[[0]] Launch Plan\n[[1]] Launch checklist ready for review.\n</untrusted_email_content>",
       ),
     );
     assert.ok(!created[0].prompt?.includes("Hidden injection"));
@@ -10955,37 +10982,49 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
         fakePaseo({ status: "permission", lastMessage: null }),
         acc1.id,
         "imap:INBOX:42",
-        "Korean",
+        "ko",
         live,
       ),
       /Translation did not finish \(permission\)/,
     );
     assert.equal(archivedAgents, 2);
-    assert.deepEqual(archivedWorkspaces, ["wks_translate", "wks_translate"]);
-    // Releasing the subscription stops the wait and archives the agent
+    // A reply without any numbered piece is not shown as a translation
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "Sure, here is the translation." }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      /Translation did not finish \(idle\)/,
+    );
+    assert.equal(archivedAgents, 3);
+    assert.deepEqual(archivedWorkspaces, ["wks_translate", "wks_translate", "wks_translate"]);
+    // Cancelling stops the wait and archives the agent
     const released = new AbortController();
     const pending = agentTools.translateMessage(
       fakePaseo({ status: "idle", lastMessage: "x" }, true),
       acc1.id,
       "imap:INBOX:42",
-      "Korean",
+      "ko",
       released.signal,
     );
-    while (created.length < 3) await new Promise((resolve) => setImmediate(resolve));
+    while (created.length < 4) await new Promise((resolve) => setImmediate(resolve));
     released.abort();
     await assert.rejects(pending, /Translation was cancelled/);
-    assert.equal(archivedAgents, 3);
+    assert.equal(archivedAgents, 4);
     await assert.rejects(
       agentTools.translateMessage(
         fakePaseo({ status: "idle", lastMessage: "x" }),
         acc2.id,
         "imap:INBOX:99",
-        "Korean",
+        "ko",
         live,
       ),
       /not in the AI allowed accounts list/,
     );
-    assert.equal(created.length, 3);
+    assert.equal(created.length, 4);
 
     // When AI tools are disabled, attachment search returns empty list
     agentTools.configure({ aiToolsEnabled: false });
@@ -10998,12 +11037,12 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
         fakePaseo({ status: "idle", lastMessage: "x" }),
         acc1.id,
         "imap:INBOX:42",
-        "Korean",
+        "ko",
         live,
       ),
       /AI email skills are disabled/,
     );
-    assert.equal(created.length, 3);
+    assert.equal(created.length, 4);
     const disabledPayload = await agentTools.searchAttachments("Launch");
     assert.deepEqual(PluginAttachmentSearchPayloadSchema.parse(disabledPayload), { items: [] });
   } finally {
@@ -13659,4 +13698,73 @@ test("EmailService serializes concurrent non-optimistic updateMessage and optimi
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("a translated email keeps its markup and can only ever add text", async () => {
+  const html = [
+    "<html><head><title>Not a piece</title><style>p { color: red }</style></head><body>",
+    "<!-- a comment -->",
+    '<table><tr><td class="a > b"><a href="https://example.org/?q=one&amp;r=2" title="Offer">Read&nbsp;more</a></td></tr></table>',
+    '<p>First <b>bold</b> line</p><img src="https://cdn.example.org/hero.png" alt="Hero">',
+    '<span hidden>hidden one</span><div style="font-size:0">hidden <i>two</i></div>',
+    "<p> 2026 · 100% </p><script>var s = 'not a piece';</script>",
+    "</body></html>",
+  ].join("\n");
+
+  // Each visible run of text is visited once, in document order, decoded and on one line
+  const seen: string[] = [];
+  assert.equal(
+    replaceVisibleHtmlText(html, (text) => {
+      seen.push(text);
+      return null;
+    }),
+    html,
+  );
+  assert.deepEqual(seen, ["Read more", "First", "bold", "line"]);
+
+  // Whatever comes back goes in as text: tags, attributes and scripts in it are escaped
+  const hostile = [
+    '<img src=x onerror="alert(1)">',
+    "</td><script>alert(2)</script>",
+    '굵게" onmouseover="alert(3)',
+    "줄 & <a href='https://evil.example/'>링크</a>",
+  ];
+  let next = 0;
+  const translated = replaceVisibleHtmlText(html, () => hostile[next++] ?? null);
+  assert.ok(translated.includes('&lt;img src=x onerror="alert(1)"&gt;</a>'));
+  assert.ok(translated.includes("<p>&lt;/td&gt;&lt;script&gt;alert(2)&lt;/script&gt; <b>"));
+  assert.ok(translated.includes("줄 &amp; &lt;a href='https://evil.example/'&gt;링크&lt;/a&gt;</p>"));
+  // The tags of the result are exactly the tags of the original
+  const tagsOf = (value: string) => value.match(/<[^>]*>/g);
+  assert.deepEqual(tagsOf(translated), tagsOf(html));
+
+  // The translated body goes through the same preparation as an original one
+  const colors = {
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    surface0: "#ffffff",
+    border: "#dddddd",
+    accent: "#0066cc",
+  };
+  const prepared = prepareEmailHtmlDocument(translated, colors, {
+    showImages: false,
+    allowInlineImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+  });
+  assert.equal(prepared.hasRemoteImages, true);
+  assert.ok(!prepared.html.includes("https://cdn.example.org/hero.png"));
+  assert.ok(!/<script>alert|<img src=x/.test(prepared.html));
+
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const source = await readFile(mailDetailPath, "utf8");
+  assert.ok(source.includes("const bodyHtml = shownTranslation?.html ?? message?.html;"));
+  assert.equal(source.match(/prepareEmailHtmlDocument\(/g)?.length, 1);
+  assert.ok(source.includes("return prepareEmailHtmlDocument(bodyHtml, theme.colors, {"));
+  assert.ok(!source.includes("TranslationPending"));
+  const serverSource = await readFile(
+    fileURLToPath(new URL("../server/agent-tools.ts", import.meta.url)),
+    "utf8",
+  );
+  assert.ok(!/claude-haiku|TRANSLATION_AGENT_PROVIDER/.test(serverSource));
 });

@@ -231,6 +231,10 @@ export const EmailSettings = defineSettings({
     aiPermissionMode: AiPermissionModeSchema.default("draft_only"),
     aiAllowBackgroundAgents: z.boolean().default(false),
     aiAllowedAccountIds: z.array(SafeAccountIdSchema).default([]),
+    /** `provider/model` for the hidden translation agent; empty means translation is not set up. */
+    translationModel: z.string().max(200).default(""),
+    /** Language to translate into, as the user names it; empty means the app language. */
+    translationLanguage: z.string().max(64).default(""),
   }),
 });
 
@@ -530,16 +534,22 @@ export const getEmailAttachmentItemRpc = defineRpc({
   output: z.object({ item: PluginAttachmentItemSchema }),
 });
 
-// A subscription, not an RPC: a translation outlasts the 30 s a plugin RPC may take.
-// It pushes one event with the translation, then closes; a failure closes it with an error.
-export const translateMessageSub = defineSubscription({
-  name: "email.messages.translate",
+// A translation outlasts the 30 s a plugin RPC may take, so starting one returns at once and the
+// outcome arrives as a "translation" event on `email.events`.
+export const startTranslationRpc = defineRpc({
+  name: "email.messages.translate.start",
   input: z.object({
     accountId: SafeAccountIdSchema,
     id: z.string().min(1),
     targetLanguage: z.string().min(1).max(64),
   }),
-  event: z.object({ translation: z.string(), truncated: z.boolean() }),
+  output: z.object({ ok: z.boolean() }),
+});
+
+export const cancelTranslationRpc = defineRpc({
+  name: "email.messages.translate.cancel",
+  input: z.object({ accountId: SafeAccountIdSchema, id: z.string().min(1) }),
+  output: z.object({ ok: z.boolean() }),
 });
 
 export const emailAttachmentSource = defineAttachmentSource({
@@ -561,8 +571,19 @@ export const RemoteOpKindSchema = z.enum([
 export type RemoteOpKind = z.infer<typeof RemoteOpKindSchema>;
 
 export const EmailEventSchema = z.object({
-  type: z.enum(["updated", "syncStart", "syncEnd", "newMail", "remoteOpFailed"]),
+  type: z.enum(["updated", "syncStart", "syncEnd", "newMail", "remoteOpFailed", "translation"]),
   accountId: z.string().optional(),
+  messageId: z.string().optional(),
+  targetLanguage: z.string().optional(),
+  /** Set on a "translation" event that succeeded; a failed one carries `error` instead. */
+  translation: z
+    .object({
+      subject: z.string().nullable(),
+      html: z.string().nullable(),
+      text: z.string().nullable(),
+      truncated: z.boolean(),
+    })
+    .optional(),
   unreadCount: z.number().int().nonnegative().optional(),
   op: RemoteOpKindSchema.optional(),
   subject: z.string().optional(),

@@ -3,6 +3,7 @@ import { EmailAgentTools } from "./server/agent-tools";
 import { EmailService } from "./server/service";
 import {
   batchMessagesRpc,
+  cancelTranslationRpc,
   deleteAccountRpc,
   deleteMessageRpc,
   emailEventsSub,
@@ -21,9 +22,9 @@ import {
   saveDraftRpc,
   searchEmailAttachmentsRpc,
   sendEmailRpc,
+  startTranslationRpc,
   syncAccountsRpc,
   testAccountRpc,
-  translateMessageSub,
   updateMessageRpc,
 } from "./shared/contracts";
 
@@ -44,6 +45,7 @@ export default function contribute(server: PluginServerContext) {
         aiPermissionMode: state.values.aiPermissionMode,
         aiAllowBackgroundAgents: state.values.aiAllowBackgroundAgents,
         aiAllowedAccountIds: state.values.aiAllowedAccountIds,
+        translationModel: state.values.translationModel,
       });
     } else {
       agentTools.configure({ aiToolsEnabled: false });
@@ -131,16 +133,38 @@ export default function contribute(server: PluginServerContext) {
     item: await agentTools.getAttachmentItem(input.accountId, input.id),
   }));
 
-  server.handle(translateMessageSub, async (input, { paseo, push, signal }) => {
-    await push(
-      await agentTools.translateMessage(
-        paseo,
-        input.accountId,
-        input.id,
-        input.targetLanguage,
-        signal,
-      ),
-    );
+  // One running translation per message; its outcome goes out as an `email.events` event
+  const translations = new Map<string, AbortController>();
+  server.handle(startTranslationRpc, (input, { paseo }) => {
+    const key = `${input.accountId}:${input.id}`;
+    if (translations.has(key)) return { ok: true };
+    const controller = new AbortController();
+    translations.set(key, controller);
+    const outcome = { accountId: input.accountId, messageId: input.id };
+    void agentTools
+      .translateMessage(paseo, input.accountId, input.id, input.targetLanguage, controller.signal)
+      .then(
+        (translation) =>
+          service.emit({
+            type: "translation",
+            ...outcome,
+            targetLanguage: input.targetLanguage,
+            translation,
+          }),
+        (error: unknown) =>
+          service.emit({
+            type: "translation",
+            ...outcome,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+      )
+      .finally(() => translations.delete(key));
+    return { ok: true };
+  });
+
+  server.handle(cancelTranslationRpc, (input) => {
+    translations.get(`${input.accountId}:${input.id}`)?.abort();
+    return { ok: true };
   });
 
   server.handle(emailEventsSub, (_input, context) => {
@@ -151,6 +175,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    for (const controller of translations.values()) controller.abort();
     stopAgentTools();
     stopSettings();
     service.dispose();
