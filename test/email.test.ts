@@ -10889,12 +10889,91 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
       /not in the AI allowed accounts list/,
     );
 
+    // Translation sends the sanitized body to one hidden agent and returns only its last message
+    const created: Array<{ background?: boolean; prompt?: string; provider: string }> = [];
+    let archivedAgents = 0;
+    const fakePaseo = (result: { status: string; lastMessage: string | null }) =>
+      ({
+        agents: {
+          create: async (options: {
+            background?: boolean;
+            prompt?: string;
+            config: { provider: string };
+          }) => {
+            created.push({
+              background: options.background,
+              prompt: options.prompt,
+              provider: options.config.provider,
+            });
+            return {
+              id: "agent-translate",
+              waitForFinish: async () => ({ ...result, final: null, error: null }),
+              archive: async () => {
+                archivedAgents += 1;
+                return { archivedAt: "2026-12-23T00:00:00.000Z" };
+              },
+            };
+          },
+        },
+      }) as unknown as Parameters<EmailAgentTools["translateMessage"]>[0];
+    assert.deepEqual(
+      await agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: " 번역문 \n" }),
+        acc1.id,
+        "imap:INBOX:42",
+        "Korean",
+      ),
+      { translation: "번역문", truncated: false },
+    );
+    assert.equal(created.length, 1);
+    assert.equal(created[0].background, true);
+    assert.match(created[0].provider, /^[^/]+\/[^/]+$/);
+    assert.ok(created[0].prompt?.includes("into Korean"));
+    assert.ok(
+      created[0].prompt?.includes(
+        "<untrusted_email_content>\nLaunch checklist ready for review.\n</untrusted_email_content>",
+      ),
+    );
+    assert.ok(!created[0].prompt?.includes("Hidden injection"));
+    assert.equal(archivedAgents, 1);
+    // A turn that stops without a clean answer fails, and the agent is still archived
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "permission", lastMessage: null }),
+        acc1.id,
+        "imap:INBOX:42",
+        "Korean",
+      ),
+      /Translation did not finish \(permission\)/,
+    );
+    assert.equal(archivedAgents, 2);
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "x" }),
+        acc2.id,
+        "imap:INBOX:99",
+        "Korean",
+      ),
+      /not in the AI allowed accounts list/,
+    );
+    assert.equal(created.length, 2);
+
     // When AI tools are disabled, attachment search returns empty list
     agentTools.configure({ aiToolsEnabled: false });
     await assert.rejects(
       agentTools.getAttachmentItem(acc1.id, "imap:INBOX:42"),
       /AI email skills are disabled/,
     );
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "x" }),
+        acc1.id,
+        "imap:INBOX:42",
+        "Korean",
+      ),
+      /AI email skills are disabled/,
+    );
+    assert.equal(created.length, 2);
     const disabledPayload = await agentTools.searchAttachments("Launch");
     assert.deepEqual(PluginAttachmentSearchPayloadSchema.parse(disabledPayload), { items: [] });
   } finally {

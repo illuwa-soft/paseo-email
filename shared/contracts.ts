@@ -530,6 +530,16 @@ export const getEmailAttachmentItemRpc = defineRpc({
   output: z.object({ item: PluginAttachmentItemSchema }),
 });
 
+export const translateMessageRpc = defineRpc({
+  name: "email.messages.translate",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string().min(1),
+    targetLanguage: z.string().min(1).max(64),
+  }),
+  output: z.object({ translation: z.string(), truncated: z.boolean() }),
+});
+
 export const emailAttachmentSource = defineAttachmentSource({
   id: "email-messages",
   title: "Email",

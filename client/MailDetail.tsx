@@ -17,6 +17,7 @@ import {
   getAttachmentRpc,
   getEmailAttachmentItemRpc,
   getMessageRawRpc,
+  translateMessageRpc,
   type AttachmentMeta,
   type MailFormat,
   type MessageDetail,
@@ -162,6 +163,8 @@ export interface MoveFolderOption {
   isCustom?: boolean;
 }
 
+// Prototype constant: the target language becomes a setting later.
+const TRANSLATION_TARGET_LANGUAGE = "Korean";
 const FORWARD_AGENT_LIMIT = 20;
 
 function ForwardAgentRow({
@@ -325,6 +328,7 @@ export function MailDetail({
   const getMessageRaw = useRpc(getMessageRawRpc);
   const exportMessage = useRpc(exportMessageRpc);
   const getEmailAttachmentItem = useRpc(getEmailAttachmentItemRpc);
+  const translateMessage = useRpc(translateMessageRpc);
   const paseo = usePaseo();
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
@@ -345,6 +349,11 @@ export function MailDetail({
   const [agentMenuMessageKey, setAgentMenuMessageKey] = useState<string | null>(null);
   const [agentBtnX, setAgentBtnX] = useState(0);
   const [forwardAgentId, setForwardAgentId] = useState<string | null>(null);
+  const [translationState, setTranslationState] = useState<{
+    messageKey: string;
+    translation: string;
+    truncated: boolean;
+  } | null>(null);
   const [privacyModalState, setPrivacyModalState] = useState<{
     messageKey: string;
     initialSection?: PrivacySectionKey;
@@ -634,6 +643,23 @@ export function MailDetail({
       toast.error(err instanceof Error ? err.message : String(err));
     },
   });
+
+  const translateMutation = useMutation({
+    mutationFn: async (input: { accountId: string; id: string }) => ({
+      messageKey: `${input.accountId}:${input.id}`,
+      ...(await translateMessage({ ...input, targetLanguage: TRANSLATION_TARGET_LANGUAGE })),
+    }),
+    onSuccess: setTranslationState,
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+  const translatingThisMessage =
+    translateMutation.isPending &&
+    messageKey !== null &&
+    `${translateMutation.variables.accountId}:${translateMutation.variables.id}` === messageKey;
+  const translation =
+    messageKey !== null && translationState?.messageKey === messageKey ? translationState : null;
 
   const createForwardAgentMutation = useMutation({
     mutationFn: async (input: { workspaceId: string; provider: string; title: string }) =>
@@ -1161,6 +1187,18 @@ export function MailDetail({
                       </View>
                     )}
                   </View>
+                )}
+                {canForwardToAgent && (
+                  <HeaderActionButton
+                    icon="Languages"
+                    label={t("mail.translate")}
+                    showLabel={showActionLabels}
+                    disabled={translateMutation.isPending}
+                    theme={theme}
+                    onPress={() =>
+                      translateMutation.mutate({ accountId: message.accountId, id: message.id })
+                    }
+                  />
                 )}
               </>
             )}
@@ -1930,6 +1968,34 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
+        {translatingThisMessage ? (
+          <Text
+            style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, marginBottom: 12 }}
+          >
+            {t("mail.translating")}
+          </Text>
+        ) : translation ? (
+          <View
+            style={{
+              marginBottom: 16,
+              padding: 12,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              gap: 8,
+            }}
+          >
+            <Text selectable style={{ color: theme.colors.foreground, fontSize: fontSizeSm + 1 }}>
+              {translation.translation}
+            </Text>
+            {translation.truncated ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                {t("mail.translationTruncated")}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
         {effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
             key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}`}
