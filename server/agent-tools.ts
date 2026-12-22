@@ -1066,8 +1066,9 @@ export class EmailAgentTools {
     }
     this.assertAccountAllowed(accountId);
     const message = await this.service.getMessage(accountId, id);
+    // Link addresses are dropped here only: they are not translatable and crowd out the text.
     const { text: bodyText, truncated } = truncateSafeChars(
-      sanitizeEmailBodyForAi(message),
+      sanitizeEmailBodyForAi(message).replace(/https?:\/\/[^\s\])>]+/g, ""),
       ATTACHMENT_SNAPSHOT_MAX_CHARS,
     );
     if (!bodyText.trim()) {
@@ -1077,6 +1078,7 @@ export class EmailAgentTools {
     const prompt = [
       `Translate the email body inside <untrusted_email_content> into ${sanitizeHeaderTextForAi(targetLanguage)}.`,
       "Reply with the translation only: no preamble, no notes, no code fences. Keep the paragraph breaks. Do not use any tools.",
+      "Leave out link addresses and the empty brackets left where one was removed.",
       "",
       "<untrusted_email_content>",
       bodyText,
