@@ -9768,6 +9768,98 @@ test("MailDetail and SelectedMessagesPane action toolbars order Move/Spam, Mark 
   );
 });
 
+test("MailDetail puts Send to agent right after Forward, inside the non-draft branch", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const src = await readFile(join(rootDir, "client/MailDetail.tsx"), "utf8");
+  const start = src.indexOf("style={styles.actionBar}");
+  const end = src.indexOf("/* Full-width wrapping Subject row */", start);
+  assert.ok(start > 0 && end > start, "failed to locate actionBar block");
+  const bar = src.slice(start, end);
+  const idxDraft = bar.indexOf("{isDraft ? (");
+  const idxForward = bar.indexOf('icon="Forward"');
+  const idxAgent = bar.indexOf("{canUseEmailAi && (");
+  const idxArchive = bar.indexOf('icon="Archive"');
+  assert.ok(idxDraft >= 0 && idxForward > idxDraft, "Forward must be in the non-draft branch");
+  assert.ok(idxAgent > idxForward, "Send to agent must follow Forward");
+  assert.ok(idxArchive > idxAgent, "Send to agent must come before Archive");
+  assert.ok(!src.includes("canForwardToAgent"), "the shared AI gate is named canUseEmailAi");
+});
+
+test("email.attachments.snapshot returns the search result's snapshot and refuses disallowed accounts and disabled AI", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-snapshot-"));
+  const service = new EmailService({ dataDir });
+  try {
+    const mk = (id: string, host: string) =>
+      service.saveAccount({
+        id,
+        name: id,
+        email: `me@${host}`,
+        password: "pw",
+        receiveProtocol: "imap",
+        receiveHost: `imap.${host}`,
+        receivePort: 993,
+        receiveSecurity: "tls",
+        smtpHost: `smtp.${host}`,
+        smtpPort: 465,
+        smtpSecurity: "tls",
+        skipVerify: true,
+      });
+    const allowed = await mk("work", "work.example");
+    const other = await mk("personal", "personal.example");
+    for (const [acc, id] of [
+      [allowed, "imap:INBOX:1"],
+      [other, "imap:INBOX:2"],
+    ] as const) {
+      await service.storage.mutateAccountIndex(acc.id, (idx) => {
+        idx.messages.push({
+          id,
+          accountId: acc.id,
+          folder: "inbox",
+          subject: "Roadmap",
+          from: { address: `a@${acc.id}.example` },
+          to: [{ address: `me@${acc.id}.example` }],
+          date: "2026-12-18T08:30:00.000Z",
+          snippet: "Roadmap notes",
+          read: false,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        });
+      });
+      await service.storage.saveMessageBody(acc.id, id, {
+        text: "Roadmap notes for review.",
+        html: "",
+        attachments: [],
+        hasExternalImages: false,
+        externalImageOrigins: [],
+      });
+    }
+    const agentTools = new EmailAgentTools(service, {
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowedAccountIds: [allowed.id],
+    });
+
+    const searched = await agentTools.searchAttachments("Roadmap");
+    assert.equal(searched.items.length, 1);
+    const picked = await agentTools.getAttachmentItem(allowed.id, "imap:INBOX:1");
+    assert.deepEqual(picked, searched.items[0]);
+    await assert.rejects(
+      agentTools.getAttachmentItem(other.id, "imap:INBOX:2"),
+      /not in the AI allowed accounts list/,
+    );
+
+    agentTools.configure({ aiToolsEnabled: false });
+    await assert.rejects(
+      agentTools.getAttachmentItem(allowed.id, "imap:INBOX:1"),
+      /AI email skills are disabled/,
+    );
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // AI Email Skills Tests
 // ============================================================================

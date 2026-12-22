@@ -3933,7 +3933,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         moveOptions={detailMoveOptions}
         onMoveToFolder={handleMoveMessage}
         isSmtpOnlyAccount={detailAccount?.receiveProtocol === "none"}
-        canForwardToAgent={
+        canUseEmailAi={
           settings.status === "ready" &&
           settings.values.aiToolsEnabled &&
           detailMessage != null &&

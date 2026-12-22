@@ -303,7 +303,7 @@ interface MailDetailProps {
   ) => void;
   isSmtpOnlyAccount?: boolean;
   /** AI email skills are on and this message's account is allowed for agents. */
-  canForwardToAgent?: boolean;
+  canUseEmailAi?: boolean;
   /** This message's translation into the current target language, if one is running or done. */
   translation?: MessageTranslation | null;
   onTranslate?: (message: MessageDetail) => void;
@@ -337,7 +337,7 @@ export function MailDetail({
   moveOptions,
   onMoveToFolder,
   isSmtpOnlyAccount = false,
-  canForwardToAgent = false,
+  canUseEmailAi = false,
   translation = null,
   onTranslate,
   onCancelTranslation,
@@ -421,7 +421,7 @@ export function MailDetail({
   const moveMenuOpen =
     hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey;
   const agentMenuOpen =
-    canForwardToAgent && messageKey !== null && agentMenuMessageKey === messageKey;
+    canUseEmailAi && messageKey !== null && agentMenuMessageKey === messageKey;
   const anyActionMenuOpen = moveMenuOpen || agentMenuOpen;
   const forwardAgents = useAgents({
     where: (agent) => !agent.background && agent.status !== "closed",
@@ -1122,7 +1122,7 @@ export function MailDetail({
                   theme={theme}
                   onPress={() => onForward(message)}
                 />
-                {canForwardToAgent && (
+                {canUseEmailAi && (
                   <View
                     onLayout={(e) => setAgentBtnX(e.nativeEvent.layout.x)}
                     style={styles.exportWrap}
@@ -1200,7 +1200,7 @@ export function MailDetail({
                     )}
                   </View>
                 )}
-                {canForwardToAgent && (
+                {canUseEmailAi && (
                   <HeaderActionButton
                     icon={
                       translation?.status === "pending"
