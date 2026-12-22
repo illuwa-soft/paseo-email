@@ -3,6 +3,7 @@ import {
   useAgent,
   useAgents,
   useComposers,
+  usePaseo,
   useRpc,
   useWorkspace,
 } from "@getpaseo/plugin/client";
@@ -211,6 +212,50 @@ function ForwardAgentRow({
   );
 }
 
+/** Offers a new agent that copies the provider, model and workspace of the most recent one. */
+function ForwardNewAgentRow({
+  templateAgentId,
+  theme,
+  onPress,
+}: {
+  templateAgentId: string;
+  theme: PluginHostProps["theme"];
+  onPress: (target: { workspaceId: string; provider: string }) => void;
+}) {
+  const { t } = useEmailTranslation();
+  const template = useAgent(templateAgentId);
+  const workspaceName = useWorkspace(template?.workspaceId ?? "", (workspace) => workspace.name);
+  if (!template) return null;
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const provider = template.model ? `${template.provider}/${template.model}` : template.provider;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onPress({ workspaceId: template.workspaceId, provider })}
+      style={({ pressed }) => [
+        styles.exportMenuItem,
+        pressed && { backgroundColor: theme.colors.surface2 },
+      ]}
+    >
+      <Icon name="Plus" size={14} color={theme.colors.accent} />
+      <View style={styles.forwardAgentText}>
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.foreground }}
+        >
+          {t("mail.forwardToNewAgent")}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: fontSizeSm - 1, color: theme.colors.foregroundMuted }}
+        >
+          {workspaceName ? `${provider} · ${workspaceName}` : provider}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
 interface MailDetailProps {
   message: MessageDetail | null;
   loading: boolean;
@@ -280,6 +325,7 @@ export function MailDetail({
   const getMessageRaw = useRpc(getMessageRawRpc);
   const exportMessage = useRpc(exportMessageRpc);
   const getEmailAttachmentItem = useRpc(getEmailAttachmentItemRpc);
+  const paseo = usePaseo();
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
 
@@ -589,21 +635,34 @@ export function MailDetail({
     },
   });
 
-  // A picked agent resolves to its composer on the next render; attach there, once.
+  const createForwardAgentMutation = useMutation({
+    mutationFn: async (input: { workspaceId: string; provider: string; title: string }) =>
+      paseo.workspaces.ref(input.workspaceId).agents.create({
+        config: { provider: input.provider },
+        title: input.title,
+      }),
+    onSuccess: (agent) => setForwardAgentId(agent.id),
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  // A picked agent resolves to its composer on a later render (a new agent once the client
+  // learns of it); attach there, once.
+  const forwardToAgent = forwardToAgentMutation.mutate;
   useEffect(() => {
     if (!forwardAgentId) return;
+    if (!forwardComposer) {
+      const timer = setTimeout(() => {
+        setForwardAgentId(null);
+        toast.error(t("mail.forwardToAgentUnavailable"));
+      }, 10000);
+      return () => clearTimeout(timer);
+    }
     setForwardAgentId(null);
     if (!message) return;
-    if (!forwardComposer) {
-      toast.error(t("mail.forwardToAgentUnavailable"));
-      return;
-    }
-    forwardToAgentMutation.mutate({
-      accountId: message.accountId,
-      id: message.id,
-      composer: forwardComposer,
-    });
-  }, [forwardAgentId, forwardComposer, message, forwardToAgentMutation, toast, t]);
+    forwardToAgent({ accountId: message.accountId, id: message.id, composer: forwardComposer });
+  }, [forwardAgentId, forwardComposer, message, forwardToAgent, toast, t]);
 
   const printMutation = useMutation({
     mutationFn: async (input: {
@@ -1036,7 +1095,11 @@ export function MailDetail({
                       label={t("mail.forwardToAgent")}
                       showLabel={showActionLabels}
                       active={agentMenuOpen}
-                      disabled={forwardToAgentMutation.isPending}
+                      disabled={
+                        forwardToAgentMutation.isPending ||
+                        createForwardAgentMutation.isPending ||
+                        forwardAgentId !== null
+                      }
                       theme={theme}
                       onPress={handleToggleAgentMenu}
                     />
@@ -1065,6 +1128,23 @@ export function MailDetail({
                           </Text>
                         ) : (
                           <ScrollView style={styles.moveDropdownScroll}>
+                            <ForwardNewAgentRow
+                              templateAgentId={forwardAgents[0].id}
+                              theme={theme}
+                              onPress={(target) => {
+                                setAgentMenuMessageKey(null);
+                                createForwardAgentMutation.mutate({
+                                  ...target,
+                                  title: message.subject,
+                                });
+                              }}
+                            />
+                            <View
+                              style={[
+                                styles.exportMenuDivider,
+                                { backgroundColor: theme.colors.border },
+                              ]}
+                            />
                             {forwardAgents.map((agentRef) => (
                               <ForwardAgentRow
                                 key={agentRef.key}
