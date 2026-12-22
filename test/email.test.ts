@@ -10892,8 +10892,16 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
     // Translation sends the sanitized body to one hidden agent and returns only its last message
     const created: Array<{ background?: boolean; prompt?: string; provider: string }> = [];
     let archivedAgents = 0;
-    const fakePaseo = (result: { status: string; lastMessage: string | null }) =>
+    const archivedWorkspaces: string[] = [];
+    const live = new AbortController().signal;
+    const fakePaseo = (result: { status: string; lastMessage: string | null }, hang = false) =>
       ({
+        workspaces: {
+          archive: async (workspaceId: string) => {
+            archivedWorkspaces.push(workspaceId);
+            return { error: null };
+          },
+        },
         agents: {
           create: async (options: {
             background?: boolean;
@@ -10907,7 +10915,11 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
             });
             return {
               id: "agent-translate",
-              waitForFinish: async () => ({ ...result, final: null, error: null }),
+              workspaceId: "wks_translate",
+              waitForFinish: () =>
+                hang
+                  ? new Promise<never>(() => {})
+                  : Promise.resolve({ ...result, final: null, error: null }),
               archive: async () => {
                 archivedAgents += 1;
                 return { archivedAt: "2026-12-23T00:00:00.000Z" };
@@ -10922,6 +10934,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
         acc1.id,
         "imap:INBOX:42",
         "Korean",
+        live,
       ),
       { translation: "번역문", truncated: false },
     );
@@ -10943,20 +10956,36 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
         acc1.id,
         "imap:INBOX:42",
         "Korean",
+        live,
       ),
       /Translation did not finish \(permission\)/,
     );
     assert.equal(archivedAgents, 2);
+    assert.deepEqual(archivedWorkspaces, ["wks_translate", "wks_translate"]);
+    // Releasing the subscription stops the wait and archives the agent
+    const released = new AbortController();
+    const pending = agentTools.translateMessage(
+      fakePaseo({ status: "idle", lastMessage: "x" }, true),
+      acc1.id,
+      "imap:INBOX:42",
+      "Korean",
+      released.signal,
+    );
+    while (created.length < 3) await new Promise((resolve) => setImmediate(resolve));
+    released.abort();
+    await assert.rejects(pending, /Translation was cancelled/);
+    assert.equal(archivedAgents, 3);
     await assert.rejects(
       agentTools.translateMessage(
         fakePaseo({ status: "idle", lastMessage: "x" }),
         acc2.id,
         "imap:INBOX:99",
         "Korean",
+        live,
       ),
       /not in the AI allowed accounts list/,
     );
-    assert.equal(created.length, 2);
+    assert.equal(created.length, 3);
 
     // When AI tools are disabled, attachment search returns empty list
     agentTools.configure({ aiToolsEnabled: false });
@@ -10970,10 +10999,11 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
         acc1.id,
         "imap:INBOX:42",
         "Korean",
+        live,
       ),
       /AI email skills are disabled/,
     );
-    assert.equal(created.length, 2);
+    assert.equal(created.length, 3);
     const disabledPayload = await agentTools.searchAttachments("Launch");
     assert.deepEqual(PluginAttachmentSearchPayloadSchema.parse(disabledPayload), { items: [] });
   } finally {

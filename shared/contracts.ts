@@ -530,14 +530,16 @@ export const getEmailAttachmentItemRpc = defineRpc({
   output: z.object({ item: PluginAttachmentItemSchema }),
 });
 
-export const translateMessageRpc = defineRpc({
+// A subscription, not an RPC: a translation outlasts the 30 s a plugin RPC may take.
+// It pushes one event with the translation, then closes; a failure closes it with an error.
+export const translateMessageSub = defineSubscription({
   name: "email.messages.translate",
   input: z.object({
     accountId: SafeAccountIdSchema,
     id: z.string().min(1),
     targetLanguage: z.string().min(1).max(64),
   }),
-  output: z.object({ translation: z.string(), truncated: z.boolean() }),
+  event: z.object({ translation: z.string(), truncated: z.boolean() }),
 });
 
 export const emailAttachmentSource = defineAttachmentSource({

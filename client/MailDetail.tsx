@@ -5,6 +5,7 @@ import {
   useComposers,
   usePaseo,
   useRpc,
+  useSubscription,
   useWorkspace,
 } from "@getpaseo/plugin/client";
 import { copyText, HtmlFrame, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
@@ -17,7 +18,7 @@ import {
   getAttachmentRpc,
   getEmailAttachmentItemRpc,
   getMessageRawRpc,
-  translateMessageRpc,
+  translateMessageSub,
   type AttachmentMeta,
   type MailFormat,
   type MessageDetail,
@@ -165,6 +166,41 @@ export interface MoveFolderOption {
 
 // Prototype constant: the target language becomes a setting later.
 const TRANSLATION_TARGET_LANGUAGE = "Korean";
+
+/**
+ * Shown while one translation runs. Mounting it starts the request and unmounting cancels it,
+ * because the request is a subscription: a plugin RPC would be cut off after 30 s.
+ */
+function TranslationPending({
+  accountId,
+  id,
+  style,
+  onDone,
+  onFailed,
+}: {
+  accountId: string;
+  id: string;
+  style: { color: string; fontSize: number; marginBottom: number };
+  onDone: (result: { translation: string; truncated: boolean }) => void;
+  onFailed: () => void;
+}) {
+  const { t } = useEmailTranslation();
+  const [received, setReceived] = useState(false);
+  const { status } = useSubscription(
+    translateMessageSub,
+    { accountId, id, targetLanguage: TRANSLATION_TARGET_LANGUAGE },
+    (result) => {
+      setReceived(true);
+      onDone(result);
+    },
+  );
+  const ended = !received && (status === "error" || status === "closed");
+  useEffect(() => {
+    if (ended) onFailed();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- report the end of this request once
+  }, [ended]);
+  return <Text style={style}>{t("mail.translating")}</Text>;
+}
 const FORWARD_AGENT_LIMIT = 20;
 
 function ForwardAgentRow({
@@ -328,7 +364,6 @@ export function MailDetail({
   const getMessageRaw = useRpc(getMessageRawRpc);
   const exportMessage = useRpc(exportMessageRpc);
   const getEmailAttachmentItem = useRpc(getEmailAttachmentItemRpc);
-  const translateMessage = useRpc(translateMessageRpc);
   const paseo = usePaseo();
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
@@ -349,6 +384,11 @@ export function MailDetail({
   const [agentMenuMessageKey, setAgentMenuMessageKey] = useState<string | null>(null);
   const [agentBtnX, setAgentBtnX] = useState(0);
   const [forwardAgentId, setForwardAgentId] = useState<string | null>(null);
+  const [translationRequest, setTranslationRequest] = useState<{
+    messageKey: string;
+    accountId: string;
+    id: string;
+  } | null>(null);
   const [translationState, setTranslationState] = useState<{
     messageKey: string;
     translation: string;
@@ -644,20 +684,12 @@ export function MailDetail({
     },
   });
 
-  const translateMutation = useMutation({
-    mutationFn: async (input: { accountId: string; id: string }) => ({
-      messageKey: `${input.accountId}:${input.id}`,
-      ...(await translateMessage({ ...input, targetLanguage: TRANSLATION_TARGET_LANGUAGE })),
-    }),
-    onSuccess: setTranslationState,
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
+  // Leaving a message cancels its running translation instead of restarting it on return.
+  useEffect(() => {
+    setTranslationRequest(null);
+  }, [messageKey]);
   const translatingThisMessage =
-    translateMutation.isPending &&
-    messageKey !== null &&
-    `${translateMutation.variables.accountId}:${translateMutation.variables.id}` === messageKey;
+    messageKey !== null && translationRequest?.messageKey === messageKey;
   const translation =
     messageKey !== null && translationState?.messageKey === messageKey ? translationState : null;
 
@@ -1193,10 +1225,14 @@ export function MailDetail({
                     icon="Languages"
                     label={t("mail.translate")}
                     showLabel={showActionLabels}
-                    disabled={translateMutation.isPending}
+                    disabled={translatingThisMessage}
                     theme={theme}
                     onPress={() =>
-                      translateMutation.mutate({ accountId: message.accountId, id: message.id })
+                      setTranslationRequest({
+                        messageKey: `${message.accountId}:${message.id}`,
+                        accountId: message.accountId,
+                        id: message.id,
+                      })
                     }
                   />
                 )}
@@ -1968,12 +2004,20 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {translatingThisMessage ? (
-          <Text
+        {translatingThisMessage && translationRequest ? (
+          <TranslationPending
+            accountId={translationRequest.accountId}
+            id={translationRequest.id}
             style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, marginBottom: 12 }}
-          >
-            {t("mail.translating")}
-          </Text>
+            onDone={(result) => {
+              setTranslationState({ messageKey: translationRequest.messageKey, ...result });
+              setTranslationRequest(null);
+            }}
+            onFailed={() => {
+              setTranslationRequest(null);
+              toast.error(t("mail.translationFailed"));
+            }}
+          />
         ) : translation ? (
           <View
             style={{

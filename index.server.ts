@@ -23,7 +23,7 @@ import {
   sendEmailRpc,
   syncAccountsRpc,
   testAccountRpc,
-  translateMessageRpc,
+  translateMessageSub,
   updateMessageRpc,
 } from "./shared/contracts";
 
@@ -131,9 +131,17 @@ export default function contribute(server: PluginServerContext) {
     item: await agentTools.getAttachmentItem(input.accountId, input.id),
   }));
 
-  server.handle(translateMessageRpc, async (input, { paseo }) =>
-    agentTools.translateMessage(paseo, input.accountId, input.id, input.targetLanguage),
-  );
+  server.handle(translateMessageSub, async (input, { paseo, push, signal }) => {
+    await push(
+      await agentTools.translateMessage(
+        paseo,
+        input.accountId,
+        input.id,
+        input.targetLanguage,
+        signal,
+      ),
+    );
+  });
 
   server.handle(emailEventsSub, (_input, context) => {
     const unsubscribe = service.subscribe((event) => {
