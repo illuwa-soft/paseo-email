@@ -163,17 +163,20 @@ export interface MoveFolderOption {
   isCustom?: boolean;
 }
 
-/** One message's translation: running, or finished with the parts that replace the original. */
-export type MessageTranslation =
-  | { status: "pending" }
-  | {
-      status: "done";
-      language: string;
-      subject: string | null;
-      html: string | null;
-      text: string | null;
-      truncated: boolean;
-    };
+/**
+ * One message's translation. While it is pending the parts fill in as chunks finish, and
+ * `revision` counts the results received so far.
+ */
+export interface MessageTranslation {
+  status: "pending" | "done";
+  language: string;
+  revision: number;
+  subject: string | null;
+  html: string | null;
+  text: string | null;
+  truncated: boolean;
+  failed: boolean;
+}
 
 const FORWARD_AGENT_LIMIT = 20;
 
@@ -366,9 +369,13 @@ export function MailDetail({
   const [agentBtnX, setAgentBtnX] = useState(0);
   const [forwardAgentId, setForwardAgentId] = useState<string | null>(null);
   const [originalShownMessageKey, setOriginalShownMessageKey] = useState<string | null>(null);
-  // The finished translation while it is the one on screen; the button switches back to the original
+  // The translation on screen, complete or filled in so far; the button switches back to the original
   const shownTranslation =
-    translation?.status === "done" && originalShownMessageKey !== messageKey ? translation : null;
+    translation &&
+    (translation.subject || translation.html || translation.text) &&
+    originalShownMessageKey !== messageKey
+      ? translation
+      : null;
   const bodyHtml = shownTranslation?.html ?? message?.html;
   const bodyText = shownTranslation?.text ?? message?.text;
   const [privacyModalState, setPrivacyModalState] = useState<{
@@ -1987,18 +1994,22 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {translation?.status === "pending" || shownTranslation?.truncated ? (
+        {translation?.status === "pending" ||
+        shownTranslation?.failed ||
+        shownTranslation?.truncated ? (
           <Text
             style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, marginBottom: 12 }}
           >
             {translation?.status === "pending"
               ? t("mail.translating")
-              : t("mail.translationTruncated")}
+              : shownTranslation?.failed
+                ? t("mail.translationPartFailed")
+                : t("mail.translationTruncated")}
           </Text>
         ) : null}
         {effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
-            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}-${shownTranslation ? "translated" : "original"}`}
+            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}-${shownTranslation ? `translated${shownTranslation.revision}` : "original"}`}
             html={htmlDocument}
             csp={
               allowImages && effectiveExternalImageOrigins.length > 0

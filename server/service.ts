@@ -135,7 +135,14 @@ export type EmailEvent = {
   accountId?: string;
   messageId?: string;
   targetLanguage?: string;
-  translation?: { subject: string | null; html: string | null; text: string | null; truncated: boolean };
+  translation?: {
+    subject: string | null;
+    html: string | null;
+    text: string | null;
+    truncated: boolean;
+    failed: boolean;
+    pending: boolean;
+  };
   unreadCount?: number;
   op?: RemoteOpKind;
   subject?: string;

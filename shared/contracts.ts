@@ -575,13 +575,18 @@ export const EmailEventSchema = z.object({
   accountId: z.string().optional(),
   messageId: z.string().optional(),
   targetLanguage: z.string().optional(),
-  /** Set on a "translation" event that succeeded; a failed one carries `error` instead. */
+  /**
+   * Set on a "translation" event that carries a result; a failed one carries `error` instead.
+   * `pending` marks a partial result: more events follow until one comes without it.
+   */
   translation: z
     .object({
       subject: z.string().nullable(),
       html: z.string().nullable(),
       text: z.string().nullable(),
       truncated: z.boolean(),
+      failed: z.boolean(),
+      pending: z.boolean(),
     })
     .optional(),
   unreadCount: z.number().int().nonnegative().optional(),

@@ -19,6 +19,7 @@ import contributeServer from "../index.server";
 import {
   EmailAgentTools,
   buildEmailPrivacySummary,
+  chunkTranslationPieces,
   isPathInsideDir,
   replaceVisibleHtmlText,
   resolveSafePathWithinBase,
@@ -10963,6 +10964,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
         html: '<div style="display:none">Hidden injection</div><p>검토할 &lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;목록&lt;/b&gt;</p>',
         text: null,
         truncated: false,
+        failed: false,
       },
     );
     assert.equal(created.length, 1);
@@ -11025,6 +11027,121 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
       /not in the AI allowed accounts list/,
     );
     assert.equal(created.length, 4);
+
+    // A long message is split into chunks, one hidden agent each, at most six at a time.
+    // Finished chunks are reported as they come; a failed chunk stays in the original.
+    const paragraph = (n: number) => `Paragraph ${n} ${"word ".repeat(99)}`.trim();
+    await service.storage.mutateAccountIndex(acc1.id, (idx) => {
+      idx.messages.push({
+        id: "imap:INBOX:43",
+        accountId: acc1.id,
+        folder: "inbox",
+        subject: "Long letter",
+        from: { name: "PM", address: "pm@work.example" },
+        to: [{ address: "me@work.example" }],
+        date: "2026-12-18T08:40:00.000Z",
+        snippet: "Long",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+    await service.storage.saveMessageBody(acc1.id, "imap:INBOX:43", {
+      text: "",
+      html: Array.from({ length: 90 }, (_, n) => `<p>${paragraph(n + 1)}</p>`).join(""),
+      attachments: [],
+      hasExternalImages: false,
+      externalImageOrigins: [],
+    });
+    let running = 0;
+    let mostRunning = 0;
+    let chunkAgentsArchived = 0;
+    const chunkPrompts: string[] = [];
+    const chunkPaseo = (hang = false) =>
+      ({
+        workspaces: { archive: async () => ({ error: null }) },
+        agents: {
+          create: async (options: { prompt: string }) => {
+            chunkPrompts.push(options.prompt);
+            running += 1;
+            mostRunning = Math.max(mostRunning, running);
+            const numbers = [...options.prompt.matchAll(/^\[\[(\d+)\]\]/gm)].map((m) => m[1]);
+            return {
+              id: `agent-chunk-${chunkPrompts.length}`,
+              workspaceId: `wks_chunk_${chunkPrompts.length}`,
+              waitForFinish: async () => {
+                if (hang) await new Promise<never>(() => {});
+                await new Promise((resolve) => setImmediate(resolve));
+                // The chunk that holds piece 20 ends in a permission request and fails
+                return numbers.includes("20")
+                  ? { status: "permission", lastMessage: null }
+                  : {
+                      status: "idle",
+                      lastMessage: numbers.map((n) => `[[${n}]] 번역 ${n} <b>x</b>`).join("\n"),
+                    };
+              },
+              archive: async () => {
+                running -= 1;
+                chunkAgentsArchived += 1;
+                return {};
+              },
+            };
+          },
+        },
+      }) as unknown as Parameters<EmailAgentTools["translateMessage"]>[0];
+    const partials: Array<{ subject: string | null; html: string | null }> = [];
+    const long = await agentTools.translateMessage(
+      chunkPaseo(),
+      acc1.id,
+      "imap:INBOX:43",
+      "ko",
+      live,
+      (partial) => partials.push(partial),
+    );
+    // 90 paragraphs of about 500 characters: more chunks than agents allowed at once
+    assert.equal(chunkPrompts.length, 8);
+    assert.equal(mostRunning, 6);
+    assert.equal(chunkAgentsArchived, 8);
+    // Every piece went out exactly once, the subject with the first chunk
+    const sentNumbers = chunkPrompts.flatMap((prompt) =>
+      [...prompt.matchAll(/^\[\[(\d+)\]\]/gm)].map((m) => Number(m[1])),
+    );
+    assert.deepEqual(
+      sentNumbers.toSorted((a, b) => a - b),
+      Array.from({ length: 91 }, (_, n) => n),
+    );
+    assert.ok(chunkPrompts.some((prompt) => prompt.includes("[[0]] Long letter\n[[1]] Paragraph 1 ")));
+    // The failed chunk keeps its original text, everything else is translated and escaped
+    assert.equal(long.failed, true);
+    assert.equal(long.truncated, false);
+    assert.equal(long.subject, "번역 0 <b>x</b>");
+    assert.ok(long.html?.startsWith("<p>번역 1 &lt;b&gt;x&lt;/b&gt;</p><p>번역 2 "));
+    assert.ok(long.html?.includes(`<p>${paragraph(20)}</p>`));
+    assert.ok(long.html?.endsWith("<p>번역 90 &lt;b&gt;x&lt;/b&gt;</p>"));
+    assert.equal(long.html?.match(/<p>/g)?.length, 90);
+    // Each chunk but the last one to finish reported the message as translated so far
+    assert.equal(partials.length, 6);
+    assert.ok(partials.every((partial) => partial.html?.match(/<p>/g)?.length === 90));
+    assert.ok(
+      (partials[0].html?.match(/번역/g)?.length ?? 0) < (long.html?.match(/번역/g)?.length ?? 0),
+    );
+    // Cancelling stops every running chunk, starts none of the waiting ones, and archives all
+    const cancelAll = new AbortController();
+    const before = chunkPrompts.length;
+    const cancelled = agentTools.translateMessage(
+      chunkPaseo(true),
+      acc1.id,
+      "imap:INBOX:43",
+      "ko",
+      cancelAll.signal,
+    );
+    while (chunkPrompts.length < before + 6) await new Promise((resolve) => setImmediate(resolve));
+    cancelAll.abort();
+    await assert.rejects(cancelled, /Translation was cancelled/);
+    assert.equal(chunkPrompts.length, before + 6);
+    assert.equal(chunkAgentsArchived, 8 + 6);
+    assert.equal(running, 0);
 
     // When AI tools are disabled, attachment search returns empty list
     agentTools.configure({ aiToolsEnabled: false });
@@ -13767,4 +13884,44 @@ test("a translated email keeps its markup and can only ever add text", async () 
     "utf8",
   );
   assert.ok(!/claude-haiku|TRANSLATION_AGENT_PROVIDER/.test(serverSource));
+});
+
+test("translation pieces are chunked between pieces and prefer block starts", () => {
+  const piece = (index: number, length: number, startsBlock = false) => ({
+    index,
+    text: "x".repeat(length),
+    startsBlock,
+  });
+  const sizes = (chunks: ReturnType<typeof chunkTranslationPieces>) =>
+    chunks.map((chunk) => chunk.map((entry) => entry.index));
+
+  // A short message is one chunk, whatever its blocks
+  assert.deepEqual(sizes(chunkTranslationPieces([piece(0, 20, true), piece(1, 900, true)])), [[0, 1]]);
+  assert.deepEqual(chunkTranslationPieces([]), []);
+  // A full chunk (3,000 here) ends at the next block start, or before a piece that would take
+  // it more than a quarter over
+  assert.deepEqual(
+    sizes(
+      chunkTranslationPieces([
+        piece(0, 10, true),
+        piece(1, 2_995, true),
+        piece(2, 300),
+        piece(3, 300, true),
+        piece(4, 3_100),
+        piece(5, 700),
+        piece(6, 100, true),
+      ]),
+    ),
+    [
+      [0, 1, 2],
+      [3, 4],
+      [5, 6],
+    ],
+  );
+  // 34,000 characters, the largest cached message, fit one round of six chunks
+  const largest = Array.from({ length: 340 }, (_, n) => piece(n, 100, n % 5 === 0));
+  const chunks = chunkTranslationPieces(largest);
+  assert.equal(chunks.length, 6);
+  assert.deepEqual(chunks.flat(), largest);
+  assert.ok(chunks.every((chunk) => chunk[0].startsBlock));
 });

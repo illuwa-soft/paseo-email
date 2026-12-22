@@ -182,11 +182,19 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const [translations, setTranslations] = useState<Record<string, MessageTranslation>>(() =>
     Object.fromEntries(translationMemory),
   );
-  const setTranslation = (key: string, next: MessageTranslation | null) => {
-    if (next?.status === "done") translationMemory.set(key, next);
+  // `started` is the empty entry of a new translation. A partial result only updates an entry
+  // that is still there, so one that arrives after a cancel does not bring it back.
+  const setTranslation = (
+    key: string,
+    next: Omit<MessageTranslation, "revision"> | null,
+    started = false,
+  ) => {
     setTranslations((prev) => {
-      const { [key]: _removed, ...rest } = prev;
-      return next ? { ...rest, [key]: next } : rest;
+      const { [key]: current, ...rest } = prev;
+      if (!next || (next.status === "pending" && !started && !current)) return rest;
+      const entry = { ...next, revision: (current?.revision ?? 0) + 1 };
+      if (entry.status === "done") translationMemory.set(key, entry);
+      return { ...rest, [key]: entry };
     });
   };
   const autoLoadImages =
@@ -666,10 +674,11 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       if (!event.accountId || !event.messageId) return;
       const key = `${event.accountId}:${event.messageId}`;
       if (event.translation) {
+        const { pending, ...parts } = event.translation;
         setTranslation(key, {
-          status: "done",
+          status: pending ? "pending" : "done",
           language: event.targetLanguage ?? "",
-          ...event.translation,
+          ...parts,
         });
       } else {
         setTranslation(key, null);
@@ -3945,7 +3954,19 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             return;
           }
           const key = `${msg.accountId}:${msg.id}`;
-          setTranslation(key, { status: "pending" });
+          setTranslation(
+            key,
+            {
+              status: "pending",
+              language: translationLanguage,
+              subject: null,
+              html: null,
+              text: null,
+              truncated: false,
+              failed: false,
+            },
+            true,
+          );
           startTranslation({
             accountId: msg.accountId,
             id: msg.id,

@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { EmailAgentTools } from "./server/agent-tools";
+import { EmailAgentTools, type MessageTranslationResult } from "./server/agent-tools";
 import { EmailService } from "./server/service";
 import {
   batchMessagesRpc,
@@ -141,16 +141,24 @@ export default function contribute(server: PluginServerContext) {
     const controller = new AbortController();
     translations.set(key, controller);
     const outcome = { accountId: input.accountId, messageId: input.id };
+    const emitResult = (result: MessageTranslationResult, pending: boolean) =>
+      service.emit({
+        type: "translation",
+        ...outcome,
+        targetLanguage: input.targetLanguage,
+        translation: { ...result, pending },
+      });
     void agentTools
-      .translateMessage(paseo, input.accountId, input.id, input.targetLanguage, controller.signal)
+      .translateMessage(
+        paseo,
+        input.accountId,
+        input.id,
+        input.targetLanguage,
+        controller.signal,
+        (partial) => emitResult(partial, true),
+      )
       .then(
-        (translation) =>
-          service.emit({
-            type: "translation",
-            ...outcome,
-            targetLanguage: input.targetLanguage,
-            translation,
-          }),
+        (result) => emitResult(result, false),
         (error: unknown) =>
           service.emit({
             type: "translation",
