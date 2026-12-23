@@ -150,6 +150,7 @@ export type EmailEvent = {
   targetFolder?: StoredFolder;
   targetMailbox?: string;
   error?: string;
+  cancelled?: boolean;
 };
 
 type EventListener = (event: EmailEvent) => void;

@@ -133,21 +133,28 @@ export default function contribute(server: PluginServerContext) {
     item: await agentTools.getAttachmentItem(input.accountId, input.id),
   }));
 
-  // One running translation per message; its outcome goes out as an `email.events` event
-  const translations = new Map<string, AbortController>();
+  // One running translation per message and target language; its outcome goes out as an
+  // `email.events` event. A cancelled one leaves the map at once, so a new start is not ignored.
+  const translations = new Map<
+    string,
+    { accountId: string; id: string; controller: AbortController }
+  >();
   server.handle(startTranslationRpc, (input, { paseo }) => {
-    const key = `${input.accountId}:${input.id}`;
+    const key = JSON.stringify([input.accountId, input.id, input.targetLanguage]);
     if (translations.has(key)) return { ok: true };
     const controller = new AbortController();
-    translations.set(key, controller);
+    translations.set(key, { accountId: input.accountId, id: input.id, controller });
     const outcome = { accountId: input.accountId, messageId: input.id };
-    const emitResult = (result: MessageTranslationResult, pending: boolean) =>
+    // A cancelled job says nothing more, so it cannot touch what a new start put in its place
+    const emitResult = (result: MessageTranslationResult, pending: boolean) => {
+      if (controller.signal.aborted) return;
       service.emit({
         type: "translation",
         ...outcome,
         targetLanguage: input.targetLanguage,
         translation: { ...result, pending },
       });
+    };
     void agentTools
       .translateMessage(
         paseo,
@@ -163,15 +170,24 @@ export default function contribute(server: PluginServerContext) {
           service.emit({
             type: "translation",
             ...outcome,
-            error: error instanceof Error ? error.message : String(error),
+            targetLanguage: input.targetLanguage,
+            ...(controller.signal.aborted
+              ? { cancelled: true }
+              : { error: error instanceof Error ? error.message : String(error) }),
           }),
       )
-      .finally(() => translations.delete(key));
+      .finally(() => {
+        if (translations.get(key)?.controller === controller) translations.delete(key);
+      });
     return { ok: true };
   });
 
   server.handle(cancelTranslationRpc, (input) => {
-    translations.get(`${input.accountId}:${input.id}`)?.abort();
+    for (const [key, entry] of translations) {
+      if (entry.accountId !== input.accountId || entry.id !== input.id) continue;
+      translations.delete(key);
+      entry.controller.abort();
+    }
     return { ok: true };
   });
 
@@ -183,7 +199,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
-    for (const controller of translations.values()) controller.abort();
+    for (const { controller } of translations.values()) controller.abort();
     stopAgentTools();
     stopSettings();
     service.dispose();

@@ -596,6 +596,8 @@ export const EmailEventSchema = z.object({
   targetFolder: StoredFolderSchema.optional(),
   targetMailbox: z.string().optional(),
   error: z.string().optional(),
+  /** A "translation" event of a translation that was cancelled; it carries no result or error. */
+  cancelled: z.boolean().optional(),
 });
 export type EmailSubscriptionEvent = z.infer<typeof EmailEventSchema>;
 

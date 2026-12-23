@@ -65,6 +65,8 @@ const ATTACHMENT_SNAPSHOT_MAX_CHARS = 6_000;
 // four. So a message is split into
 // chunks that run side by side: six cover the largest cached message (34,000 characters) in one
 // round. Text past TRANSLATION_MAX_CHARS, two rounds of full chunks, stays untranslated.
+/** Marks the hidden translation agents, which get no email tools: translating needs none. */
+const TRANSLATION_AGENT_LABEL = "paseo-email.translation";
 const TRANSLATION_MAX_AGENTS = 6;
 const TRANSLATION_CHUNK_MIN_CHARS = 3_000;
 const TRANSLATION_CHUNK_MAX_CHARS = 6_000;
@@ -468,20 +470,21 @@ export interface TranslationPiece {
 
 /**
  * The permission mode of the hidden translation agent. Mode ids differ per provider, so the
- * provider's own list decides: never an unattended or dangerous mode, since the agent reads
- * untrusted email text, and the "safe" one when there is one (Claude's "Always Ask"), else the
- * first of the rest. A provider without modes gets none. Throws when every mode is unattended.
+ * provider's own list decides. The agent reads untrusted email text, so only a mode the list
+ * shows to ask first is taken: the "safe" tier (Claude's "Always Ask"), else one that is
+ * explicitly not dangerous and explicitly not unattended. A list that does not say, or is empty,
+ * is refused rather than guessed: a provider that cannot show its modes cannot be told to ask.
  */
 export async function translationModeId(
   paseo: PluginHandlerContext["paseo"],
   model: string,
-): Promise<string | undefined> {
+): Promise<string> {
   const provider = model.slice(0, model.indexOf("/"));
   const { modes = [], error } = await paseo.providers.listModes(provider);
   if (error) throw new Error(`Cannot read the permission modes of ${provider}: ${error}`);
-  if (modes.length === 0) return undefined;
-  const attended = modes.filter((mode) => !mode.isUnattended && mode.colorTier !== "dangerous");
-  const chosen = attended.find((mode) => mode.colorTier === "safe") ?? attended[0];
+  const chosen =
+    modes.find((mode) => mode.colorTier === "safe" && !mode.isUnattended) ??
+    modes.find((mode) => mode.colorTier !== "dangerous" && mode.isUnattended === false);
   if (!chosen) throw new Error(`${provider} has no permission mode that asks before running tools.`);
   return chosen.id;
 }
@@ -1119,7 +1122,7 @@ export class EmailAgentTools {
       this.setReadyPromise(options.ready);
     }
     return server.addHook("agent.open.before", async ({ request }) => {
-      if (request.purpose === "history") return;
+      if (request.purpose === "history" || request.labels[TRANSLATION_AGENT_LABEL]) return;
       await this.ready;
 
       const effectiveMode = resolveEffectiveAiMode(this.config, request.background);
@@ -1305,7 +1308,7 @@ export class EmailAgentTools {
   private async translateChunk(
     paseo: PluginHandlerContext["paseo"],
     model: string,
-    modeId: string | undefined,
+    modeId: string,
     targetLanguage: string,
     chunk: readonly TranslationPiece[],
     signal: AbortSignal,
@@ -1341,6 +1344,7 @@ export class EmailAgentTools {
         background: true,
         cwd: tmpdir(),
         title: "Email translation",
+        labels: { [TRANSLATION_AGENT_LABEL]: "1" },
         config: { provider: model, modeId },
         prompt,
       });

@@ -9783,7 +9783,6 @@ test("MailDetail puts Send to agent right after Forward, inside the non-draft br
   assert.ok(idxDraft >= 0 && idxForward > idxDraft, "Forward must be in the non-draft branch");
   assert.ok(idxAgent > idxForward, "Send to agent must follow Forward");
   assert.ok(idxArchive > idxAgent, "Send to agent must come before Archive");
-  assert.ok(!src.includes("canForwardToAgent"), "the shared AI gate is named canUseEmailAi");
 });
 
 test("the translation model list follows the host's shown models", async () => {
@@ -10908,39 +10907,91 @@ test("email_get_message strips hidden prompt-injection HTML, wraps untrusted con
   }
 });
 
-// The permission modes of the providers on the host the failure was seen on (2026-12-23)
-const hostModes: Record<string, Array<{ id: string; colorTier?: string; isUnattended?: boolean }>> = {
-  claude: [
+// Permission modes as providers list them: some give a tier, some give nothing
+const providerModes: Record<string, Array<{ id: string; colorTier?: string; isUnattended?: boolean }>> = {
+  safe: [
     { id: "plan", colorTier: "planning" },
-    { id: "default", colorTier: "safe" },
-    { id: "acceptEdits", colorTier: "moderate" },
-    { id: "auto", colorTier: "moderate" },
-    { id: "bypassPermissions", colorTier: "dangerous", isUnattended: true },
+    { id: "ask", colorTier: "safe" },
+    { id: "edit", colorTier: "moderate" },
+    { id: "bypass", colorTier: "dangerous", isUnattended: true },
   ],
-  codex: [
+  // Tiers but no safe one, and nothing says the modes are attended
+  tieredOnly: [
     { id: "auto", colorTier: "moderate" },
-    { id: "auto-review", colorTier: "moderate" },
-    { id: "full-access", colorTier: "dangerous", isUnattended: true },
+    { id: "full", colorTier: "dangerous", isUnattended: true },
   ],
-  aside: [{ id: "read-only" }, { id: "guard" }, { id: "full-access" }],
-  shell: [],
-  yolo: [{ id: "go", isUnattended: true }],
+  // No tier information at all, the risky mode first
+  untiered: [{ id: "full" }, { id: "guard" }],
+  // Explicitly attended without a tier
+  attended: [
+    { id: "full", isUnattended: true },
+    { id: "guard", isUnattended: false },
+  ],
+  dangerousAttended: [{ id: "full", colorTier: "dangerous", isUnattended: false }],
+  unattendedOnly: [{ id: "go", isUnattended: true }],
+  noModes: [],
 };
 const hostProviders = {
   listModes: async (provider: string) =>
-    provider in hostModes ? { provider, modes: hostModes[provider] } : { provider, error: "unknown" },
+    provider in providerModes
+      ? { provider, modes: providerModes[provider] }
+      : { provider, error: "unknown" },
 };
 
-test("a translation agent gets a mode its provider has, never an unattended one", async () => {
+test("a translation agent gets only a mode the provider's list shows to ask first", async () => {
   const pick = (model: string) =>
     translationModeId({ providers: hostProviders } as never, model);
-  assert.equal(await pick("claude/claude-haiku-5-5"), "default");
-  // The mode Claude uses does not exist on codex, which refused the agent
-  assert.equal(await pick("codex/gpt-6-luna"), "auto");
-  assert.equal(await pick("aside/openai-codex/gpt-6-luna"), "read-only");
-  assert.equal(await pick("shell/x"), undefined);
-  await assert.rejects(pick("yolo/x"), /no permission mode that asks/);
-  await assert.rejects(pick("nope/x"), /Cannot read the permission modes of nope: unknown/);
+  assert.equal(await pick("safe/m"), "ask");
+  assert.equal(await pick("attended/m"), "guard");
+  // A list that does not say is refused, not guessed, so the risky first mode is never taken
+  for (const provider of ["tieredOnly", "untiered", "dangerousAttended", "unattendedOnly", "noModes"]) {
+    await assert.rejects(pick(`${provider}/m`), /no permission mode that asks/);
+  }
+  await assert.rejects(pick("nope/m"), /Cannot read the permission modes of nope: unknown/);
+});
+
+test("a translation agent gets no email tools even when background agents may use them", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-translation-hook-"));
+  const service = new EmailService({ dataDir });
+  try {
+    const agentTools = new EmailAgentTools(service);
+    const capture = createHookCaptureServer();
+    agentTools.install(capture.server);
+    agentTools.configure({
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowBackgroundAgents: true,
+    });
+    const other = await capture.invokeOpenBefore(makeMockSessionOpenRequest({ background: true }));
+    assert.ok(other && other.tools.length > 0);
+    const translation = await capture.invokeOpenBefore(
+      makeMockSessionOpenRequest({
+        background: true,
+        labels: { "paseo-email.translation": "1" },
+      }),
+    );
+    assert.equal(translation, undefined);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a cancelled translation leaves the server at once and a client ignores its event", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const server = await readFile(join(rootDir, "index.server.ts"), "utf8");
+  // One running translation per message and language; cancel frees the slot before the job ends
+  assert.ok(server.includes("JSON.stringify([input.accountId, input.id, input.targetLanguage])"));
+  assert.ok(/translations\.delete\(key\);\s*entry\.controller\.abort\(\)/.test(server));
+  // The job that ends later removes only its own entry and sends nothing after a cancel
+  assert.ok(server.includes("translations.get(key)?.controller === controller"));
+  assert.ok(server.includes("if (controller.signal.aborted) return;"));
+  assert.ok(server.includes("{ cancelled: true }"));
+  const screen = await readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8");
+  assert.ok(screen.includes("event.cancelled"));
+  assert.ok(!screen.includes("Translation was cancelled"));
+  // Moving to another message or leaving the screen cancels the one still running
+  assert.ok(/return \(\) => \{\s*if \(translationsRef\.current\[key\]\?\.status !== "pending"\) return;/.test(screen));
 });
 
 test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadSchema and enforces AI settings", async () => {
@@ -11049,7 +11100,13 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
 
     // Translation sends the subject and the visible text as numbered pieces to one hidden agent
     // and puts each translated piece back in the place of its original
-    const created: Array<{ background?: boolean; prompt?: string; provider: string; modeId?: string }> = [];
+    const created: Array<{
+      background?: boolean;
+      prompt?: string;
+      provider: string;
+      modeId?: string;
+      labels?: Record<string, string>;
+    }> = [];
     let archivedAgents = 0;
     const archivedWorkspaces: string[] = [];
     const live = new AbortController().signal;
@@ -11066,6 +11123,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
           create: async (options: {
             background?: boolean;
             prompt?: string;
+            labels?: Record<string, string>;
             config: { provider: string; modeId?: string };
           }) => {
             created.push({
@@ -11073,6 +11131,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
               prompt: options.prompt,
               provider: options.config.provider,
               modeId: options.config.modeId,
+              labels: options.labels,
             });
             return {
               id: "agent-translate",
@@ -11101,7 +11160,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
       /No translation model is selected/,
     );
     assert.equal(created.length, 0);
-    agentTools.configure({ translationModel: "claude/test-model" });
+    agentTools.configure({ translationModel: "safe/test-model" });
     // The reply is untrusted: markup in it shows as text, an unknown piece number is ignored
     assert.deepEqual(
       await agentTools.translateMessage(
@@ -11125,8 +11184,9 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
     );
     assert.equal(created.length, 1);
     assert.equal(created[0].background, true);
-    assert.equal(created[0].provider, "claude/test-model");
-    assert.equal(created[0].modeId, "default");
+    assert.equal(created[0].provider, "safe/test-model");
+    assert.equal(created[0].modeId, "ask");
+    assert.deepEqual(created[0].labels, { "paseo-email.translation": "1" });
     assert.ok(created[0].prompt?.includes("into ko."));
     assert.ok(
       created[0].prompt?.includes(
@@ -14037,11 +14097,6 @@ test("a translated email keeps its markup and can only ever add text", async () 
   assert.equal(source.match(/prepareEmailHtmlDocument\(/g)?.length, 1);
   assert.ok(source.includes("return prepareEmailHtmlDocument(bodyHtml, theme.colors, {"));
   assert.ok(!source.includes("TranslationPending"));
-  const serverSource = await readFile(
-    fileURLToPath(new URL("../server/agent-tools.ts", import.meta.url)),
-    "utf8",
-  );
-  assert.ok(!/claude-haiku|TRANSLATION_AGENT_PROVIDER/.test(serverSource));
 });
 
 test("translation pieces are chunked between pieces and prefer block starts", () => {

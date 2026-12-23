@@ -236,6 +236,22 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const [selectedMessageRef, setSelectedMessageRef] = useState<MessageRef | null>(null);
   const selectedMessageRefRef = useRef<MessageRef | null>(null);
   selectedMessageRefRef.current = selectedMessageRef;
+  // Moving to another message or leaving the screen cancels the translation still running
+  const translationsRef = useRef(translations);
+  translationsRef.current = translations;
+  const cancelTranslationRef = useRef(cancelTranslation);
+  cancelTranslationRef.current = cancelTranslation;
+  const openAccountId = selectedMessageRef?.accountId;
+  const openMessageId = selectedMessageRef?.id;
+  useEffect(() => {
+    if (!openAccountId || !openMessageId) return;
+    const key = `${openAccountId}:${openMessageId}`;
+    return () => {
+      if (translationsRef.current[key]?.status !== "pending") return;
+      setTranslation(key, null);
+      void cancelTranslationRef.current({ accountId: openAccountId, id: openMessageId }).catch(() => {});
+    };
+  }, [openAccountId, openMessageId]);
   const selectionNeighborsRef = useRef<SelectionNeighborSnapshot | null>(null);
   const inFlightDeleteKeysRef = useRef<Set<string>>(new Set());
   const recentlyRemovedKeysRef = useRef<Set<string>>(new Set());
@@ -671,7 +687,8 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const onEmailEventRef = useRef<(event: EmailSubscriptionEvent) => void>(() => {});
   onEmailEventRef.current = (event) => {
     if (event.type === "translation") {
-      if (!event.accountId || !event.messageId) return;
+      // A cancel already cleared the entry, and a new start may be in its place
+      if (!event.accountId || !event.messageId || event.cancelled) return;
       const key = `${event.accountId}:${event.messageId}`;
       if (event.translation) {
         const { pending, ...parts } = event.translation;
@@ -682,7 +699,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         });
       } else {
         setTranslation(key, null);
-        if (event.error !== "Translation was cancelled.") toast.error(t("mail.translationFailed"));
+        toast.error(t("mail.translationFailed"));
       }
       return;
     }
