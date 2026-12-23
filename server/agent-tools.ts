@@ -484,7 +484,9 @@ export async function translationModeId(
   if (error) throw new Error(`Cannot read the permission modes of ${provider}: ${error}`);
   const chosen =
     modes.find((mode) => mode.colorTier === "safe" && !mode.isUnattended) ??
-    modes.find((mode) => mode.colorTier !== "dangerous" && mode.isUnattended === false);
+    modes.find((mode) => mode.colorTier !== "dangerous" && mode.isUnattended === false) ??
+    // The host's own middle tier (a provider's default permissions), never a mode it leaves untiered
+    modes.find((mode) => mode.colorTier === "moderate" && !mode.isUnattended);
   if (!chosen) throw new Error(`${provider} has no permission mode that asks before running tools.`);
   return chosen.id;
 }

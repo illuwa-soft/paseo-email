@@ -10915,7 +10915,7 @@ const providerModes: Record<string, Array<{ id: string; colorTier?: string; isUn
     { id: "edit", colorTier: "moderate" },
     { id: "bypass", colorTier: "dangerous", isUnattended: true },
   ],
-  // Tiers but no safe one, and nothing says the modes are attended
+  // Tiers but no safe one: the host's middle tier is the provider's default permissions
   tieredOnly: [
     { id: "auto", colorTier: "moderate" },
     { id: "full", colorTier: "dangerous", isUnattended: true },
@@ -10929,6 +10929,7 @@ const providerModes: Record<string, Array<{ id: string; colorTier?: string; isUn
   ],
   dangerousAttended: [{ id: "full", colorTier: "dangerous", isUnattended: false }],
   unattendedOnly: [{ id: "go", isUnattended: true }],
+  moderateUnattended: [{ id: "go", colorTier: "moderate", isUnattended: true }],
   noModes: [],
 };
 const hostProviders = {
@@ -10943,8 +10944,9 @@ test("a translation agent gets only a mode the provider's list shows to ask firs
     translationModeId({ providers: hostProviders } as never, model);
   assert.equal(await pick("safe/m"), "ask");
   assert.equal(await pick("attended/m"), "guard");
+  assert.equal(await pick("tieredOnly/m"), "auto");
   // A list that does not say is refused, not guessed, so the risky first mode is never taken
-  for (const provider of ["tieredOnly", "untiered", "dangerousAttended", "unattendedOnly", "noModes"]) {
+  for (const provider of ["untiered", "dangerousAttended", "unattendedOnly", "moderateUnattended", "noModes"]) {
     await assert.rejects(pick(`${provider}/m`), /no permission mode that asks/);
   }
   await assert.rejects(pick("nope/m"), /Cannot read the permission modes of nope: unknown/);
