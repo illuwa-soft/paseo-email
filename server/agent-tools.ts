@@ -58,9 +58,11 @@ const MAX_LOCAL_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB per file
 const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MB total
 const DEFAULT_MAX_BODY_CHARS = 16_000;
 const ATTACHMENT_SNAPSHOT_MAX_CHARS = 6_000;
-// Prototype constants for the hidden translation agent (settings come later).
-// Measured with 14 hidden agents: one costs about 30 s before its first word and about 40 s for
-// 4,000-6,000 characters, and eight at once ran as fast as four. So a message is split into
+// Limits for the hidden translation agents.
+// Measured on one computer with 14 hidden agents: a start cost about 30 s before the first word
+// there, because user-level hooks ran at each Claude agent start (a provider that skips them
+// started in seconds), and 4,000-6,000 characters took about 40 s; eight at once ran as fast as
+// four. So a message is split into
 // chunks that run side by side: six cover the largest cached message (34,000 characters) in one
 // round. Text past TRANSLATION_MAX_CHARS, two rounds of full chunks, stays untranslated.
 const TRANSLATION_MAX_AGENTS = 6;

@@ -293,6 +293,8 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
       .flatMap((entry) =>
         (entry.models ?? [])
           .filter((model) => model.isSelectable !== false && !model.legacy)
+          // The models the host chose to show; an unset or empty list shows them all
+          .filter((model) => !entry.shownModels?.length || entry.shownModels.includes(model.id))
           .map((model) => ({
             label: `${entry.label ?? entry.provider} · ${model.label}`,
             value: `${entry.provider}/${model.id}`,

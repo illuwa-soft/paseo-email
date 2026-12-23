@@ -9786,6 +9786,32 @@ test("MailDetail puts Send to agent right after Forward, inside the non-draft br
   assert.ok(!src.includes("canForwardToAgent"), "the shared AI gate is named canUseEmailAi");
 });
 
+test("the translation model list follows the host's shown models", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const src = await readFile(join(rootDir, "client/SettingsScreen.tsx"), "utf8");
+  assert.ok(src.includes("entry.shownModels.includes(model.id)"));
+});
+
+test("MailDetail puts Translate after Send to agent, before Archive, inside the non-draft branch", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const src = await readFile(join(rootDir, "client/MailDetail.tsx"), "utf8");
+  const start = src.indexOf("style={styles.actionBar}");
+  const end = src.indexOf("/* Full-width wrapping Subject row */", start);
+  assert.ok(start > 0 && end > start, "failed to locate actionBar block");
+  const bar = src.slice(start, end);
+  const idxDraft = bar.indexOf("{isDraft ? (");
+  const idxAgent = bar.indexOf("{canUseEmailAi && (");
+  const idxTranslate = bar.indexOf('"Languages"');
+  const idxArchive = bar.indexOf('icon="Archive"');
+  assert.ok(idxDraft >= 0 && idxAgent > idxDraft, "the AI buttons must be in the non-draft branch");
+  assert.ok(idxTranslate > idxAgent, "Translate must follow Send to agent");
+  assert.ok(idxArchive > idxTranslate, "Translate must come before Archive");
+  assert.ok(
+    bar.lastIndexOf("{canUseEmailAi && (", idxTranslate) > idxAgent,
+    "Translate must sit in its own canUseEmailAi gate",
+  );
+});
+
 test("email.attachments.snapshot returns the search result's snapshot and refuses disallowed accounts and disabled AI", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-snapshot-"));
   const service = new EmailService({ dataDir });
