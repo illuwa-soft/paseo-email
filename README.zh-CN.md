@@ -5,11 +5,12 @@
 适用于 [Paseo](https://paseo.sh) 的跨平台邮件客户端插件，支持 IMAP、POP3 与 SMTP 协议、自定义发件前缀、追踪器拦截以及离线防钓鱼外链检测。
 
 <p align="center">
-  <img src="assets/inbox-workspace-zh-CN.png" alt="邮件收件箱工作区，包含文件夹树、邮件列表、阅读窗格与隐私拦截状态" width="100%" />
+  <img src="assets/inbox-workspace-zh-CN.png" alt="邮件收件箱工作区，包含归档/垃圾邮件与远端订阅 IMAP 文件夹、邮件列表、带导出 EML 与打印的阅读操作栏及隐私拦截状态" width="100%" />
 </p>
 <p align="center">
-  <img src="assets/privacy-inspector-zh-CN.png" alt="邮件隐私报告弹窗，展示已阻止的追踪器、外部图片域名与已清理的追踪链接" width="49%" />
-  <img src="assets/compose-custom-sender-zh-CN.png" alt="编写邮件弹窗，支持仅 SMTP 域名账号与自定义发件前缀" width="49%" />
+  <img src="assets/privacy-inspector-zh-CN.png" alt="邮件隐私报告弹窗，展示已阻止的追踪器、外部图片域名与已清理的追踪链接" width="32.5%" />
+  <img src="assets/compose-custom-sender-zh-CN.png" alt="编写邮件弹窗，支持仅 SMTP 域名账号与自定义发件前缀" width="32.5%" />
+  <img src="assets/email-settings-zh-CN.png" alt="邮件设置弹窗，包含阅读与隐私开关以及 AI 技能权限级别与账号白名单配置" width="32.5%" />
 </p>
 
 ## 安装

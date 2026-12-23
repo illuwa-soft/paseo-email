@@ -5,11 +5,12 @@
 Cross-platform email client plugin for [Paseo](https://paseo.sh) with IMAP, POP3, and SMTP support, custom sender prefixes, tracker blocking, and offline anti-phishing link checks.
 
 <p align="center">
-  <img src="assets/inbox-workspace.png" alt="Email inbox workspace with folder tree, message cards, reading pane, and privacy status pill" width="100%" />
+  <img src="assets/inbox-workspace.png" alt="Email inbox workspace with Archive, Spam, and subscribed IMAP folders, message cards, reordered reading toolbar with Print and Export EML, and privacy status pill" width="100%" />
 </p>
 <p align="center">
-  <img src="assets/privacy-inspector.png" alt="Email Privacy Report modal detailing blocked trackers, external image hosts, and cleaned tracking links" width="49%" />
-  <img src="assets/compose-custom-sender.png" alt="Compose modal with SMTP-only domain account and custom sender prefix selector" width="49%" />
+  <img src="assets/privacy-inspector.png" alt="Email Privacy Report modal detailing blocked trackers, external image hosts, and cleaned tracking links" width="32.5%" />
+  <img src="assets/compose-custom-sender.png" alt="Compose modal with SMTP-only domain account and custom sender prefix selector" width="32.5%" />
+  <img src="assets/email-settings.png" alt="Email Settings modal with Reading & Privacy toggles and AI Assistant permission and account whitelist controls" width="32.5%" />
 </p>
 
 ## Install
