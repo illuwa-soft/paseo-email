@@ -26,6 +26,7 @@ import {
   sanitizeEmailBodyForAi,
   sanitizeHeaderTextForAi,
   stripHtmlToSafePlainText,
+  translationModeId,
 } from "../server/agent-tools";
 import {
   computeNextAiAllowedAccountIds,
@@ -10881,6 +10882,41 @@ test("email_get_message strips hidden prompt-injection HTML, wraps untrusted con
   }
 });
 
+// The permission modes of the providers on the host the failure was seen on (2026-12-23)
+const hostModes: Record<string, Array<{ id: string; colorTier?: string; isUnattended?: boolean }>> = {
+  claude: [
+    { id: "plan", colorTier: "planning" },
+    { id: "default", colorTier: "safe" },
+    { id: "acceptEdits", colorTier: "moderate" },
+    { id: "auto", colorTier: "moderate" },
+    { id: "bypassPermissions", colorTier: "dangerous", isUnattended: true },
+  ],
+  codex: [
+    { id: "auto", colorTier: "moderate" },
+    { id: "auto-review", colorTier: "moderate" },
+    { id: "full-access", colorTier: "dangerous", isUnattended: true },
+  ],
+  aside: [{ id: "read-only" }, { id: "guard" }, { id: "full-access" }],
+  shell: [],
+  yolo: [{ id: "go", isUnattended: true }],
+};
+const hostProviders = {
+  listModes: async (provider: string) =>
+    provider in hostModes ? { provider, modes: hostModes[provider] } : { provider, error: "unknown" },
+};
+
+test("a translation agent gets a mode its provider has, never an unattended one", async () => {
+  const pick = (model: string) =>
+    translationModeId({ providers: hostProviders } as never, model);
+  assert.equal(await pick("claude/claude-haiku-5-5"), "default");
+  // The mode Claude uses does not exist on codex, which refused the agent
+  assert.equal(await pick("codex/gpt-6-luna"), "auto");
+  assert.equal(await pick("aside/openai-codex/gpt-6-luna"), "read-only");
+  assert.equal(await pick("shell/x"), undefined);
+  await assert.rejects(pick("yolo/x"), /no permission mode that asks/);
+  await assert.rejects(pick("nope/x"), /Cannot read the permission modes of nope: unknown/);
+});
+
 test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadSchema and enforces AI settings", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-att-source-"));
   const service = new EmailService({ dataDir });
@@ -10987,12 +11023,13 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
 
     // Translation sends the subject and the visible text as numbered pieces to one hidden agent
     // and puts each translated piece back in the place of its original
-    const created: Array<{ background?: boolean; prompt?: string; provider: string }> = [];
+    const created: Array<{ background?: boolean; prompt?: string; provider: string; modeId?: string }> = [];
     let archivedAgents = 0;
     const archivedWorkspaces: string[] = [];
     const live = new AbortController().signal;
     const fakePaseo = (result: { status: string; lastMessage: string | null }, hang = false) =>
       ({
+        providers: hostProviders,
         workspaces: {
           archive: async (workspaceId: string) => {
             archivedWorkspaces.push(workspaceId);
@@ -11003,12 +11040,13 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
           create: async (options: {
             background?: boolean;
             prompt?: string;
-            config: { provider: string };
+            config: { provider: string; modeId?: string };
           }) => {
             created.push({
               background: options.background,
               prompt: options.prompt,
               provider: options.config.provider,
+              modeId: options.config.modeId,
             });
             return {
               id: "agent-translate",
@@ -11062,6 +11100,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
     assert.equal(created.length, 1);
     assert.equal(created[0].background, true);
     assert.equal(created[0].provider, "claude/test-model");
+    assert.equal(created[0].modeId, "default");
     assert.ok(created[0].prompt?.includes("into ko."));
     assert.ok(
       created[0].prompt?.includes(
@@ -11152,6 +11191,7 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
     const chunkPrompts: string[] = [];
     const chunkPaseo = (hang = false) =>
       ({
+        providers: hostProviders,
         workspaces: { archive: async () => ({ error: null }) },
         agents: {
           create: async (options: { prompt: string }) => {

@@ -67,8 +67,6 @@ const TRANSLATION_MAX_AGENTS = 6;
 const TRANSLATION_CHUNK_MIN_CHARS = 3_000;
 const TRANSLATION_CHUNK_MAX_CHARS = 6_000;
 const TRANSLATION_MAX_CHARS = 72_000;
-// "Always Ask": a tool that needs approval stops the turn instead of running unattended.
-const TRANSLATION_AGENT_MODE = "default";
 // The translation travels over a subscription, so only this limit ends a slow turn.
 const TRANSLATION_TIMEOUT_MS = 300_000;
 
@@ -464,6 +462,26 @@ export interface TranslationPiece {
   index: number;
   text: string;
   startsBlock: boolean;
+}
+
+/**
+ * The permission mode of the hidden translation agent. Mode ids differ per provider, so the
+ * provider's own list decides: never an unattended or dangerous mode, since the agent reads
+ * untrusted email text, and the "safe" one when there is one (Claude's "Always Ask"), else the
+ * first of the rest. A provider without modes gets none. Throws when every mode is unattended.
+ */
+export async function translationModeId(
+  paseo: PluginHandlerContext["paseo"],
+  model: string,
+): Promise<string | undefined> {
+  const provider = model.slice(0, model.indexOf("/"));
+  const { modes = [], error } = await paseo.providers.listModes(provider);
+  if (error) throw new Error(`Cannot read the permission modes of ${provider}: ${error}`);
+  if (modes.length === 0) return undefined;
+  const attended = modes.filter((mode) => !mode.isUnattended && mode.colorTier !== "dangerous");
+  const chosen = attended.find((mode) => mode.colorTier === "safe") ?? attended[0];
+  if (!chosen) throw new Error(`${provider} has no permission mode that asks before running tools.`);
+  return chosen.id;
 }
 
 /**
@@ -1194,6 +1212,7 @@ export class EmailAgentTools {
       throw new Error("No translation model is selected in Email settings.");
     }
     this.assertAccountAllowed(accountId);
+    const modeId = await translationModeId(paseo, model);
     const message = await this.service.getMessage(accountId, id);
     const isHtml = Boolean(message.html?.trim());
     const paragraphs = isHtml ? [] : normalizePlainText(message.text ?? "").split(/\n{2,}/);
@@ -1255,7 +1274,7 @@ export class EmailAgentTools {
     let lastStatus = "error";
     const outcomes = await Promise.all(
       chunks.map(async (chunk) => {
-        const outcome = await this.translateChunk(paseo, model, targetLanguage, chunk, signal);
+        const outcome = await this.translateChunk(paseo, model, modeId, targetLanguage, chunk, signal);
         finished += 1;
         if (outcome.translated.size === 0) {
           failed = true;
@@ -1284,6 +1303,7 @@ export class EmailAgentTools {
   private async translateChunk(
     paseo: PluginHandlerContext["paseo"],
     model: string,
+    modeId: string | undefined,
     targetLanguage: string,
     chunk: readonly TranslationPiece[],
     signal: AbortSignal,
@@ -1319,7 +1339,7 @@ export class EmailAgentTools {
         background: true,
         cwd: tmpdir(),
         title: "Email translation",
-        config: { provider: model, modeId: TRANSLATION_AGENT_MODE },
+        config: { provider: model, modeId },
         prompt,
       });
       try {
